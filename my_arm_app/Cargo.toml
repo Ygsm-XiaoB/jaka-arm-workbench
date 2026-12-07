@@ -2,6 +2,7 @@
 name = "my_arm_app"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 robot_behavior = "0.6.1"
