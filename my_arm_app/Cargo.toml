@@ -1,0 +1,44 @@
+[package]
+name = "my_arm_app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+robot_behavior = "0.6.1"
+# libjaka = "0.2.0"
+libjaka = { path = '../libjaka-rs-main' }
+rsbullet = "0.4.0"
+anyhow = "1.0.104"
+# Driver public Pose/Isometry types currently use nalgebra 0.34.
+nalgebra = "0.34.2"
+
+roplat_rerun = { version = "0.2.0", optional = true }
+serde_json = "1.0.151"
+
+ctrlc = "3"
+plotters = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+
+# 视觉伺服图像编解码（附录 E §8）。
+# 只开 png/jpeg：相机帧与棋盘格图片够用，关掉其余 codec 压缩编译量。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# 工作面圆孔（黑点）检测：连通域 / 轮廓 / 最小外接矩形。
+# 选 0.26.x 而不是最新 0.27.x，是因为它依赖 nalgebra 0.34，与本项目已用的 0.34 同版本，
+# 不会再多编一份 nalgebra。default-features 关掉 text/fft/rayon（本模块只用连通域与绘制）。
+imageproc = { version = "0.26", default-features = false }
+
+# 图像检测走 OpenCV（`vision_cv` feature 门控；不开就回退上面的手写实现）。
+# 只开 imgproc（轮廓 / 亚像素角点 / 椭圆拟合 / 形态学）+ calib3d（棋盘格内角点 + PnP），
+# default-features 关掉其余十几个模块，否则绑定生成与编译时间翻好几倍。
+# 预编译库路径与 libclang 在 `.cargo/config.toml` 的 [env] 段。
+opencv = { version = "0.102", optional = true, default-features = false, features = [
+    "clang-runtime",
+    "imgproc",
+    "calib3d",
+] }
+
+[features]
+rerun = ["dep:roplat_rerun"]
+# 图像检测交给 OpenCV：棋盘格黑块 + 亚像素角点、工作面圆孔轮廓。
+vision_cv = ["dep:opencv"]

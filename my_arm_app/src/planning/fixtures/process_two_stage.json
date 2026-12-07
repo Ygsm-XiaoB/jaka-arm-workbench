@@ -1,0 +1,44 @@
+{
+  "schema": 4,
+  "tool_id": 1,
+  "defaults": {
+    "approach_mm": 20.0,
+    "lift_mm": 10.0,
+    "v_mm_s": 100.0,
+    "feed_v_mm_s": 10.0,
+    "settle_s": 0.2,
+    "fallback_mode": 1,
+    "tool_axis_source": "feed"
+  },
+  "points": [
+    {
+      "id": "h1",
+      "u_mm": 20.0,
+      "v_mm": 30.0,
+      "kind": "hole",
+      "r_mm": 4.0,
+      "on_surface": true,
+      "yaw_deg": 0.0,
+      "source": "hole:20.00,30.00",
+      "note": "两段式生成单测用"
+    },
+    {
+      "id": "h2",
+      "u_mm": 45.0,
+      "v_mm": 55.0,
+      "kind": "hole",
+      "r_mm": 4.0,
+      "on_surface": true,
+      "yaw_deg": 0.0,
+      "source": "hole:45.00,55.00",
+      "note": ""
+    }
+  ],
+  "steps": [
+    { "op": "approach", "point": "h1" },
+    { "op": "retract", "point": "h1" },
+    { "op": "approach", "point": "h2" }
+  ],
+  "observations": [],
+  "anchors": []
+}

@@ -1,0 +1,22 @@
+# 构建环境：OpenCV 预编译库与 libclang 的位置（只给 `vision_cv` feature 用）。
+#
+# `[env]` 的默认语义是"进程里已有同名变量就不覆盖"，所以临时换库/换版本时
+# 直接改进程环境变量即可，不必改这个文件。
+#
+# OpenCV：官方 4.10.0 Windows 预编译包，解开在 D:\opencv-4.10.0\opencv
+#   include   build\include            （opencv2/core/version.hpp 在这里）
+#   链接库     build\x64\vc16\lib       （opencv_world4100.lib）
+#   运行期 dll build\x64\vc16\bin       （opencv_world4100.dll，由 build.rs 部署到 exe 旁）
+# libclang：`opencv` crate 生成绑定需要，来自 PyPI 的 `libclang` 包（18.1.1）。
+[env]
+OPENCV_INCLUDE_PATHS = "D:\\opencv-4.10.0\\opencv\\build\\include"
+OPENCV_LINK_PATHS = "D:\\opencv-4.10.0\\opencv\\build\\x64\\vc16\\lib"
+OPENCV_LINK_LIBS = "opencv_world4100"
+# build.rs 从这里取 opencv_world4100.dll 复制到 exe 旁边
+OPENCV_BIN_DIR = "D:\\opencv-4.10.0\\opencv\\build\\x64\\vc16\\bin"
+# libclang / clang：`opencv` crate 生成绑定要**可执行的 clang**（只给 libclang.dll 不够，
+# 绑定生成器会用 `clang -E -v` 探测系统头文件搜索路径）。来自官方 LLVM 20.1.8 安装包。
+# 必须是 clang ≥ 20：MSVC 14.51 的 STL（yvals_core.h）有 `STL1000` 静态断言，
+# 用 clang 18 解析 OpenCV 头时直接报 "expected Clang 20 or newer"。
+CLANG_PATH = "D:\\LLVM-20\\bin\\clang.exe"
+LIBCLANG_PATH = "D:\\LLVM-20\\bin"

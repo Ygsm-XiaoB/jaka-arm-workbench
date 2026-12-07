@@ -1,0 +1,51 @@
+# 本机 IDE 配置
+.vscode/
+
+# 配套驱动仓库：单独发布（https://github.com/Ygsm-XiaoB/libjaka-rs），
+# 以相邻目录提供 path 依赖，不随本仓库分发
+libjaka-rs-main/
+
+# 相邻的独立参考仓库/目录：不属于本项目开源范围（其余依赖全部走 crates.io 或 third_party）
+jaka_ros2-main/
+mini_exam-main/
+robot_behavior-main/
+roplat-pages-main/
+robot_control_learn/
+
+# 构建产物
+target/
+**/target/
+my_arm_app/target_fix/
+
+# 现场数据与运行产物（首次使用由菜单生成，见 README）
+my_arm_app/config.json
+my_arm_app/current_state.json
+my_arm_app/process_targets.json
+my_arm_app/process_targets - 排除重复孔失败.json
+my_arm_app/work_traj.json
+my_arm_app/planning_traj.json
+my_arm_app/tool_calibration.json
+my_arm_app/vision_traj.json
+my_arm_app/vision_calib/
+my_arm_app/realtime_record/
+my_arm_app/logs/
+my_arm_app/Log/
+my_arm_app/_analysis/
+my_arm_app/servo_diag_*.csv
+my_arm_app/depth_smooth_*.png
+
+# 厂商版权文档：不随仓库再分发（从官方渠道获取）
+JAKA-TCP-IP-Control-Protocol.pdf
+JAKA-SDK-Developer-Manual.pdf
+JAKA A系列硬件用户手册.pdf
+JAKA-TCP-IP-Control-Protocol-V1.7.2-ZH.pdf
+Orbbec-Gemini-305产品规格书-V1.1.pdf
+*.pdf
+
+# Windows 杂项与本机残留
+desktop.ini
+yansh.m
+
+# 二进制与临时产物
+*.exe
+*.dll.tmp

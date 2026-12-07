@@ -1,0 +1,14 @@
+# 本仓库字节保真：禁用一切行尾与编码转换。
+# 项目历史上多次因工具链静默转码损坏中文注释（详见 docs 附录 Z 台账），
+# git 侧同样不信任 autocrlf / eol 归一化，统一按字节存储与检出。
+* -text
+
+# 明确二进制类型（git diff 友好标注）
+*.png binary
+*.jpg binary
+*.dll binary
+*.lib binary
+*.exe binary
+*.STL binary
+*.stl binary
+*.pdf binary
