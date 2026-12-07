@@ -24,7 +24,7 @@ JAKA A5 六轴机械臂的**视觉伺服工作台**：一个单入口 Rust 应�
 | 仿真实验 | `examples/sim_lab` | 22 个独立实验阶段（尺度 / PSF / 离焦 / 手眼补偿 / 板锚定 / 跨视位共轭等），结论沉淀在 `docs/实验记录.md` |
 
 关键设计约定（坐标系契约、伺服红线、检测链约束、数据 schema）集中在
-`docs/程序技术说明.md` 与各附录，改动前先读 `docs/HANDOFF.md`（若随仓库发布）或附录 Z 索引。
+`docs/程序技术说明.md` 与各附录（导航见 `docs/README.md`）。
 
 ## 环境要求
 
@@ -61,6 +61,9 @@ cargo +nightly test --release --lib --features vision_cv -- --test-threads=1
 
 注意事项：
 
+- `config.example.json` 里的 `vision.camera.intrinsics` / `to_flange` 是**占位值**（图像中心
+  + 单位变换），不是实测标定——首次使用须走菜单 `1`（内参）与 `2`（手眼）完成现场标定；
+  本机实测精度口径见「精度现状」节与附录 G。
 - 标定 / 识别 / 预览**必须用 release 构建**：debug 的 JPEG 解码使取帧仅 ~1.6fps（release 30fps）。
 - 单测建议 `--test-threads=1`：`KinematicsSolver::new` 操作进程级 Bullet 世界，并行初始化会互撞（既有问题）。
 - 没有实机也能跑：菜单 `5 仿真预览`、`8 分析`、`sim_lab` 全部零硬件；视觉链路可用 `local` 相机源回放目录图片。
@@ -116,7 +119,6 @@ robot_control/
 | 曲面工作面（NURBS / (u,v) 契约 / 三来源） | `附录J_视觉伺服加入曲面能力实施方案.md` |
 | 仿真实验方法论与能力边界 | `附录L_仿真实验方法与能力边界.md` |
 | 54 个实验（EXP-01~54）五段式档案 | `实验记录.md` |
-| 全部 345 条改动台账与结论索引 | `附录Z_轮次一览与结论索引.md` |
 
 ## 精度现状（实测口径，详见附录 G / 实验记录）
 

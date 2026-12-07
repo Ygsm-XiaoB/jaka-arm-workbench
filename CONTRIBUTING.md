@@ -18,7 +18,7 @@ cargo +nightly test --release --lib --features vision_cv -- --test-threads=1
 
 单测必须 `--test-threads=1`（`KinematicsSolver::new` 初始化进程级 Bullet 世界，并行互撞）。
 
-## 代码约定（摘自项目长期纪律，完整版见 docs/附录Z）
+## 代码约定（摘自项目长期纪律）
 
 1. **注释只写现状**：不出现轮次编号、不用「本地新增/本地修改」类标记；
    讲清单位口径（米/毫米、度/弧度）、不变量、失败语义。

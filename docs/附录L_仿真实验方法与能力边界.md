@@ -397,7 +397,7 @@ Bullet 场景 → get_camera_image（TinyRenderer）→ 2× 超采样降采样
 ### L.6.3 复跑命令
 
 ```powershell
-cd E:\06.project_Code\robot_control\my_arm_app
+cd <仓库根>\my_arm_app
 cargo +nightly run --release --example sim_lab -- all <产物目录>
 # 单跑：all / h1..h6 / offline / reach / imaging / stats / plant / source / matrix / psf / fixed / defocus / asym / latency / scale / surface / plane2d / compensate / anchor / conj / gate / carry / carry3d / symmetry / symmetry_geom
 # 随机源自检（改 common::Rnd 后必须先跑，判据见 §L.5 第 10 条）：
