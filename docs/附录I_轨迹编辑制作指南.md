@@ -418,9 +418,10 @@
 |---|---|---|---|
 | `tool_id` | int / null | 否 | 工具编号；`null` 或省略 = `config.json` 的 `tool.active_id` |
 | `segments` | array | **是** | 至少 1 段，按顺序执行 |
-| `sim` | object | 否 | ⚠ **白名单里留着但程序不读**（历史遗留）；写了不报错也不生效，别指望它 |
 
-> ⚠ 旧文档里的 `cli` / `cwd` **已不在白名单**——写了会报"无法识别的字段"，直接删掉。
+> ⚠ `sim` / `cli` / `cwd` **都不在白名单**——写了会报"无法识别的字段：…（允许的字段：tool_id, segments）"，直接删掉。
+> `sim` 段只属于 `_ai_handoff/tools/traj_from_spec.py` 自己的 `spec.json`（它用这一段决定"生成后要不要跑仿真"）；
+> **Rust 的导入流程从不读它**，所以别把 `spec.json` 原样复制成 `spec_traj.json`——要么删掉 `sim` 段，要么改成 `dist_mm` 等本地口径。
 
 ### 3.2 段字段
 
