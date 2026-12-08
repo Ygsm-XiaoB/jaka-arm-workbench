@@ -26,6 +26,5 @@
     "rot": {"eq": "hold"},
     "next": "finish", "wait_s": 2.0
     }
-  ],
-  "sim": {"enabled": true, "mode": "gui", "steps": null, "timeout_s": 600}
+  ]
 }
