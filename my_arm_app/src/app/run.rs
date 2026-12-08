@@ -28,6 +28,11 @@ pub fn sim_preview() -> anyhow::Result<()> {
     println!("[仿真] 轨迹文件：{path}");
     crate::sim::scene::run(crate::sim::scene::ScenePlayback {
         traj: Some(path),
+        // 显式关掉终端控制：全进程唯一读 stdin 的是 `public::input::input_hub`。
+        // 谁再起一个 `io::stdin()` 线程都会和它抢锁，而且 stdin 内部是 8KB BufReader——
+        // 抢到的那一次 `read_line` 会把后面几行一起预读进该线程的缓冲，线程一退这些行就
+        // 随缓冲消失，表现为"某个问询怎么敲都不理"（菜单 8 分析卡在「输出图名」那次）。
+        terminal_control: false,
         ..Default::default()
     })
 }

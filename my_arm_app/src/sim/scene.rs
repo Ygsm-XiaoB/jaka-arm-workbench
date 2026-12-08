@@ -124,7 +124,11 @@ impl Default for ScenePlayback {
             paused: false,
             looping: false,
             exit_at_end: true,
-            terminal_control: true,
+            // 默认**不**接管 stdin：唯一合法的 stdin 读者是 `public::input::input_hub`。
+            // 需要终端控制（`pause/play/seek/rate`）的调用方必须显式置 true，并自己保证
+            // 用完把线程收掉。这里默认 true + 调用方写 `..Default::default()` 就等于
+            // "每次进 `5 仿真预览` 都漏一个 detached 的 stdin 读线程"，播完之后它继续抢行。
+            terminal_control: false,
         }
     }
 }
