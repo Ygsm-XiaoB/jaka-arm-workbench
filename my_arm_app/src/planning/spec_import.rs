@@ -12,11 +12,13 @@
 //! 键名走**严格白名单**（顶层 / 每段 / `pos` / `pos.points[]` / `rot` 各一组）：写错即报错，
 //! 不静默回落到默认值。
 //!
-//! 失败（子进程退出码非 0）只返回 `Ok(false)`，由调用方回到"规划方式"菜单重新选择。
+//! 失败（子进程退出码非 0）只返回 `Ok(false)`，由调用方回到"规划方式"菜单重新选择；
+//! 子进程超过 [`IMPORT_TIMEOUT`] 仍不退出时报错并终止它——不让父进程跟着永久阻塞。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
 use serde_json::Value;
@@ -27,6 +29,13 @@ use crate::config::AppConfig;
 pub const INTERNAL_PLANNING_ARG: &str = "--internal-planning";
 /// 规格文件名（固定）。放在 `paths.planning_traj_json` 的父目录下。
 pub const SPEC_FILE_NAME: &str = "spec_traj.json";
+/// 等待导入子进程结束的上限。
+///
+/// 本机 5 段 / 44 行输入实测**不到 3 s**；这里取 40 倍余量，覆盖冷启动、杀毒软件扫描、
+/// 以及"某一段 IK 精修特别慢"的情形。超出即判定子进程已挂住——`wait()` 没有超时参数，
+/// 不设上限时父进程会**永久阻塞且不打印任何东西**（进度输出全在子进程那一侧），
+/// 现场表现就是"导入之后界面再也不动了"，与死锁无法区分。
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(120);
 /// 一步终端输入：`(提示说明, 实际输入行)`。
 pub type SpecStep = (String, String);
 
@@ -391,7 +400,25 @@ pub fn run_import(cfg: &AppConfig) -> anyhow::Result<bool> {
         }
         stdin.flush().ok();
     }
-    let status = child.wait().context("等待子进程结束失败")?;
+    // 轮询等子进程结束，而不是 `child.wait()`：`wait()` 没有超时，子进程一旦挂住
+    // （卡在某个问询、Bullet/Orbbec 初始化、或写 target 被占用），父进程就在这一行
+    // 永久阻塞，而进度输出全在子进程那边——界面上只剩"什么都不动"，无法与死锁区分。
+    let deadline = Instant::now() + IMPORT_TIMEOUT;
+    let status = loop {
+        match child.try_wait().context("查询子进程状态失败")? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                // 先杀再收尸：只 kill 不 wait 会留下未回收的进程句柄。
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!(
+                    "导入超时（{} s）：子进程无响应，已终止。请回到菜单改用 1 手动输入，或检查子进程最后一行输出",
+                    IMPORT_TIMEOUT.as_secs()
+                );
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
     if status.success() {
         println!("[导入] 完成（子进程退出码 0）");
         Ok(true)
