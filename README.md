@@ -35,8 +35,8 @@ JAKA A5 六轴机械臂的**视觉伺服工作台**：一个单入口 Rust 应�
   `my_arm_app/.cargo/config.toml` 的 `[env]` 段，**克隆后按本机位置修改**）
 - **LLVM / clang ≥ 20**（`opencv` crate 生成绑定时需要可执行的 clang；clang 18 会因 MSVC STL 的
   `STL1000` 断言失败）
-- **onnxruntime.dll**（仅 `--features vision_nn` 时需要：神经网络检测器的运行时库，**动态加载**、
-  与 exe 放同一目录即可，不随仓库分发；版本 ≥ 1.31）
+- **onnxruntime.dll**（仅 `--features vision_nn`：已内置于 `third_party/onnxruntime-1.32.0/`，
+  运行时复制到 `arm_app.exe` 同目录，或设环境变量 `ORT_DYLIB_PATH`；**动态加载**、不链接进 exe）
 - 相机（可选）：Orbbec Gemini 305 —— SDK v2.10.6 已内嵌于 `third_party/`，无需另行安装
 - 实机（可选）：JAKA 控制器，IP 默认 `10.5.5.100`（`config.json` 的 `execution.jaka_ip`），固件 `1.7.2`
 
@@ -101,7 +101,8 @@ robot_control/
 │   └── spec_traj.json        # 轨迹方程规格示例
 ├── ../libjaka-rs-main/       # 相邻目录：配套驱动仓库（不随本仓库分发，构建前单独 clone，见「构建」）
 ├── third_party/
-│   └── orbbec-sdk-2.10.6/    # Orbbec SDK v2.10.6（MIT，见 NOTICE）
+│   ├── orbbec-sdk-2.10.6/    # Orbbec SDK v2.10.6（MIT，见 NOTICE）
+│   └── onnxruntime-1.32.0/   # ONNX Runtime 运行库（MIT，见 NOTICE；vision_nn 用）
 ├── docs/                     # 技术文档：附录 A~L + 程序技术说明 + 实验记录 + 轮次索引
 ├── NOTICE                    # 第三方组件归属与许可证声明
 ├── LICENSE-MIT / LICENSE-APACHE

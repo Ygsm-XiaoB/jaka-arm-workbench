@@ -33,7 +33,16 @@ Licensed under the MIT License（见
 `my_arm_app/asserts/jaka/` 下的 `jaka_a5.urdf` 与 `meshes/*.STL` 基于 JAKA
 公开技术资料整理，用于本项目 FK 计算；相关商标与型号名称归 JAKA（节卡）所有。
 
-五、厂商文档（不随仓库分发）
+五、ONNX Runtime v1.32.0（MIT）
+------------------------------
+`third_party/onnxruntime-1.32.0/onnxruntime.dll` 为微软 ONNX Runtime 官方
+Windows x64 预编译运行库（取自 onnxruntime PyPI 包 1.32.0 的 `capi/onnxruntime.dll`），
+Copyright (c) Microsoft Corporation，Licensed under the MIT License。
+随仓库分发的目的：`--features vision_nn` 的神经网络检测器以 `load-dynamic` 方式
+在运行时加载它（不链接进 exe）；部署时复制到 `arm_app.exe` 同目录即可，
+或用环境变量 `ORT_DYLIB_PATH` 指定。版本要求 ≥ 1.31（与 `ort` crate 的 api-31 对应）。
+
+六、厂商文档（不随仓库分发）
 -----------------------------
 JAKA TCP/IP 控制协议、JAKA SDK 开发手册、JAKA A 系列硬件手册、
 Orbbec Gemini 305 产品规格书等原始 PDF 版权属各自厂商，已被 `.gitignore`
