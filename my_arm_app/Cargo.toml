@@ -47,6 +47,7 @@ ort = { version = "2.0.0-rc.15", optional = true, default-features = false, feat
 # 默认不启用任何可选后端：`cargo build` = 标定手写 + 点位手写，无 DLL 依赖。
 # 需要时显式启用：`--features vision_cv`（OpenCV 标定）、`--features vision_nn`（NN 检测）；
 # 生产构建两者都开：`--features vision_cv,vision_nn`。
+
 # Rerun 多模态数据记录与可视化工具预留接口
 rerun = ["dep:roplat_rerun"]
 # 图像检测交给 OpenCV：棋盘格黑块 + 亚像素角点、工作面圆孔轮廓。
