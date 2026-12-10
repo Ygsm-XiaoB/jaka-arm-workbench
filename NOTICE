@@ -1,0 +1,56 @@
+jaka-arm-workbench — NOTICE
+===========================
+
+本文件按 Apache-2.0 第 4(d) 条要求声明仓库内第三方材料的归属与许可证。
+
+一、原创部分（MIT OR Apache-2.0 双许可）
+-----------------------------------------
+`my_arm_app/`（含 `src/`、`examples/`、`asserts/`、`config.example.json`、
+`screw_table.json`、`spec_traj.json`）、`docs/` 全部文档、本仓库根级文件。
+版权所有 © 2026 jaka-arm-workbench 贡献者。
+
+二、libjaka（Apache-2.0，配套仓库，不随本仓库分发）
+-----------------------------------------------------
+驱动绑定以相邻目录 `../libjaka-rs-main` 提供（`my_arm_app/Cargo.toml` 的 path
+依赖），来源为配套仓库 https://github.com/Ygsm-XiaoB/libjaka-rs ——
+[上游 libjaka-rs](https://github.com/Robot-Exp-Platform/libjaka-rs)
+（作者 Yixing <yanjizhou312@163.com>）的 fork，追加了伺服链路扩展（`_servo_j_nowait`
+/ `_servo_j_poll` / `_servo_j_drain` 及相关报文容错），均以 Apache-2.0 提供；
+与上游的完整差异见该仓库 `LOCAL-CHANGES.md`。
+
+三、Orbbec SDK v2.10.6（MIT）
+-----------------------------
+`third_party/orbbec-sdk-2.10.6/` 为 Orbbec 官方 Windows 预编译 SDK
+（`OrbbecSDK.lib` / `OrbbecSDK.dll` / `extensions/`）及 C/C++ 头文件。
+头文件声明：Copyright (c) Orbbec Inc. All Rights Reserved. —
+Licensed under the MIT License（见
+`third_party/orbbec-sdk-2.10.6/include/libobsensor/h/ObTypes.h` 文件头）。
+随仓库分发的目的：克隆即可构建（`build.rs` 三级解析中的默认路径）。
+使用 Orbbec 设备与 SDK 的其他条款以 Orbbec 官方发布为准。
+
+四、JAKA A5 URDF 与网格（asserts/）
+------------------------------------
+`my_arm_app/asserts/jaka/` 下的 `jaka_a5.urdf` 与 `meshes/*.STL` 基于 JAKA
+公开技术资料整理，用于本项目 FK 计算；相关商标与型号名称归 JAKA（节卡）所有。
+
+五、ONNX Runtime v1.32.0（MIT）
+------------------------------
+`third_party/onnxruntime-1.32.0/onnxruntime.dll` 为微软 ONNX Runtime 官方
+Windows x64 预编译运行库（取自 onnxruntime PyPI 包 1.32.0 的 `capi/onnxruntime.dll`），
+Copyright (c) Microsoft Corporation，Licensed under the MIT License。
+随仓库分发的目的：`--features vision_nn` 的神经网络检测器以 `load-dynamic` 方式
+在运行时加载它（不链接进 exe）；部署时复制到 `arm_app.exe` 同目录即可，
+或用环境变量 `ORT_DYLIB_PATH` 指定。版本要求 ≥ 1.31（与 `ort` crate 的 api-31 对应）。
+
+六、厂商文档（不随仓库分发）
+-----------------------------
+JAKA TCP/IP 控制协议、JAKA SDK 开发手册、JAKA A 系列硬件手册、
+Orbbec Gemini 305 产品规格书等原始 PDF 版权属各自厂商，已被 `.gitignore`
+排除；`docs/` 中对协议行为的研究结论为原创文档。
+
+六、crates.io 依赖
+-------------------
+`robot_behavior 0.6.1`、`rsbullet 0.4.0`、`opencv 0.102`（Apache-2.0）、
+`nalgebra 0.34`（Apache-2.0）、`image` / `imageproc`（MIT OR Apache-2.0）、
+`anyhow` / `serde` / `serde_json` / `plotters` / `ctrlc` 等按各自许可证使用，
+完整依赖树见各 `Cargo.lock`。
