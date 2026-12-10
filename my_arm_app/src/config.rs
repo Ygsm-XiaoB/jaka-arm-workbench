@@ -95,6 +95,8 @@ pub struct VisionConfig {
     pub plane: VisionPlaneConfig,
     /// 工作面圆孔（圆形黑点）检测参数
     pub hole: VisionHoleConfig,
+    /// 目标检测后端：神经网络（位置+分类解耦）或手写（经典）
+    pub detect: VisionDetectConfig,
     /// 跨视位校准（平面通道 + 孔通道的联合修正）
     pub stitch: VisionStitchConfig,
     /// 紧固件障碍建模（掩膜半径 / 障碍半径 / 加性高度余量 / 螺柱缺省）
@@ -213,6 +215,42 @@ impl Default for VisionHoleConfig {
             min_frames: 3,
             min_quality: 0.5,
             radius_tol_ratio: 0.3,
+        }
+    }
+}
+
+/// 目标检测后端（`vision.detect` 段）。
+///
+/// 两套检测器输出同一个 `Vec<FeatureObs>`：神经网络（位置 2 类分割 + 32×32 ROI 分类，
+/// 见 `vision/detect_nn.rs`）与手写（经典，`vision/feature_detect.rs`）。切换只影响
+/// "像素 → 结构"这一步，投影 / 归并 / 筛查 / 落盘完全一致。模型由 `train/` 下的脚本
+/// 训练并导出 ONNX；`vision_nn` feature 关闭时自动回退手写。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VisionDetectConfig {
+    /// 默认后端：`"nn"` 神经网络（3.2 默认）/ `"hand"` 手写（经典）
+    pub backend: String,
+    /// 位置模型 ONNX（2 类：背景 / 前景）
+    pub pos_model: String,
+    /// 分类模型 ONNX（32×32 输入、6 类）。空 = 不做分类，类型统一写 `"point"`
+    pub cls_model: String,
+    /// 前景概率阈值
+    pub fg_thresh: f64,
+    /// 最小前景面积（640×400 输入尺度的像素）
+    pub min_area_px: usize,
+    /// 分类置信度下限：低于它时保留位置、类型记 `"point"`
+    pub min_cls_conf: f64,
+}
+
+impl Default for VisionDetectConfig {
+    fn default() -> Self {
+        Self {
+            backend: "nn".to_string(),
+            pos_model: "train/models/pos_unet.onnx".to_string(),
+            cls_model: "train/models/cls_roi.onnx".to_string(),
+            fg_thresh: 0.5,
+            min_area_px: 12,
+            min_cls_conf: 0.3,
         }
     }
 }
@@ -665,6 +703,7 @@ impl Default for VisionConfig {
             reset: VisionResetConfig::default(),
             plane: VisionPlaneConfig::default(),
             hole: VisionHoleConfig::default(),
+            detect: VisionDetectConfig::default(),
             stitch: VisionStitchConfig::default(),
             screw: VisionScrewConfig::default(),
         }

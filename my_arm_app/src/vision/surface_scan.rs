@@ -386,6 +386,8 @@ where
             robot,
             &crate::vision::feature_detect::FeatureKind::ALL,
             crate::vision::obs_session::DetectMode::DryRun,
+            // 3.2 用 `config.vision.detect.backend` 的默认后端（默认神经网络）
+            None,
             Some(&cached_frames),
             // 位姿与深度点云同一个（取帧时刻），不再让 `run_detect` 另读一次：
             // 降噪/诊断图/扫描要几十~几百毫秒，臂在动时两次读会错位。

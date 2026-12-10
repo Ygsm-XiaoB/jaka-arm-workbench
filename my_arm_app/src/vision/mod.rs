@@ -42,6 +42,9 @@ pub mod depth;
 pub mod detect_cv;
 // 工作点位特征检测：圆孔 / 腰形槽 / 矩形 / 六边形 / 十字（纯像素形状分类）
 pub mod feature_detect;
+// 神经网络检测器（`vision_nn` feature 门控）：位置 2 类分割 + 32×32 ROI 分类
+#[cfg(feature = "vision_nn")]
+pub mod detect_nn;
 pub mod follow;
 pub mod follow_menu;
 pub mod frame;

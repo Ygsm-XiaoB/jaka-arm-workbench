@@ -281,6 +281,67 @@ pub enum DetectMode {
 ///
 /// `mode = DryRun` 时**不落盘、不交互**，识别到筛查完就返回 `batch.obs`——
 /// 这条路径给 `3.2` 复用（同一套取帧/试板/投影/板区/归并/筛查，不再另写一份）。
+/// 本次识别使用的检测后端。
+///
+/// 两套后端输出同一个 `Vec<FeatureObs>`，下游（投影 / 归并 / 筛查 / 落盘）完全一致；
+/// 切换只影响"像素 → 结构"这一步。`vision_nn` feature 未编译时 `Nn` 自动回退 `Hand`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectBackend {
+    /// 神经网络（位置 2 类分割 + 32×32 ROI 分类，见 `vision/detect_nn.rs`）
+    Nn,
+    /// 手写（经典）检测器，见 `vision/feature_detect.rs`
+    Hand,
+}
+
+impl DetectBackend {
+    /// 从配置字符串解析；未知值按神经网络处理（与 `config.vision.detect.backend` 默认一致）。
+    pub fn from_config(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hand" | "classic" | "rust" => Self::Hand,
+            _ => Self::Nn,
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Nn => "神经网络",
+            Self::Hand => "手写（经典）",
+        }
+    }
+}
+
+/// 按后端分派到具体检测器；`kinds` 非空时只保留请求的类型（NN 侧按分类结果过滤）。
+fn detect_frame(
+    cfg: &AppConfig,
+    frame: &crate::vision::Frame,
+    kinds: &[FeatureKind],
+    kcfg: &KindCfg,
+    backend: DetectBackend,
+) -> Result<Vec<crate::vision::feature_detect::FeatureObs>> {
+    match backend {
+        DetectBackend::Hand => feature_detect::detect(&frame.gray, frame.w, frame.h, kinds, kcfg),
+        DetectBackend::Nn => {
+            #[cfg(feature = "vision_nn")]
+            {
+                let mut det = crate::vision::detect_nn::detect(cfg, &frame.gray, frame.w, frame.h)?;
+                if !kinds.is_empty() {
+                    det.retain(|d| {
+                        FeatureKind::parse(&d.kind)
+                            .map(|k| kinds.contains(&k))
+                            .unwrap_or(false)
+                    });
+                }
+                Ok(det)
+            }
+            #[cfg(not(feature = "vision_nn"))]
+            {
+                println!("[识别] 未编译神经网络后端（`vision_nn` feature）：本次回退手写检测器");
+                feature_detect::detect(&frame.gray, frame.w, frame.h, kinds, kcfg)
+            }
+        }
+    }
+}
+
 pub fn run_detect(
     cfg: &AppConfig,
     // 机器人句柄**只在调用方没给相机位姿时**才用得上（见下面 `t_b_ci` 那一段）。
@@ -289,9 +350,12 @@ pub fn run_detect(
     robot: Option<&std::sync::Arc<std::sync::Mutex<libjaka::JakaA5>>>,
     kinds: &[FeatureKind],
     mode: DetectMode,
+    // `None` = 用 `config.vision.detect.backend` 的默认后端；`Some` = 本次指定（3.3 菜单）
+    backend: Option<DetectBackend>,
     pre_frames: Option<&[crate::vision::Frame]>,
     pre_t_b_ci: Option<Iso>,
 ) -> Result<(Vec<LandedObs>, Iso)> {
+    let backend = backend.unwrap_or_else(|| DetectBackend::from_config(&cfg.vision.detect.backend));
     crate::vision::ensure_calibrated(cfg)?;
     let mut file = crate::planning::work::load_for_update(cfg)?;
     let surface = file
@@ -446,7 +510,7 @@ pub fn run_detect(
                 &grabbed
             };
             frames_used += 1;
-            let det = feature_detect::detect(&frame.gray, frame.w, frame.h, kinds, &kcfg)?;
+            let det = detect_frame(cfg, frame, kinds, &kcfg, backend)?;
             for d in det {
                 let Some((u, v, p_p)) = project_to_surface(
                     d.u_px,
@@ -803,7 +867,7 @@ pub fn run_detect(
         println!("[识别] 开始下一批（当前点位 {} 个）", file.points.len());
         // 重跑整个功能：重新取帧，点表在写盘那一步已经合并好。
         // 落盘模式下调用方不关心返回值，这里给空（`Land` 永远不会是 `DryRun`）。
-        run_detect(cfg, robot, kinds, DetectMode::Land, None, None)?;
+        run_detect(cfg, robot, kinds, DetectMode::Land, Some(backend), None, None)?;
         return Ok((Vec::new(), t_ci_p));
     }
 

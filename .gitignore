@@ -49,3 +49,8 @@ yansh.m
 # 二进制与临时产物
 *.exe
 *.dll.tmp
+
+# Python 训练脚本的缓存与本地数据（脚本与导出的 ONNX 入库，数据不入库）
+**/__pycache__/
+*.pyc
+my_arm_app/train/data/

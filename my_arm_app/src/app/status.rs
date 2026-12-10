@@ -74,6 +74,19 @@ fn work_points() -> anyhow::Result<()> {
     let cfg = config();
     let robot = session::robot()?;
     println!();
+    println!("== 3.3 工作点位识别 · 检测后端 ==");
+    println!("  1 神经网络（默认；位置 + 分类）");
+    println!("  2 手写（经典 Rust 检测器）");
+    let b = prompt::line("请选择 [1..2，回车=1]: ")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let backend = match b.as_str() {
+        "2" => crate::vision::obs_session::DetectBackend::Hand,
+        _ => crate::vision::obs_session::DetectBackend::Nn,
+    };
+    println!("[识别] 本次检测后端：{}", backend.title());
+    println!();
     println!("== 3.3 工作点位识别 · 目标类型 ==");
     println!("  1 圆孔");
     println!("  2 十字标记");
@@ -102,6 +115,7 @@ fn work_points() -> anyhow::Result<()> {
         Some(&robot),
         &kinds,
         crate::vision::obs_session::DetectMode::Land,
+        Some(backend),
         None,
         None,
     )?;

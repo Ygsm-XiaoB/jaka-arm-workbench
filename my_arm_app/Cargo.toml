@@ -39,7 +39,13 @@ opencv = { version = "0.102", optional = true, default-features = false, feature
     "calib3d",
 ] }
 
+# 神经网络检测器（`vision_nn` feature 门控）：onnxruntime 跑位置/分类两个 ONNX。
+# 训练脚本、数据集与权重在 `train/`；默认关闭，检测层回退手写实现。
+ort = { version = "2.0.0-rc.15", optional = true }
+
 [features]
 rerun = ["dep:roplat_rerun"]
 # 图像检测交给 OpenCV：棋盘格黑块 + 亚像素角点、工作面圆孔轮廓。
 vision_cv = ["dep:opencv"]
+# 目标检测交给神经网络：位置（2 类分割）+ 分类（32x32 ROI），见 `vision/detect_nn.rs`。
+vision_nn = ["dep:ort"]
