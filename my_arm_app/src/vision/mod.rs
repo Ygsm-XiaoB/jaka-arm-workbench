@@ -30,6 +30,8 @@ pub mod calib;
 pub mod calibrate;
 // 相机源与预览单例（相机在视觉域：它要 FrameSource / open_source / PreviewSlot）
 pub mod camera;
+// 识别取帧落盘：原图 + 侧车 JSON（像素坐标/半径/类型），供神经网络训练与复盘
+pub mod capture;
 // 标定/记录/复位/录制/跟随的**菜单流程**
 pub mod calib_menu;
 // 板居中（自动内参 / 自动手眼 / 视位样本前的预处理）

@@ -6,8 +6,8 @@
 //! - **分类**：每个连通域在原图上裁 `max(2.4r, 10)` 的方形 ROI → 32×32 → 6 类（五类 + unknown）；
 //!   置信度低于 `min_cls_conf` 时保留位置、类型写 `"point"`；`cls_model` 为空则不做分类。
 //!
-//! 模型由 `train/` 下的脚本训练并导出 ONNX，路径见 `config.vision.detect`；`vision_nn`
-//! feature 关闭时本模块不参与编译，调用方回退手写检测器。
+//! 模型由 `train/` 下的脚本训练并导出 ONNX，路径见 `config.vision.detect`；`vision_nn` feature
+//! 关闭时本模块不参与编译，调用方回退手写检测器。onnxruntime 走 `load-dynamic`（DLL 随 exe 分发）。
 //!
 //! 不碰编号 / 板坐标系 / PnP / 板系归一化：只做"像素 → 结构"。
 
@@ -50,7 +50,11 @@ pub fn detect(cfg: &AppConfig, gray: &[u8], w: u32, h: u32) -> Result<Vec<Featur
 }
 
 fn load(cfg: &AppConfig) -> Result<Models> {
-    let env = ort::environment::init().build().context("初始化 onnxruntime 失败")?;
+    let dll = find_ort_dll()?;
+    let env = ort::environment::init_from(&dll)
+        .with_context(|| format!("加载 onnxruntime 失败：{}", dll.display()))?
+        .build()
+        .context("初始化 onnxruntime 失败")?;
     let pos_path = resolve(&cfg.vision.detect.pos_model)?;
     let pos = Session::builder(&env)?
         .commit_from_file(&pos_path)
@@ -66,6 +70,43 @@ fn load(cfg: &AppConfig) -> Result<Models> {
         )
     };
     Ok(Models { pos, cls })
+}
+
+/// 解析 `onnxruntime.dll`：`ORT_DYLIB_PATH` → exe 目录 → cwd → exe 上 1~3 级。
+///
+/// 动态加载（`load-dynamic`）下 DLL 随 exe 分发，不链接进 exe；找不到时给出明确路径提示。
+fn find_ort_dll() -> Result<PathBuf> {
+    if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Ok(p);
+        }
+        bail!("ORT_DYLIB_PATH 指向的文件不存在：{}", p.display());
+    }
+    let name = "onnxruntime.dll";
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            cands.push(d.join(name));
+            let mut c = d.to_path_buf();
+            for _ in 0..=3 {
+                cands.push(c.join(name));
+                match c.parent() {
+                    Some(p2) => c = p2.to_path_buf(),
+                    None => break,
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cands.push(cwd.join(name));
+    }
+    for c in &cands {
+        if c.is_file() {
+            return Ok(c.clone());
+        }
+    }
+    bail!("找不到 {name}（试过：{cands:?}）；请把它放到 exe 同目录，或设置 ORT_DYLIB_PATH")
 }
 
 /// 解析模型路径：绝对路径直接用；相对路径依次试 cwd、exe 目录及其上 1~3 级

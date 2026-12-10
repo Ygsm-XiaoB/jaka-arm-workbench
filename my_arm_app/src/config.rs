@@ -97,6 +97,8 @@ pub struct VisionConfig {
     pub hole: VisionHoleConfig,
     /// 目标检测后端：神经网络（位置+分类解耦）或手写（经典）
     pub detect: VisionDetectConfig,
+    /// 识别取帧落盘（原图 + 侧车 JSON，供神经网络训练/复盘）
+    pub capture: VisionCaptureConfig,
     /// 跨视位校准（平面通道 + 孔通道的联合修正）
     pub stitch: VisionStitchConfig,
     /// 紧固件障碍建模（掩膜半径 / 障碍半径 / 加性高度余量 / 螺柱缺省）
@@ -251,6 +253,32 @@ impl Default for VisionDetectConfig {
             fg_thresh: 0.5,
             min_area_px: 12,
             min_cls_conf: 0.3,
+        }
+    }
+}
+
+/// 识别取帧落盘（`vision.capture` 段）。
+///
+/// `3.2`/`3.3` 每次识别把**原图**与**旁挂侧车 JSON**（检测器当时的像素坐标/半径/类型）
+/// 写到 `paths.vision_calib_dir/capture_<时间戳>/`，供神经网络训练与失败复盘。
+/// 只写检测结果，不改任何几何口径；写盘失败只打印一次、不影响识别主流程。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VisionCaptureConfig {
+    /// 是否保存（默认开；现场数据量大时可关）
+    pub enable: bool,
+    /// 每批最多保存多少帧
+    pub max_frames: usize,
+    /// 保存根目录；空 = `paths.vision_calib_dir`（再空则相对 `vision_calib`）
+    pub dir: String,
+}
+
+impl Default for VisionCaptureConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            max_frames: 10,
+            dir: String::new(),
         }
     }
 }
@@ -704,6 +732,7 @@ impl Default for VisionConfig {
             plane: VisionPlaneConfig::default(),
             hole: VisionHoleConfig::default(),
             detect: VisionDetectConfig::default(),
+            capture: VisionCaptureConfig::default(),
             stitch: VisionStitchConfig::default(),
             screw: VisionScrewConfig::default(),
         }

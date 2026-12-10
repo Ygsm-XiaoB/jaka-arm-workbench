@@ -107,10 +107,16 @@ def main():
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--neg-npz", nargs="*", default=[], help="外部负样本 npz（make_negatives.py 产物）")
     args = ap.parse_args()
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     xtr, ytr = build_split(args.data, seed=1)
+    for p in args.neg_npz:
+        z = np.load(p)
+        xtr = np.concatenate([xtr, z["x"]])
+        ytr = np.concatenate([ytr, z["y"]])
+        print(f"neg {p}: {len(z['y'])}", flush=True)
     xva, yva = build_split(args.val, seed=2)
     xte, yte = build_split(args.test, seed=3)
     print(f"train {len(ytr)} val {len(yva)} test {len(yte)} device {dev}", flush=True)

@@ -273,6 +273,16 @@ pub enum DetectMode {
     DryRun,
 }
 
+impl DetectMode {
+    /// 侧车 JSON 里的模式标记。
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Land => "land",
+            Self::DryRun => "dry_run",
+        }
+    }
+}
+
 /// 3.3 的主流程：取帧 → 检测 → 投影到面（排板区）→ 归并 → 尺寸筛查 → 落盘 → 下一批。
 ///
 /// 前置：内参、手眼已标定，且 `process_targets.json` 里已有 `surface`（2.4 至少建过基准面）。
@@ -306,6 +316,14 @@ impl DetectBackend {
         match self {
             Self::Nn => "神经网络",
             Self::Hand => "手写（经典）",
+        }
+    }
+
+    /// 侧车 JSON 里的后端标记。
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Nn => "nn",
+            Self::Hand => "hand",
         }
     }
 }
@@ -487,6 +505,19 @@ pub fn run_detect(
         surface_id: surface.surface_id.clone(),
         ..Default::default()
     };
+    // 取帧落盘：每批一个目录，原图与侧车成对保存（见 `vision/capture.rs`）。
+    // 失败只打印、不影响识别主流程。
+    let capture_dir = if cfg.vision.capture.enable {
+        match crate::vision::capture::make_dir(cfg) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                println!("[抓拍] 目录创建失败（{e:#}）：本批不落图");
+                None
+            }
+        }
+    } else {
+        None
+    };
     {
         // 相机源已在上面取好（`src_opt`）：板锚要用它，识别取帧也用它。
         let mut frames_used = 0usize;
@@ -511,6 +542,21 @@ pub fn run_detect(
             };
             frames_used += 1;
             let det = detect_frame(cfg, frame, kinds, &kcfg, backend)?;
+            // 旁挂侧车：原图 + 像素坐标/半径/类型（供训练与复盘；`observations[]` 只有毫米坐标）
+            if let Some(dir) = capture_dir.as_ref() {
+                if frames_used <= cfg.vision.capture.max_frames {
+                    if let Err(e) = crate::vision::capture::save_frame(
+                        dir,
+                        frame,
+                        &det,
+                        frames_used,
+                        mode.tag(),
+                        backend.tag(),
+                    ) {
+                        println!("[抓拍] 第 {frames_used} 帧保存失败（{e:#}）");
+                    }
+                }
+            }
             for d in det {
                 let Some((u, v, p_p)) = project_to_surface(
                     d.u_px,

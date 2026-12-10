@@ -120,7 +120,9 @@ python scripts\eval_decoupled.py --test data\test_relabel --unet out\unet_pos\un
 }
 ```
 
-- 编译带 `--features vision_nn`；不带该 feature 时 `backend="nn"` 会自动回退手写检测器并打印提示。
+- 两个后端**默认都关**：`cargo build` 是纯手写、无 DLL。显式开启：
+  `--features vision_nn`（NN 检测）、`--features vision_cv`（OpenCV 标定）；生产两者都开 `--features vision_cv,vision_nn`。
+- `vision_nn` 走 `load-dynamic`：运行时 `onnxruntime.dll` 与 exe 同目录即可。
 - `3.2` 用 `backend` 默认值；`3.3` 启动时先选后端（1 神经网络 / 2 手写）。
 
 ## 8. 注意
