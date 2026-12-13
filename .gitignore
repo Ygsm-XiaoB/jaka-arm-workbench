@@ -54,3 +54,6 @@ yansh.m
 **/__pycache__/
 *.pyc
 my_arm_app/train/data/
+
+# 不再推送：视觉伺服误差分析的 idea 草稿（R32-68 按要求从仓库移除，这里再加一道防误恢复）
+docs/视觉伺服中误差分析idea.md
