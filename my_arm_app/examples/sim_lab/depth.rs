@@ -74,9 +74,12 @@ fn run_one(cfg: &config::AppConfig, s: &mut Synth) -> Result<(usize, usize, f64,
     let total = s.frames;
     let mut k = 0usize;
     let t0 = std::time::Instant::now();
+    // 基准面系 = 基座系（仿真里工件放在 z=0 平面上），所以 `t_b_p` 取单位阵
+    let t_b_p = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
     let scan = surface_scan::depth_cloud_from_frames(
         cfg,
         t_b_ci,
+        t_b_p,
         None,
         || {
             if k >= total {

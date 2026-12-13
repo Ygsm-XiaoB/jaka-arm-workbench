@@ -329,6 +329,10 @@ impl DetectBackend {
 }
 
 /// 按后端分派到具体检测器；`kinds` 非空时只保留请求的类型（NN 侧按分类结果过滤）。
+///
+/// `cfg` 只在 `vision_nn` 分支里用（加载神经网络模型）；不带该 feature 编译时它是未使用的，
+/// 但签名必须保持一致——两种构建下调用方是同一份代码。
+#[cfg_attr(not(feature = "vision_nn"), allow(unused_variables))]
 fn detect_frame(
     cfg: &AppConfig,
     frame: &crate::vision::Frame,
@@ -426,10 +430,17 @@ pub fn run_detect(
     // `delta` = 旧 `p` 系 → 当前工件位置（`b` 系）；首件时是恒等。
     let m = surface.t_b_p_now().context("surface 的工件位姿不合法")?;
     let delta = m.into_inner() * t_b_p.inverse();
-    // 相机源**只在现场抓帧时**打开：用外部帧（`3.2` 的一次取帧 / 离线仿真）时不需要相机，
+    // 相机源**只在现场抓帧时**才取：用外部帧（`3.2` 的一次取帧 / 离线仿真）时不需要相机，
     // 下面两个用点都在"必须有源"的分支里。
+    //
+    // 取之前先 `ensure_preview_source`：槽位里没源就先开一个。否则上一条命令若异常退出、
+    // 没把源放回，这里会直接拿到 `None` 报"相机没打开"，而现场看不出是自己把相机弄丢的。
     let mut src_opt = if pre_frames.is_none() {
-        Some(crate::vision::camera::take_source().context("相机没打开")?)
+        crate::vision::camera::ensure_preview_source(cfg);
+        Some(crate::vision::camera::take_source().context(
+            "相机没打开：取帧源槽位是空的，且重新打开也失败了\
+             （相机被占用 / 断连 / 被别的程序抢走）",
+        )?)
     } else {
         None
     };
@@ -466,11 +477,22 @@ pub fn run_detect(
     let t_ci_p = t_b_ci_eff.inverse() * t_b_p;
 
     let names: Vec<&str> = kinds.iter().map(|k| k.title()).collect();
-    println!();
-    println!(
-        "== 3.3 工作点位识别（{}）==",
-        if names.is_empty() { "全部支持的类型".to_string() } else { names.join(" / ") }
-    );
+    if mode == DetectMode::DryRun {
+        // 3.2 建面前的预检。**结果有两个用途**：挖螺钉/凸台的洞（掩膜），以及面建成后由
+        // `refine_landed` 精修成工作点、随面一起写进 `points[]`——所以它不是纯掩膜。
+        // 不另打 3.3 的标题：现场看到 `== 3.3 ==` 会以为工作面失败后流程跑串了。
+        println!();
+        println!(
+            "== 3.2 建面前的特征预检（结果：挖洞 + 落盘为工作点）· {} ==",
+            if names.is_empty() { "全部".to_string() } else { names.join(" / ") }
+        );
+    } else {
+        println!();
+        println!(
+            "== 3.3 工作点位识别（{}）==",
+            if names.is_empty() { "全部支持的类型".to_string() } else { names.join(" / ") }
+        );
+    }
     println!(
         "[识别] 使用面 surface_id={}（{} 片）；点会落在**同一张面**上",
         if surface.surface_id.is_empty() { "（未建，按基准面）" } else { surface.surface_id.as_str() },
@@ -495,8 +517,6 @@ pub fn run_detect(
         t.inverse().translation.vector
     };
     let mut rows: Vec<LandedObs> = Vec::new();
-    // 落在板区被排掉的检出个数（按帧累计，只用于打印——同一个黑格会被数 `want` 次）
-    let mut excluded_board = 0usize;
     // 深度判读：`(u,v)` 恒在 `p` 系，开关键制
     let report_depth = cfg.vision.camera.depth.enable && cfg.vision.camera.depth.apply_hole;
     let mut depth_miss: std::collections::BTreeMap<crate::vision::depth::DepthMiss, usize> =
@@ -572,12 +592,9 @@ pub fn run_detect(
                     batch.dropped += 1;
                     continue;
                 };
-                // 板区排除：板上的黑格在连拍里帧帧都在，帧数筛查与尺寸筛查都拦不住，
-                // 所以必须在**归并之前**排掉。判据在 `p` 系，`(u,v)` 本身就是 `p` 系，直接用。
-                if crate::vision::hole::in_board_region(u, v, &cfg.vision.target) {
-                    excluded_board += 1;
-                    continue;
-                }
+                // 不在这里判板区：`project_to_surface` 走 `hit_ray`，域外（含板区那种落在面
+                // 定义域之外的）根本交不到面，已经被计入 `batch.dropped`。判据统一成"在不在
+                // 工作面定义域内"，比按标定板占地画一个矩形更贴近真实语义。
                 // 深度判读（只对圆孔）：给 `observations[]` 留下真实面高与局部法向。
                 // **不改 (u,v)**——点位由面求交给（面点同源），深度只作诊断留档。
                 let mut hole_depth = None;
@@ -621,10 +638,16 @@ pub fn run_detect(
             }
         }
     }
-    // 现场路径：把源还给预览（原行为）。用外部帧时不碰相机——离线/仿真根本没有相机，
-    // 这一步放在这里会让整个离线调用在最后一秒去开硬件。
-    if pre_frames.is_none() {
-        crate::vision::camera::ensure_preview_source(cfg);
+    // 现场路径：把取走的源**原样放回槽位**，不要先置空再让 `ensure_preview_source` 重开。
+    //
+    // `ensure_preview_source` 内部是先 `take_source` 再 `open_src`：此刻 `src_opt` 还活着、
+    // 设备仍被它占着，重开必然失败，而那条路径是**静默**的（每条命令前都要调，不能刷屏）。
+    // 结果槽位就这么空着，下一条命令 `take_source()` 拿到 `None`，报"相机没打开"——
+    // 现场表现是"3.3 第一次能跑、之后每次都报相机没打开"。
+    //
+    // 用外部帧（`3.2` 的一次取帧 / 离线仿真）时 `src_opt` 本就是 `None`，这里自然不动相机。
+    if let Some(s) = src_opt.take() {
+        crate::vision::camera::put_source(s);
     }
     if rows.is_empty() && mode == DetectMode::DryRun {
         println!("[识别] 没有检出任何特征（只识别模式，返回空：3.2 会按裸点云建面）");
@@ -635,13 +658,6 @@ pub fn run_detect(
         "没有检出合格特征：确认标记在工作面上、对比度够、尺寸在阈值内\
          （`vision.hole.threshold` / `KindCfg`）"
     );
-    if excluded_board > 0 {
-        let ((u0, u1), (v0, v1)) = crate::vision::hole::board_region_mm(&cfg.vision.target);
-        println!(
-            "[识别] 排除 {excluded_board} 个落在板区（u {u0:.0}~{u1:.0}mm / v {v0:.0}~{v1:.0}mm）\
-             的检出——板上的黑格不算点位（按帧计）"
-        );
-    }
     // 深度判读汇总：**一个都没用上**是最需要被看见的情况——否则"开关开着、结果和没开一样"。
     if report_depth {
         let used = rows.iter().filter(|r| r.normal_ok).count();

@@ -83,7 +83,7 @@ pub const PARAM_LEN: usize = 10;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct FitStat {
-    /// 点到面距离的均方根（mm）
+    /// 点到面距离的均方根（mm）——**含离群点**，所以它同时反映面形与"有多少点根本没测准"
     pub rms_mm: f64,
     /// 最大偏差（mm）
     pub max_mm: f64,
@@ -95,7 +95,37 @@ pub struct FitStat {
     pub source: String,
     /// 几何精修是否收敛；`false` 时只允许诊断与预演
     pub fitted: bool,
+    /// **主体区** rms（mm）：剔除 `|e| > REJECT_MM` 的点后重算的均方根。
+    ///
+    /// 为什么必须和 [`Self::rms_mm`] 一起看：两者在深度点云上能差 3 倍以上
+    /// （离线实测全场 5.03mm / 主体 1.54mm）。`rms_mm` 里混着"边缘飞点占多少"，
+    /// 而识别与加工真正用得到的是主体区的精度。**只看 `rms_mm` 会被骗**：
+    /// 域扩到桌面上时大片平坦背景反而把残差摊薄，`rms_mm` 会变好（实测 2.258 / 3.006mm）。
+    pub rms_body_mm: f64,
+    /// 残差绝对值的中位数（mm）——对少数极端值不敏感，适合跨批次横向比。
+    pub p50_mm: f64,
+    /// 残差绝对值的 95 分位（mm）——"最差的那 5%"有多差，配 [`Self::max_mm`] 看尾巴。
+    pub p95_mm: f64,
+    /// **有符号残差的均值**（mm）——面整体被抬高（正）或压低（负）多少，即系统偏置。
+    ///
+    /// 它与 [`Self::rms_body_mm`] 是两个不同的病：`rms` 大是"点散得乱"，
+    /// 偏置大是"整张面系统性错位"。后者对加工更致命（整体偏移直接进工具—工件层），
+    /// 而且**靠加帧、加密度都压不下来**——离线实测收缩 5% 让偏置从 1.05mm 掉到 0.04mm，
+    /// 同期 `rms` 几乎没变（2.33 → 2.35）。所以验证"域收缩有没有用"要看这个数，不是看 `rms`。
+    pub mean_signed_mm: f64,
+    /// **离群率**（0~1）：`|e| > REJECT_MM` 的点占参与拟合点的比例。
+    ///
+    /// 深度点云上这个数就是"反光失效 / 边缘飞点的占比"，实测 32%~57%。
+    /// 它不是噪声指标，是**可用性**指标：超过 50% 说明这个视位/这个材质在当前曝光下
+    /// 拍出来的深度大半不可信，换算法没有意义，得改照明或表面处理。
+    pub outlier_frac: f64,
 }
+
+/// 判"不可信点"的绝对阈值（mm）：与离线实验（E6 迭代残差剔除）同口径。
+///
+/// 只用于**统计** [`FitStat::rms_body_mm`] 与 [`FitStat::outlier_frac`]，不参与拟合本身——
+/// 拟合里的剔除阈值是自适应的（`3σ` 与它的较大者，见 `surface_scan::reject_residual_outliers`）。
+pub const REJECT_MM: f64 = 3.0;
 
 impl Default for FitStat {
     fn default() -> Self {
@@ -106,6 +136,69 @@ impl Default for FitStat {
             cond: 0.0,
             source: "plane".to_string(),
             fitted: true,
+            rms_body_mm: 0.0,
+            p50_mm: 0.0,
+            p95_mm: 0.0,
+            mean_signed_mm: 0.0,
+            outlier_frac: 0.0,
+        }
+    }
+}
+
+/// 一批**有符号**残差（mm）的概括，产出 [`FitStat`] 里全部统计字段。
+///
+/// 深度点云与 CAD 点云的残差定义不同（前者是点到二次面距离，后者是 NURBS 的 `z` 差），
+/// 但**概括口径必须一致**，否则两种来源的 `rms` 没法横向比——所以两者都走这里。
+///
+/// 收**有符号**值而不是绝对值，是因为偏置（[`FitStat::mean_signed_mm`]）只能从符号看出来：
+/// 先取绝对值就再也分不清"面整体偏高"和"点散得乱"。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResidSummary {
+    /// 参与统计的点数（= 残差可算出来的点数，梯度退化的那些不进）
+    pub n: usize,
+    pub rms_mm: f64,
+    pub rms_body_mm: f64,
+    pub p50_mm: f64,
+    pub p95_mm: f64,
+    pub max_mm: f64,
+    pub mean_signed_mm: f64,
+    pub outlier_frac: f64,
+}
+
+impl ResidSummary {
+    /// `res_mm` 会被就地排序；`thresh_mm` 是离群阈值（传 `<= 0` 时按 [`REJECT_MM`]）。
+    pub fn from_signed(res_mm: Vec<f64>, thresh_mm: f64) -> Self {
+        if res_mm.is_empty() {
+            return Self::default();
+        }
+        let n = res_mm.len();
+        let sum2 = res_mm.iter().map(|e| e * e).sum::<f64>();
+        let rms = (sum2 / n as f64).sqrt();
+        let mean_signed = res_mm.iter().sum::<f64>() / n as f64;
+        // 后面一律按绝对值：分位、离群率、主体 rms 都是"偏差大小"的口径
+        let mut abs: Vec<f64> = res_mm.iter().map(|e| e.abs()).collect();
+        let max = abs.iter().copied().fold(0.0_f64, f64::max);
+        abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let q = |f: f64| -> f64 {
+            let i = ((n - 1) as f64 * f).round() as usize;
+            abs[i.min(n - 1)]
+        };
+        let lim = if thresh_mm > 0.0 { thresh_mm } else { REJECT_MM };
+        let body: Vec<f64> = abs.iter().copied().filter(|&e| e <= lim).collect();
+        let rms_body = if body.is_empty() {
+            rms
+        } else {
+            (body.iter().map(|e| e * e).sum::<f64>() / body.len() as f64).sqrt()
+        };
+        Self {
+            n,
+            rms_mm: rms,
+            rms_body_mm: rms_body,
+            p50_mm: q(0.5),
+            p95_mm: q(0.95),
+            max_mm: max,
+            mean_signed_mm: mean_signed,
+            outlier_frac: 1.0 - body.len() as f64 / n as f64,
         }
     }
 }
@@ -114,6 +207,18 @@ impl FitStat {
     /// 单片拟合是否可用于生成轨迹：残差与可辨识性都要过门。
     pub fn usable(&self) -> bool {
         self.fitted && self.rms_mm <= 0.5 && self.max_mm <= 1.5 && self.cond <= 1e3
+    }
+
+    /// 把 [`ResidSummary`] 的统计字段搬到本结构里（其余字段不动）。
+    pub fn with_summary(mut self, s: ResidSummary) -> Self {
+        self.rms_mm = s.rms_mm;
+        self.rms_body_mm = s.rms_body_mm;
+        self.p50_mm = s.p50_mm;
+        self.p95_mm = s.p95_mm;
+        self.max_mm = s.max_mm;
+        self.mean_signed_mm = s.mean_signed_mm;
+        self.outlier_frac = s.outlier_frac;
+        self
     }
 }
 
@@ -1816,33 +1921,29 @@ fn refine(start: &[f64; PARAM_LEN], pts: &[na::Vector3<f64>]) -> ([f64; PARAM_LE
     (p, converged)
 }
 
-/// 残差统计（`rms` / `max` / `cond` 用 `JᵀJ` 的条件数近似）。
+/// 残差统计（`rms` / 主体 `rms` / 分位 / 离群率 / `max` / `cond` 用 `JᵀJ` 的条件数近似）。
 fn residual_stat(
     params: &[f64; PARAM_LEN],
     pts: &[na::Vector3<f64>],
     source: &str,
     fitted: bool,
 ) -> FitStat {
-    let mut sum = 0.0;
-    let mut max = 0.0_f64;
-    let mut n_ok = 0usize;
+    let mut e: Vec<f64> = Vec::with_capacity(pts.len());
     for x in pts {
         if let Some(s) = signed_distance(params, x) {
-            let mm = s * 1000.0;
-            sum += mm * mm;
-            max = max.max(mm.abs());
-            n_ok += 1;
+            // 保留符号：偏置（`mean_signed_mm`）只能从符号看出来
+            e.push(s * 1000.0);
         }
     }
-    let rms = if n_ok > 0 { (sum / n_ok as f64).sqrt() } else { f64::INFINITY };
+    let summary = ResidSummary::from_signed(e, REJECT_MM);
     FitStat {
-        rms_mm: rms,
-        max_mm: max,
-        n: n_ok,
+        n: summary.n,
         cond: cond_of(params, pts),
         source: source.to_string(),
         fitted,
+        ..FitStat::default()
     }
+    .with_summary(summary)
 }
 
 /// 用"点到面距离"对参数的条件数（简化：参数相关矩阵的秩估计）。
@@ -2295,6 +2396,41 @@ mod tests {
         let f = fit_patch(&pts, identity_pose7(), "probe").expect("平面拟合");
         assert!(f.fit.rms_mm < 0.05);
         assert!((frobenius_a(&f.params)).abs() < 1e-9, "平面应解出 A=0");
+    }
+
+    /// 马鞍面（双曲抛物面）`z = (x² − y²)/R` 是**标准二次面**，二次隐式必须能精确表示它。
+    ///
+    /// 这条单测的意义不在"能不能拟合"，而在**定位现场那个 7~9mm 从哪来**：
+    /// 离线数据（马鞍面工件）的二次面 rms 长期报 7.7~8.5mm，是同形状的 4~5 倍。
+    /// 如果无噪声的合成马鞍面也拟不到 0.05mm，问题在 `fit_patch`（SVD 初值 / GN 精修），
+    /// 不在点云；如果拟得上，问题就是坏点 + 分布，剔除才该是主攻方向。
+    #[test]
+    fn fit_saddle_needs_quadric_not_plane() {
+        // 200×200mm、R=520mm（与现场工件同量级），边长 20mm 栅格
+        let r = 0.520_f64;
+        let mut pts = Vec::new();
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let x = (i as f64 / 20.0 - 0.5) * 0.200;
+                let y = (j as f64 / 20.0 - 0.5) * 0.200;
+                let z = 0.260 + (x * x - y * y) / r; // 260mm 工作距离处
+                pts.push(v(x, y, z));
+            }
+        }
+        let f = fit_patch(&pts, identity_pose7(), "depth").expect("马鞍面拟合");
+        assert!(
+            f.fit.rms_mm < 0.05,
+            "合成马鞍面无噪声，二次面应精确表示它：rms={:.3}mm（>0.05 说明 fit_patch 本身有问题）",
+            f.fit.rms_mm
+        );
+        // 加 0.3mm 白噪声后仍应远好于 1mm
+        let mut noisy = pts.clone();
+        for (k, p) in noisy.iter_mut().enumerate() {
+            p.z += 0.3e-3 * (((k * 2654435761) % 1000) as f64 / 500.0 - 1.0);
+        }
+        let g = fit_patch(&noisy, identity_pose7(), "depth").expect("带噪马鞍面拟合");
+        assert!(g.fit.rms_mm < 1.0, "0.3mm 白噪声下 rms={:.3}mm 偏大", g.fit.rms_mm);
+        assert!(g.fit.rms_body_mm < 1.0, "主体 rms={:.3}mm", g.fit.rms_body_mm);
     }
 
     /// 配准：已知刚体变换的 4 个点应被复原。

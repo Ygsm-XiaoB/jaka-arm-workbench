@@ -50,6 +50,12 @@ pub fn run_calib(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
     // ---- 2) 连拍 + 逐帧 PnP ----
     let want = cfg.vision.plane.frames.max(3);
     camera::ensure_preview_source(cfg);
+    // 曝光自适应：基准面建系同样靠棋盘格检出，背景深/板反光时先扫一档能检出的曝光。
+    // 扫不出来不中止——建系会因检不出板而自己报错，那时原因更具体。
+    let _exposure_guard = crate::vision::exposure::best_effort(
+        cfg,
+        "——若建系时检不出棋盘格，请挪板/调光后重来",
+    );
     let samples = {
         let mut src = camera::take_source().context("相机没打开（先做 2.1 内参，确保相机可用）")?;
         let r = collect_frames(&mut *src, cfg, want);
@@ -483,6 +489,12 @@ pub fn run_batch_sample(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<(
     offer_reset_to_pose(cfg, robot)?;
     let want = cfg.vision.plane.frames.max(3);
     camera::ensure_preview_source(cfg);
+    // 曝光自适应：与 2.4 同一套判据（基准面建系同样靠棋盘格检出）。
+    // 扫不出来不中止：手动模式下人就在旁边，可以自己换位姿或调光。
+    let _exposure_guard = crate::vision::exposure::best_effort(
+        cfg,
+        "——若这一帧也检不出，请挪板/换位姿/调光后重来",
+    );
     let samples = {
         let mut src = camera::take_source().context("相机没打开（先做 2.1 内参，确保相机可用）")?;
         let r = collect_frames(&mut *src, cfg, want);
@@ -624,6 +636,12 @@ pub fn run_auto_samples(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<(
     std::fs::create_dir_all(&save_dir).ok();
 
     let src = camera::src_slot();
+    // 曝光自适应：自动遍历要走 21 个位姿，开跑前先保证"当前位姿能检出板"。
+    // 扫不出来不中止——后面的位姿退让（退向起始位姿）会兜底。
+    let _exposure_guard = crate::vision::exposure::best_effort(
+        cfg,
+        "，靠后续的位姿退让兜底",
+    );
     // 先把板居中并摆正（有内参 + 手眼，走完整的 PnP 档）
     if let Err(e) = crate::vision::center::auto_center(
         cfg,
@@ -648,9 +666,13 @@ pub fn run_auto_samples(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<(
     let mut solver = KinematicsSolver::new()?;
     let (mut ok, mut skipped) = (0usize, 0usize);
     for (k, dlt) in deltas.iter().enumerate() {
-        // 视野自适应：先按 100% 幅度走；看不到板就缩到 2/3，再不行 1/3，还不行放弃这个位姿。
-        // 判据是"这一档能不能检出一组合格角点"，与板是否完整可见等价。
         let mut got: Option<((Iso, usize, f64), Iso)> = None;
+        // 视野自适应：先按 100% 幅度走；看不到板就缩到 2/3，再不行 1/3，还不行放弃这个位姿。
+        //
+        // 缩的是**关节增量的幅度**（`dlt` 同时含平移与旋转），`div` 越小位置越贴近起始位姿
+        // `q0`，所以这三档本质是**退向起点**——与"沿光轴后退"不是一回事：后者是把相机
+        // 从工件上拉开、退到 `q0` 之外，那是复位流程 `reset::search_back_step` 的做法
+        // （目标丢了才用）。这里板是固定不动的，退到起点就够了。
         for (stage, div) in [(0usize, 1.0f64), (1, 2.0 / 3.0), (2, 1.0 / 3.0)] {
             let mut target = q0;
             for j in 0..6 {
@@ -658,7 +680,7 @@ pub fn run_auto_samples(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<(
             }
             if stage > 0 {
                 println!(
-                    "  [退让 {}/3] 上一档看不到板，幅度缩到 {}%",
+                    "  [退让 {}/3] 上一档看不到板，退回到起始位姿的 {}% 处",
                     stage,
                     (div * 100.0).round() as i32
                 );

@@ -55,6 +55,7 @@ type ObError = c_void;
 type ObPipeline = c_void;
 type ObConfig = c_void;
 type ObFrame = c_void;
+type ObDevice = c_void;
 // 彩色流
 const OB_STREAM_COLOR: i32 = 2; // `ob_stream_type`：彩色流（`ObTypes.h`）。
 const OB_FRAME_COLOR: i32 = 2;  // `ob_frame_type`：彩色帧（`ObTypes.h`）。
@@ -63,11 +64,15 @@ const OB_FORMAT_MJPG: i32 = 5;  // `ob_format`：MJPEG（`ObTypes.h`，别名 `O
 const OB_STREAM_DEPTH: i32 = 3; // `ob_stream_type`：深度流（`ObTypes.h`，**=3，不是 1**）。
 const OB_FRAME_DEPTH: i32 = 3;  // `ob_frame_type`：深度帧（`ObTypes.h`，**=3**）。
 const OB_FORMAT_Y16: i32 = 8;   // `ob_format`：Y16、16 位单通道（`ObTypes.h`，**=8**）。深度值单位 0.1mm。
-const DEPTH_W: u32 = 640;       // 深度流的请求分辨率（对齐后实际输出会变成彩色分辨率，由 `take_depth` 动态读取）。
-const DEPTH_H: u32 = 480;
+const DEPTH_W: u32 = 1280;      // 深度流请求分辨率的历史默认值；实际由 `CameraDepthConfig::stream_width/height` 决定。
+const DEPTH_H: u32 = 800;       // 为什么取 1280×800（而不是 640×480），见 `OrbbecFrameSource::new` 的文档注释。
 // 对齐模式（`ObTypes.h` 的 `ob_align_mode`）：0=DISABLE / 1=D2C_HW / 2=D2C_SW / 3=C2D_SW。
 // 实测 SW(2) 在 Gemini 305 上**不生效**（深度仍出 640×480 原生分辨率），先试硬件 D2C(1)。
 const OB_ALIGN_D2C_HW: i32 = 1;
+// 彩色曝光属性（`Property.h`）：2000=自动曝光开关、2001=曝光值、2003=自动白平衡。
+// 标定前的曝光搜索要用它们——背景深、标定板反光时，自动曝光会把板冲成死白或压成全黑。
+const OB_PROP_COLOR_AUTO_EXPOSURE_BOOL: i32 = 2000;
+const OB_PROP_COLOR_EXPOSURE_INT: i32 = 2001;
 
 #[link(name = "OrbbecSDK")]
 unsafe extern "C" {
@@ -94,6 +99,24 @@ unsafe extern "C" {
         error: *mut *mut ObError,
     );
     fn ob_pipeline_stop(pipeline: *mut ObPipeline, error: *mut *mut ObError);
+    fn ob_pipeline_get_device(pipeline: *const ObPipeline, error: *mut *mut ObError) -> *mut ObDevice;
+    fn ob_device_set_bool_property(
+        device: *mut ObDevice,
+        property_id: i32,
+        value: bool,
+        error: *mut *mut ObError,
+    );
+    fn ob_device_set_int_property(
+        device: *mut ObDevice,
+        property_id: i32,
+        value: i32,
+        error: *mut *mut ObError,
+    );
+    fn ob_device_get_bool_property(
+        device: *mut ObDevice,
+        property_id: i32,
+        error: *mut *mut ObError,
+    ) -> bool;
     fn ob_pipeline_wait_for_frameset(
         pipeline: *mut ObPipeline,
         timeout_ms: u32,
@@ -184,9 +207,27 @@ impl OrbbecFrameSource {
     /// `depth_enable=false` 时**不请求深度流**：只有一路彩色，`Frame.depth` 恒为 `None`，
     /// 行为与"只用彩色"完全一致。现场若发现 IR 投射器在开深度时会污染棋盘格灰度
     /// （一块亮一块暗），可以用这个开关做 A/B 对比。
-    pub fn new(width: u32, height: u32, fps: u32, depth_enable: bool) -> anyhow::Result<Self> {
+    ///
+    /// **`depth_w × depth_h` 是"向 SDK 请求"的深度流分辨率**，与最终帧尺寸不必相等：
+    /// 开了 D2C 硬件对齐后帧会被重投影成彩色分辨率（`take_depth` 动态读实际宽高）。
+    /// **这个参数直接决定双目视差的原始分辨率**，而视差精度是 `δz = z²/(fB)·δd` 里的 `δd`——
+    /// 所以它比"最终帧看起来多清"重要得多。`Gemini 305` 的 IR 传感器原生 1280×800，
+    /// 请求 640×480 时 SDK 要**降采样视差图**，`δd` 折算到毫米就翻倍；反过来请求
+    /// 1280×800 再让 D2C 对齐到同样 1280×800，重投影是同尺寸、几乎无损。
+    /// 默认 640×480 是历史行为（当时为了开流稳），**换 1280×800 前必须做 A/B**。
+    pub fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        depth_enable: bool,
+        depth_w: u32,
+        depth_h: u32,
+    ) -> anyhow::Result<Self> {
         if width == 0 || height == 0 || fps == 0 {
             bail!("取流参数非法：{width}x{height}@{fps}");
+        }
+        if depth_enable && (depth_w == 0 || depth_h == 0) {
+            bail!("深度流分辨率非法：{depth_w}x{depth_h}");
         }
 
         let mut err: *mut ObError = ptr::null_mut();
@@ -252,8 +293,8 @@ impl OrbbecFrameSource {
                 ob_config_enable_video_stream(
                     config,
                     OB_STREAM_DEPTH,
-                    DEPTH_W,
-                    DEPTH_H,
+                    depth_w,
+                    depth_h,
                     fps,
                     OB_FORMAT_Y16,
                     &mut err,
@@ -264,7 +305,7 @@ impl OrbbecFrameSource {
             match unsafe { take_error(err) } {
                 Some(m) => {
                     eprintln!(
-                        "[vision] 深度流 {DEPTH_W}x{DEPTH_H}@{fps} Y16 启用失败（{m}）：\
+                        "[vision] 深度流 {depth_w}x{depth_h}@{fps} Y16 启用失败（{m}）：\
                          本次运行退回单目 PnP，深度增强不生效"
                     );
                     false
@@ -286,7 +327,7 @@ impl OrbbecFrameSource {
 
         if depth_ok {
             println!(
-                "[vision] Orbbec Gemini 305：彩色流 {width}x{height}@{fps} MJPG + 深度流 {DEPTH_W}x{DEPTH_H} Y16 已启动（D2C 硬件对齐）"
+                "[vision] Orbbec Gemini 305：彩色流 {width}x{height}@{fps} MJPG + 深度流请求 {depth_w}x{depth_h} Y16 已启动（D2C 硬件对齐后按彩色分辨率输出）"
             );
         } else if depth_enable {
             println!(
@@ -575,6 +616,52 @@ impl FrameSource for OrbbecFrameSource {
 
     fn frame_interval(&self) -> Duration {
         Duration::from_micros(1_000_000 / self.fps.max(1) as u64)
+    }
+
+    // ---- 彩色曝光控制（标定前的曝光搜索用） ----
+    //
+    // 注意 `ob_pipeline_get_device` 返回的设备**由 pipeline 持有**，不能 `ob_delete_device`，
+    // 否则 pipeline 析构时会二次释放。这里只借来设属性，用完不管。
+
+    fn set_auto_exposure(&mut self, on: bool) -> anyhow::Result<()> {
+        let dev = self.require_device()?;
+        let mut err: *mut ObError = ptr::null_mut();
+        unsafe {
+            ob_device_set_bool_property(dev, OB_PROP_COLOR_AUTO_EXPOSURE_BOOL, on, &mut err);
+        }
+        check_err!(err, "设置彩色自动曝光 ");
+        Ok(())
+    }
+
+    fn set_exposure_value(&mut self, value: i32) -> anyhow::Result<()> {
+        let dev = self.require_device()?;
+        let mut err: *mut ObError = ptr::null_mut();
+        unsafe {
+            ob_device_set_int_property(dev, OB_PROP_COLOR_EXPOSURE_INT, value, &mut err);
+        }
+        check_err!(err, "设置彩色曝光值 ");
+        Ok(())
+    }
+
+    fn get_auto_exposure(&mut self) -> anyhow::Result<bool> {
+        let dev = self.require_device()?;
+        let mut err: *mut ObError = ptr::null_mut();
+        let v = unsafe { ob_device_get_bool_property(dev, OB_PROP_COLOR_AUTO_EXPOSURE_BOOL, &mut err) };
+        check_err!(err, "读取彩色自动曝光 ");
+        Ok(v)
+    }
+}
+
+impl OrbbecFrameSource {
+    /// 借出 `ob_device`（由 pipeline 持有，**不要删除**）。
+    fn require_device(&self) -> anyhow::Result<*mut ObDevice> {
+        let mut err: *mut ObError = ptr::null_mut();
+        let dev = unsafe { ob_pipeline_get_device(self.pipeline, &mut err) };
+        check_err!(err, "取 Orbbec 设备 ");
+        if dev.is_null() {
+            bail!("取 Orbbec 设备返回空指针");
+        }
+        Ok(dev)
     }
 }
 

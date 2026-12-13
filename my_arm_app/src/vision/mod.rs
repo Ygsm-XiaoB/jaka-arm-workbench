@@ -37,6 +37,7 @@ pub mod calib_menu;
 // 板居中（自动内参 / 自动手眼 / 视位样本前的预处理）
 pub mod center;
 pub mod detect;
+pub mod exposure;
 // 深度增强：用深度图修正板位姿的倾斜（只依赖 frame/pnp/config，detect 与 observe 都调它）
 pub mod depth;
 // 图像检测的 OpenCV 实现（`vision_cv` feature 门控；不开就只用手写的 detect/hole）

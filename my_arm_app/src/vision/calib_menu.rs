@@ -182,6 +182,8 @@ pub fn cmd_calib_intrinsics_manual(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) 
     // （`grab_points` 只在拍照那一下持锁）。相机没开就先补一个。
     let src = src_slot();
     ensure_preview_source(cfg);
+    // 曝光自适应：背景深、标定板反光时自动曝光会把板冲成死白或压成全黑，先确保检得出。
+    let _exposure_guard = crate::vision::exposure::best_effort(cfg, "——若拍不出棋盘格，请挪板/调光后重来");
     if let Ok(g) = src.lock() {
         if let Some(s) = g.as_ref() {
             println!("相机：{}", s.describe());
@@ -286,6 +288,8 @@ pub fn cmd_calib_intrinsics_auto(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) ->
 
     let src = src_slot();
     ensure_preview_source(cfg);
+    // 曝光自适应：整段自动走位期间必须同一曝光，否则亮度变化会被当成板动了。
+    let _exposure_guard = crate::vision::exposure::best_effort(cfg, "，整段自动走位仍用当前曝光");
     let calib_dir = calib_image_dir(cfg);
     std::fs::create_dir_all(&calib_dir)
         .with_context(|| format!("创建标定图目录失败：{}", calib_dir.display()))?;
@@ -410,6 +414,8 @@ pub fn cmd_handeye_manual(
     // 共享源（与预览线程共用锁）。
     let src = src_slot();
     ensure_preview_source(cfg);
+    // 曝光自适应：棋盘格要能检出，手眼才有的算。
+    let _exposure_guard = crate::vision::exposure::best_effort(cfg, "——手眼会因检不出板而报错");
     // 手眼取证目录：每成功记录一个位姿存一张图（与内参标定同款）。
     // 手眼失败时这些图能复盘"当时到底看到了什么"，也能离线重跑 PnP 检查 near/far 选支。
     let evidence = crate::vision::evidence_dir(cfg, "handeye");
@@ -486,6 +492,8 @@ pub fn cmd_handeye_auto(
 
     let src = src_slot();
     ensure_preview_source(cfg);
+    // 曝光自适应：整段自动走位期间必须同一曝光。
+    let _exposure_guard = crate::vision::exposure::best_effort(cfg, "，整段自动走位仍用当前曝光");
     let evidence = crate::vision::evidence_dir(cfg, "handeye");
     std::fs::create_dir_all(&evidence)
         .with_context(|| format!("创建手眼图目录失败：{}", evidence.display()))?;

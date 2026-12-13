@@ -23,6 +23,7 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use nalgebra as na;
@@ -52,6 +53,10 @@ pub fn from_plane(t_b_p: [f64; 7], plane_id: &str, z_mm: f64) -> Surface {
 /// **不在这里挖洞**：洞由上游（`depth_cloud_from_camera` 的 RGB 特征掩膜）在**像素域**挖好，
 /// 到这一步点云已经是"干净的面"。拿**旧面的障碍**在这里挖洞是错的——
 /// `3.2` 建的是新工作面，旧 `(u,v)` 描述的不是当前这张面（换件后更不代表螺钉位置）。
+///
+/// **深度来源先过一道迭代剔除**（[`reject_residual_outliers`]）：这是整条链上**唯一**
+/// 按残差剔点的地方。`probe`/`cad` 的点本身可信（示教点是人给的、STL 是模型），
+/// 只有相机深度会带着成片的反光飞点进来。
 pub fn from_points(
     points_w_m: &[na::Vector3<f64>],
     t_b_p: [f64; 7],
@@ -64,9 +69,16 @@ pub fn from_points(
         "拟合工作面至少要 3 个点（给了 {}）：示教 8~12 点、或导入点云/STL",
         points_w_m.len()
     );
-    let pts = thin(points_w_m, MAX_FIT_POINTS);
+    let mut pts = thin(points_w_m, MAX_FIT_POINTS);
+    // 深度的不可信点占比能到 30~57%，不剔的话全量最小二乘会被它们拉歪：报告口径下
+    // 全场 rms 5.03mm / 主体 1.54mm，差 3 倍多。
+    if source == "depth" {
+        pts = reject_residual_outliers(&pts, t_b_p);
+    }
     // 先试单片二次面（平面/柱/球/锥：闭式、逐位可验、参数少）；描述不了就降级为
     // **全局 NURBS**（存 NURBS、算 Bézier），与 `from_stl` 同一条策略。
+    // 控制点间距在这里定一次，两处降级用它——自适应模式下要看实际点数与 bbox（见 `NURBS_CTRL_MM`）
+    let ctrl_mm = pick_ctrl_mm(&pts);
     match fit_patch(&pts, t_b_p, source) {
         Ok(fitted) if fitted.fit.rms_mm <= 0.5 => {
             Ok(build_quadric(fitted, &pts, t_b_p, plane_id, model_id, source))
@@ -76,11 +88,21 @@ pub fn from_points(
                 "[面] 单片二次面残差 {:.2}mm 超限（门限 0.5mm）→ 降级为**全局 NURBS**（一次拟合、C² 连续）",
                 fitted.fit.rms_mm
             );
-            from_global_nurbs(&pts, t_b_p, plane_id, model_id, 20.0, source, None)
+            // depth 走带剔除的那条：上面 `reject_residual_outliers` 在二次面不可信时
+            // 是主动跳过的，真正剔点发生在这里（依据是 NURBS 面，见函数头）
+            if source == "depth" {
+                from_global_nurbs_robust(&pts, t_b_p, plane_id, model_id, ctrl_mm, source)
+            } else {
+                from_global_nurbs(&pts, t_b_p, plane_id, model_id, ctrl_mm, source, None)
+            }
         }
         Err(e) => {
             println!("[面] 二次面拟合不成立（{e}）→ 降级为**全局 NURBS**（一次拟合、C² 连续）");
-            from_global_nurbs(&pts, t_b_p, plane_id, model_id, 20.0, source, None)
+            if source == "depth" {
+                from_global_nurbs_robust(&pts, t_b_p, plane_id, model_id, ctrl_mm, source)
+            } else {
+                from_global_nurbs(&pts, t_b_p, plane_id, model_id, ctrl_mm, source, None)
+            }
         }
     }
 }
@@ -116,14 +138,18 @@ pub struct DepthScan {
 /// 再乘 `T_b_ci` 才落到基座系。降噪 + 扫描 + 挖洞要几十~几百毫秒，臂在动时**两次读位姿会错位**，
 /// 所以整批帧必须共用**取帧那一刻**的一个位姿（`surface_scan` 与 `3.3` 的粗识别同源）。
 ///
+/// **为什么还要 `t_b_p`**：分带与选域在"到基准面的高度"上做，不在相机深度上做——斜视时
+/// 深度图里那条线性倾斜会被基准面吸收掉，判据的单位也变成物理毫米。反投影仍用相机深度。
+///
 /// `robot` 只给"粗识别掩膜"用：`run_detect` 在**已给位姿**时不会读它，所以离线/仿真
 /// 传 `None` 也能跑**完整**链（掩膜照常，读的是工序文件里的 `surface` 与板区）。
 ///
 /// `grab` 返回 `None` 表示这一帧没取到（相机没起来 / 丢帧），与现场路径的"跳过该帧"一致。
-/// `release` 在"帧取齐、段中值压完"那一刻调用一次——现场用它把相机源还回去，离线传 `|| {}`。
+/// `release` 在"帧取齐、段内鲁棒均值压完"那一刻调用一次——现场用它把相机源还回去，离线传 `|| {}`。
 pub fn depth_cloud_from_frames<F, R>(
     cfg: &crate::config::AppConfig,
     t_b_ci: crate::vision::Iso,
+    t_b_p: [f64; 7],
     robot: Option<&std::sync::Arc<std::sync::Mutex<libjaka::JakaA5>>>,
     mut grab: F,
     release: R,
@@ -133,24 +159,33 @@ where
     R: FnOnce(),
 {
     crate::vision::ensure_calibrated(cfg)?;
+    // 曲率惩罚是 `from_global_nurbs` 的内部开关（`&self` 之外没有配置通道，见
+    // `NURBS_CURV_K` 的说明），在这里按本次调用的配置设一次。
+    set_nurbs_curv_lambda(cfg.vision.camera.depth.nurbs_curv_k);
     let intr = cfg
         .vision
         .camera
         .intrinsics
         .as_ref()
         .context("内参未标定（先做 2.1 内参标定）")?;
-    // ---- 取帧 + 段内中值（**流式**：一段取完就压成一张中值图）----
+    // ---- 取帧 + 段内鲁棒均值（**流式**：一段取完就压成一张图）----
     //
     // 白色板面的单帧深度噪声大（诊断图上的云状纹理）。降噪分两级，都在时域：
-    // **段内中值**剔飞点（中值对少于半数的离群值免疫），**段间平均**压随机噪声（√n）。
+    // **段内鲁棒均值**剔飞点（MAD 剔离群后再平均），**段间平均**压随机噪声（√n）。
     // 帧数与分段数取 `vision.camera.depth.temporal_segments / frames_per_segment`（默认 3×5）。
     //
-    // **流式**：不在内存里攒 n×m 帧（默认 15 帧 ≈ 120MB），而是一段 m 帧取完就地做逐像素中值，
-    // 只保留这一张段中值图（约 8MB），原始帧随作用域释放。峰值内存从 `n×m` 帧降到 `m+n` 帧，
+    // **流式**：不在内存里攒 n×m 帧（默认 15 帧 ≈ 120MB），而是一段 m 帧取完就地做逐像素鲁棒均值，
+    // 只保留这一张段结果图（约 8MB），原始帧随作用域释放。峰值内存从 `n×m` 帧降到 `m+n` 帧，
     // 帧数上限因此只受"取帧耗时"约束，不受内存约束。
     // 相机源按需打开，取完立刻还回去（预览线程还要用）。
     let n_seg_want = cfg.vision.camera.depth.temporal_segments.max(1);
     let m_seg_want = cfg.vision.camera.depth.frames_per_segment.max(1);
+    // MAD 倍数阈值：`<= 0` 按 3.0（正态下约留 99.7%），配错时不至于把样本全剔光
+    let mad_k = if cfg.vision.camera.depth.mad_k > 0.0 {
+        cfg.vision.camera.depth.mad_k
+    } else {
+        3.0
+    };
     // 硬上限：一帧深度按 640×480×f64 ≈ 2.5MB（若深度流给 1280×800 则约 8MB），
     // 取帧耗时也正比于帧数（30fps 下 32 帧约 1s）。
     // 配置写错（比如 100×100）按上限截断，段数一起截，保证每段至少 1 帧。
@@ -173,7 +208,13 @@ where
     let mut meta: Option<(u32, u32, u32, u32)> = None; // w,h,dw,dh
     let mut dw = 0usize;
     let mut dh = 0usize;
-    // 每段的逐像素中值图（`0` = 该像素在这一段无效）
+    // **源**分辨率（相机实际吐出的深度图尺寸）；`(dw, dh)` 是**工作**分辨率。
+    // 两者只在"深度图是 2×2 复制放大"时不同（见下面的 `dup2x`）。
+    let mut src_w = 0usize;
+    let mut src_h = 0usize;
+    // 深度图是否为 2×2 复制放大：命中时 `(dw, dh) = (src_w/2, src_h/2)`，逐帧先降采样再进降噪。
+    let mut dup2x = false;
+    // 每段的逐像素鲁棒均值图（`0` = 该像素在这一段无效）
     let mut seg_maps: Vec<Vec<f64>> = Vec::with_capacity(n_seg);
     let mut got_total = 0usize;
     for _seg in 0..n_seg {
@@ -190,15 +231,35 @@ where
             }
             if meta.is_none() {
                 meta = Some((f.w, f.h, f.depth_w, f.depth_h));
+                src_w = fdw;
+                src_h = fdh;
                 dw = fdw;
                 dh = fdh;
+                // 用**第一帧**判一次就锁住：相机不会中途改变放大方式。
+                // 判出来是复制品就一路按真实像素走（`win`/`STEP` 的 px 口径随之变成真实像素）。
+                if let Some((nw, nh)) = detect_2x2_dup(d, fdw, fdh) {
+                    println!(
+                        "[深度] ⚠ 深度图是 **2×2 复制放大**（{fdw}×{fdh} 的四相位同值率 ≥{:.0}%）：\
+                         真实独立样本只有 {nw}×{nh}。后续按真实分辨率处理——\
+                         `scan_step_window_px` / 抽稀步长的 px 口径因此都指**真实像素**",
+                        100.0 * DUP2X_HIT
+                    );
+                    dup2x = true;
+                    dw = nw;
+                    dh = nh;
+                }
             }
             // 尺寸与首帧不一致的帧直接丢：相机不支持中途改流，真变了说明配置被动过
-            if fdw != dw || fdh != dh {
+            if fdw != src_w || fdh != src_h {
                 continue;
             }
+            let raw: std::borrow::Cow<'_, [u16]> = if dup2x {
+                std::borrow::Cow::Owned(downsample_2x(d, fdw, fdh))
+            } else {
+                std::borrow::Cow::Borrowed(&d[..])
+            };
             frames.push(
-                d.iter()
+                raw.iter()
                     .map(|&r| {
                         let z = r as f64 * crate::vision::frame::DEPTH_UNIT_MM;
                         if (100.0..=3000.0).contains(&z) { z } else { 0.0 }
@@ -211,8 +272,8 @@ where
         if dw == 0 || dh == 0 {
             continue;
         }
-        // 段内逐像素中值。**过半判据用计划帧数 `m_seg`**（不是实际取到的帧数）：
-        // 丢帧时这一段的可信度就该先掉下来，而不是"只取到两帧也照样算中值"。
+        // 段内逐像素**鲁棒均值**（MAD 剔除离群后再平均）。**过半判据用计划帧数 `m_seg`**
+        // （不是实际取到的帧数）：丢帧时这一段的可信度就该先掉下来，而不是"只取到两帧也照样算"。
         let mut seg_map = vec![0.0f64; dw * dh];
         {
             let mut buf: Vec<f64> = Vec::with_capacity(frames.len());
@@ -225,15 +286,14 @@ where
                     }
                 }
                 if buf.len() * 2 >= m_seg {
-                    buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    seg_map[idx] = buf[buf.len() / 2];
+                    seg_map[idx] = robust_mean(&mut buf, mad_k, crate::vision::frame::DEPTH_UNIT_MM);
                 }
             }
         }
         seg_maps.push(seg_map);
         // `frames` 在这里离开作用域 —— 本段 m 帧原始深度立刻释放，不累积到整条链路
     }
-    // 帧取齐、段中值压完 → 立刻把相机源还回去（后面全是纯计算，不占相机；
+    // 帧取齐、段内鲁棒均值压完 → 立刻把相机源还回去（后面全是纯计算，不占相机；
     // 预览线程与 `run_detect` 都不会被这段计算挡住）。离线调用传的是空闭包。
     release();
     // 彩色/深度分辨率只用于下面那行统计打印；`dw`/`dh` 是首帧锁定后的 usize 版本。
@@ -250,14 +310,14 @@ where
     }
     println!(
         "[深度] 时域降噪（流式）：{n_seg} 段 × {m_seg} 帧（配置 {n_seg_want}×{m_seg_want}，\
-         实取 {got_total} 帧、{}/{} 段可用）—— 段内中值 → 段间平均 → 3×3 空间中值",
+         实取 {got_total} 帧、{}/{} 段可用）—— 段内 MAD 剔除（k={mad_k:.1}）→ 平均 → 段间平均 → 3×3 空间中值",
         seg_maps.len(),
         n_seg
     );
-    // ---- 2) 段间逐像素平均 → 基础深度图（`0` = 无效 / 超量程）----
+    // ---- 1.4) 段间逐像素平均 → 基础深度图（`0` = 无效 / 超量程）----
     //
-    // 段内中值只留下"每段一个代表值"，随机噪声还在；把 n 段代表值平均才把它压 √n。
-    // **顺序不能倒**：平均不是鲁棒估计，先平均会被单个飞点把整段拉偏。
+    // 段内鲁棒均值只留下"每段一个代表值"，随机噪声已经在段内压过 √m；把 n 段代表值平均
+    // 再压 √n。**顺序不能倒**：平均不是鲁棒估计，先平均会被单个飞点把整段拉偏。
     // 段间同样过半数：`n=3` 至少 2 段有效；`n=1` 退化成"这一帧有值就用"（老行为）。
     let mut z_mm = vec![0.0f64; dw * dh];
     let mut valid_n = 0usize;
@@ -315,51 +375,189 @@ where
         }
     }
 
-    // ---- 2) 按**高度差突变**判工件边缘 ----
+    // ---- 2) 转到基准面：`h` = 到基准面的有符号高度 ----
     //
-    // 判据是**3×3 邻域内的 z 极差 > `EDGE_MM`**，不是相邻 1 像素差：板边到布面常有倒角/阴影，
-    // 是几像素宽的渐变，相邻差永远跨不过阈值，只有小窗口极差才抓得住。
-    // 边缘像素不参与连通（当墙），把工件面与台面/背景切开，只保留**最大的一片**。
-    //
-    // ---- 2) 横向 + 纵向扫描：**从图像中心向两侧扩展** ----
-    //
-    // 工件默认在视野中间：每行/列从中心出发向两侧走，遇到**与中心深度差 > CENTER_TOL**
-    // 或无效像素就停。这样板面内部的纹理/倾斜（总跨度 40~50mm）不会让它停，
-    // 而板边（与布面差 10~70mm）一定会停——比"相邻差"稳得多（相邻差会被纹理击穿）。
-    // 行列两个方向取交集，得到的是"以中心为锚的板面矩形"。
-    const CENTER_TOL: f64 = 20.0;
-    let keep_h = scan_from_center(&z_smooth, dw, dh, CENTER_TOL, false);
-    let keep_v = scan_from_center(&z_smooth, dw, dh, CENTER_TOL, true);
-    // **再按"最近深度 + 50mm"封顶**：个别行根本没有板（板只占画面一部分），它们的"最近段"
-    // 会落到布面上（例如板 233mm、布 341mm）。不封顶的话拼进来会把 z 跨度拉到 100mm+，
-    // 3×3 极差全超阈值 → 所有像素被判边缘 → 最大域变 0（现场就是这么失败的）。
-    let z_p2 = {
-        let mut vals: Vec<f64> = z_smooth.iter().filter(|&&v| v > 0.0).copied().collect();
-        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        if vals.is_empty() {
-            0.0
-        } else {
-            vals[((vals.len() - 1) as f64 * 0.02).round() as usize]
-        }
-    };
-    const SCAN_CAP_MM: f64 = 50.0;
-    let cap = z_p2 + SCAN_CAP_MM;
-    let mut z_scan = vec![0.0f64; dw * dh];
-    let mut n_scan = 0usize;
-    for idx in 0..dw * dh {
-        if keep_h[idx] && keep_v[idx] && z_smooth[idx] > 0.0 && z_smooth[idx] <= cap {
-            z_scan[idx] = z_smooth[idx];
-            n_scan += 1;
+    // 分带与选域一律在 `h` 上做，不在相机深度上做：斜视时深度图里那条线性倾斜被基准面
+    // 吸收掉，判据的单位也变成物理毫米（与视距、分辨率无关）。反投影仍用原始相机深度。
+    let h_plane = height_above_plane(&z_smooth, dw, dh, fw, fh, &t_b_ci, &t_b_p, intr);
+    {
+        let mut hv: Vec<f64> = (0..dw * dh)
+            .filter(|&i| z_smooth[i] > 0.0)
+            .map(|i| h_plane[i])
+            .collect();
+        if !hv.is_empty() {
+            hv.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            println!(
+                "[深度] 基准面高度：有效 {n} 点，h {lo:.1}~{hi:.1}mm（P2 {p2:.1} / P50 {p50:.1} / P98 {p98:.1}）",
+                n = hv.len(),
+                lo = hv[0],
+                hi = hv[hv.len() - 1],
+                p2 = hv[((hv.len() - 1) as f64 * 0.02) as usize],
+                p50 = hv[hv.len() / 2],
+                p98 = hv[((hv.len() - 1) as f64 * 0.98) as usize],
+            );
         }
     }
+
+    // ---- 2.3) 窗口累积差找台阶（墙）----
+    //
+    // 判据是 `|h(i+W) − h(i)| > 跳变量`，不是相邻像素差：深度边缘的过渡被相机飞点与
+    // D2C 对齐摊开到 5~20 像素，相邻一阶差只剩 1~4mm，固定阈值抓不住；窗口累积差判的是
+    // "这一段总共跨了多少"，与过渡带多宽无关，陡台阶与缓过渡都能触发。
+    //
+    // 窗口只负责**判定**，落点是窗口内梯度最大处的 **1px**；外面再套 1px 膨胀把锯齿缝补上
+    // （落点逐行独立，噪声会让相邻行差 2px 以上，不补就闭合不了、域选空）。
+    //
+    // **跳变量自适应**：固定值只对"工件高出背景 ≥ 该值"的场合成立。工件自身起伏 20mm 时，
+    // 15mm 会把曲面切出假墙、把完整工件劈成两块（离线实测 22492 → 6377px，跌破 5% 面积门槛）。
+    // 自适应把初值绑在**本帧实际落差**上：`0.4 × (h 的 P2~P98 跨度)`，夹在 6mm 与配置值之间。
+    // 域选择失败时再自动回退一次（`× 3/4`），见下面的重扫循环。
+    let win = cfg.vision.camera.depth.scan_step_window_px.max(1);
+    let jump_cap = cfg.vision.camera.depth.scan_step_jump_mm;
+    let (jump0, jump_how) = if cfg.vision.camera.depth.scan_step_jump_auto {
+        adaptive_jump_traced(&h_plane, jump_cap)
+    } else {
+        (jump_cap, format!("自适应已关（`scan_step_jump_auto=false`），固定取配置值 {jump_cap:.1}mm"))
+    };
+    println!("[深度] 跳变量：{jump0:.1}mm —— {jump_how}");
+    let shrink = cfg.vision.camera.depth.domain_shrink_frac;
+
+    // ---- 2.4) 内部区域：**四方向射线扫描 + 选域** ----
+    //
+    // 每行取最左/最右的墙、每列取最上/最下的墙，四方向共同约束出内部区域。
+    //
+    // **为什么不用 flood fill**：那要求墙连成闭环。工件表面噪声大时（σ_z 十几毫米）判据会在
+    // 工件内部制造大量假墙，把内部切成几百个碎块，flood fill 拿到的内部只剩画面的一两个百分点。
+    // 射线扫描**根本不看内部**——它只找每行/列最外侧那道墙，假墙都在内侧，不参与判断。
+    //
+    // **边界沿外轮廓走**：每行的落点取该行最外侧的墙，随行连续变化，所以得到的是轮廓而不是矩形；
+    // 深度图清晰时贴着工件边缘，噪声只会让边界带锯齿。
+    //
+    // **唯一的形状失真在凹处**：工件有凹口时，只要该行左右、该列上下都有实体，凹口内仍会满足
+    // 四方向约束而被算进来——结果近似凸包。凸形工件不受影响。
+    //
+    // **整段放在特征预检之前**：域选不出来，后面的挖洞、反投影、拟合全都没有意义，而特征
+    // 检测要跑一遍 3.3 的流程（现场约 6 秒）。先确认域合格再跑，不合格立刻退出。
+    //
+    // **域收缩在扫描内部一次做完**（`shrink`）：逐行把 `left/right`、逐列把 `top/bottom`
+    // 各内缩同样多的像素，所以拿到的域**天生不含墙两侧那圈过渡带**，下游（反投影、ROI
+    // 有效率、补细缝、拟合）一次全部受益，且不额外遍历。边界处一个像素同时收到前景与背景
+    // 的反射，是飞点最密的地方；把它排除掉改善的是**常数偏置**（离线：1.05 → 0.04mm），
+    // 不是 rms——所以别指望它把 rms 压下去。
+    //
+    // **失败回退**：`jump` 定得太高墙就太稀、太低就假墙太多，两头都会让域选不出来。
+    // 所以判失败（没围出内部 / 无满足面积门槛的域）时用 `jump × 3/4` 再扫一次，
+    // 并把两次的墙占比一起打出来——单看一次的失败信息分不清"墙太稀"还是"墙太碎"。
+    let mut tries: Vec<DomainTry> = Vec::with_capacity(2);
+    let mut jump_used = jump0;
+    let mut picked: Option<DomainPick> = None;
+    // 定案那次的墙图，给域内分层用（"两层交界是否落在台阶墙上"是它的核心判据）
+    let mut wall_used: Option<Vec<bool>> = None;
+    for k in 0..2 {
+        let jump_try = if k == 0 { jump0 } else { jump0 * 0.75 };
+        // 两轮算出来的 jump 相同时（`jump0` 极小）省掉第二次却仍要报告，所以用 `> 1e-9` 判重
+        if k > 0 && (jump_try - jump0).abs() <= 1e-9 {
+            break;
+        }
+        let wall = dilate(&depth_step_wall(&h_plane, dw, dh, win, jump_try), dw, dh);
+        let n_wall = wall.iter().filter(|&&b| b).count();
+        let (inside, margin) = ray_scan_domain(&wall, dw, dh, shrink);
+        let n_inside = inside.iter().filter(|&&b| b).count();
+        let (label, _max_label, _max_n) = label_components(&inside, dw, dh);
+        let n_dom = label.iter().copied().max().unwrap_or(0);
+        let (best_label, best_n) = pick_work_domain(&label, &z_smooth, dw * dh, n_dom);
+        let ok = n_inside > 0 && best_n >= 9;
+        println!(
+            "[深度] 台阶/域（第 {} 次）：窗口 {win}px、跳变 >{jump_try:.1}mm、收缩 {shrink_pct:.1}%\
+             （{mx}×{my}px）→ 墙 {n_wall} 像素（{wpct:.1}%）、内部 {n_inside} 像素、域 {n_dom} 个、\
+             最大 {best_n} 像素（{bpct:.1}% 全帧）{verdict}",
+            k + 1,
+            shrink_pct = 100.0 * shrink,
+            mx = margin[0],
+            my = margin[1],
+            wpct = 100.0 * n_wall as f64 / (dw * dh).max(1) as f64,
+            bpct = 100.0 * best_n as f64 / (dw * dh).max(1) as f64,
+            verdict = if ok { "" } else { " → 判失败" }
+        );
+        tries.push(DomainTry { jump: jump_try, n_wall, n_inside, n_dom, best_n });
+        if ok {
+            jump_used = jump_try;
+            wall_used = Some(wall.clone());
+            picked = Some(DomainPick { label, best_label, best_n });
+            break;
+        }
+        if k == 0 {
+            println!("[深度] 跳变 {jump_try:.1}mm 选不出工作面 → 回退到 {:.1}mm（× 3/4）再扫一次", jump0 * 0.75);
+        }
+    }
+    let mut picked = match picked {
+        Some(p) => p,
+        None => {
+            // 两次都失败：把两次的四个指标并排打出来，这样才能判断往哪个方向调。
+            let detail = tries
+                .iter()
+                .map(|t| {
+                    format!(
+                        "jump {:.1}mm → 墙 {:.2}% / 内部 {} / 域 {} / 最大域 {}px",
+                        t.jump,
+                        100.0 * t.n_wall as f64 / (dw * dh).max(1) as f64,
+                        t.n_inside,
+                        t.n_dom,
+                        t.best_n
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("；");
+            anyhow::bail!(
+                "两次台阶判据都选不出工作面（窗口 {win}px、收缩 {:.1}%，全帧 {dw}×{dh}）：\n        \
+                 {detail}\n        \
+                 判据：① 必须围出内部区域（每行/每列都得有墙）；② 最大域面积 ≥ 5% 全帧、≥ 9 像素。\n        \
+                 排查：墙占比 < 0.5% 说明跳变量太高（判据跨不过去）——把 `scan_step_jump_mm` 调小，\
+                 或确认 `scan_step_jump_auto` 是开的；墙占比 > 8% 但域碎成几百块说明假墙太多\
+                 （工件表面噪声主导），先解决材质/照明而不是继续调判据；\
+                 域贴到画面四边说明工件没被相机覆盖完。",
+                100.0 * shrink
+            )
+        }
+    };
+    let n_wall = tries.last().map(|t| t.n_wall).unwrap_or(0);
+    // 域内分层：域选择只保证"墙之间"，不保证"墙之间只有工件"。这里把混进来的
+    // 背景/桌面按 z 分层剔掉（判据与取舍见 `split_domain_layers` 的函数头）。
+    let wall_used = wall_used.unwrap_or_else(|| vec![false; dw * dh]);
+    let (best_label, best_n, n_dom, layer_note) = split_domain_layers(
+        &z_smooth,
+        &wall_used,
+        &mut picked.label,
+        picked.best_label,
+        dw,
+        dh,
+        cfg.vision.camera.depth.domain_layer_gap_mm,
+        cfg.vision.camera.depth.domain_layer_min_keep,
+    );
+    if let Some(note) = layer_note {
+        println!("[深度] 域内分层：{note}");
+    }
+    picked.best_label = best_label;
+    picked.best_n = best_n;
+    // 内部仍可能有 1~2 像素的窄缝，按 8 邻域再补一遍
+    let filled_seam = fill_domain_holes(&z_mm, &mut picked.label, picked.best_label, dw, dh);
+    let (best_label, best_n) = (picked.best_label, picked.best_n);
+    let label = picked.label;
     println!(
-        "[深度] 横纵扫描：中心扩展交集 {n_scan} 像素（相邻差 >{CENTER_TOL:.0}mm 停，上界 {cap:.1}mm = P2+{SCAN_CAP_MM:.0}）"
+        "[深度] 外轮廓定案：jump {jump_used:.1}mm（配置上限 {jump_cap:.1}）、墙 {n_wall} 像素、\
+         域 {n_dom} 个、最大 {best_n} 像素（{:.1}% 全帧）、细缝补 {filled_seam} 像素{}",
+        100.0 * best_n as f64 / (dw * dh).max(1) as f64,
+        if (jump_used - jump0).abs() > 1e-9 {
+            format!("——**已回退**（初值 {jump0:.1}mm 失败）")
+        } else {
+            String::new()
+        }
     );
 
     // ---- 2.5) RGB 特征掩膜：检出的小块整块挖掉 ----
     //
-    // 螺钉头/凸台比工作面近 ~3mm，但**现有判据拦不住**：中心扫描的 `CENTER_TOL=20mm`、
-    // 连通域的 `EDGE_MM` 都远大于 3mm，它们会一路进到点云里把面顶起来。
+    // 螺钉头/凸台比工作面近 ~3mm，但**现有判据拦不住**：台阶判据的跳变量远大于 3mm，
+    // 它们会一路进到点云里把面顶起来。
     //
     // 这里用**像素域**的检出（不需要面，没有循环依赖，首件就能用）：把那一圈深度置 0，
     // 后续连通/反投影自然跳过，等于在面上留个洞，交给 NURBS 的 Laplace 去补。
@@ -370,11 +568,16 @@ where
     // **不用深度自己做凸起检测**：深度噪声会让"不该挖的地方"被挖；而识不出特征的位置
     // 本来也没有障碍可言，直接当工作面的一部分更安全。
     let mut masked_px = 0usize;
+    // 被掩膜挖掉的像素：**只在反投影阶段跳过**。单独一张表，不改动原始深度与高度图。
+    // 分带（2.3）与连通域（2.4）都在掩膜之前就算完了，所以域选择不受掩膜影响。
+    let mut muted = vec![false; dw * dh];
     // ---- 2.6) 用**同一批帧**的粗识别结果挖洞 ----
     //
     // 全局只有这一次取帧：灰度帧已经缓存下来，这里交给 `3.3` 的识别流程
     // （多帧 + 板区排除 + 帧数/尺寸筛查）拿圆，再按圆挖深度像素。
-    // 顺序不能反：掩膜必须在**连通域之前**，否则螺钉的连通块会把"最大域"选歪。
+    //
+    // 掩膜排在**域选择之后**：`muted` 只在反投影阶段生效，不参与墙与连通域，所以域选择
+    // 不依赖它；放这里是为了域不合格时能更早退出，不必先等这 6 秒的检测跑完。
     let mut rough = Vec::new();
     let mut t_ci_p = na::Isometry3::identity();
     if !cached_frames.is_empty() {
@@ -444,8 +647,8 @@ where
                 for x in x0..=x1 {
                     let nx = (x as f64 - cu) / rx;
                     let ny = (y as f64 - cv) / ry;
-                    if nx * nx + ny * ny <= 1.0 && z_scan[y * dw + x] > 0.0 {
-                        z_scan[y * dw + x] = 0.0;
+                    if nx * nx + ny * ny <= 1.0 && z_smooth[y * dw + x] > 0.0 && !muted[y * dw + x] {
+                        muted[y * dw + x] = true;
                         masked_px += 1;
                     }
                 }
@@ -457,22 +660,9 @@ where
         );
     }
 
-    // 连通只用来去掉孤立噪点：边缘阈值放到 1000mm（等于不判边缘），最大域就是板主体
-    const EDGE_MM: f64 = 1000.0;
-    let (label, _max_label, _max_n) = largest_depth_component(&z_scan, dw, dh, EDGE_MM);
-    let n_dom = label.iter().copied().max().unwrap_or(0);
-    let (best_label, best_n) = pick_work_domain(&label, &z_smooth, dw * dh, n_dom);
-    ensure!(
-        best_n >= 9,
-        "工作面连通域为空或只有 {best_n} 个像素：候选域要求**面积 ≥ 5% 全帧**、最大域 ≥ 9 像素——\
-         工件不在视野里、面积太小，或被 > {EDGE_MM}mm 的高差切断"
-    );
-    // 边缘判完，才在**最大域内部**补细缝（缺失像素 8 邻域 ≥6 属于该域）
-    let mut label = label;
-    let filled_n = fill_domain_holes(&z_mm, &mut label, best_label, dw, dh);
-
-    // ---- 3) 只反投影最大那片（按 `STEP` 抽稀）----
-    // 抽稀步长：深度 640×480、step=4 → 约 1.9 万次采样，足以拟合面又不卡双击菜单
+    // ---- 3) 只反投影外轮廓内的真实深度点（按 `STEP` 抽稀）----
+    // 抽稀步长按**工作分辨率**的像素算：640×400 上 step=4 → 约 1.6 万次采样，
+    // 足够拟合面又不卡双击菜单。2×2 复制品已被归一化，这里的 4px 就是 4 个独立样本。
     const STEP: usize = 4;
     let mut out: Vec<na::Vector3<f64>> = Vec::new();
     let mut sampled = 0usize;
@@ -483,13 +673,15 @@ where
             if label[idx] != best_label {
                 continue;
             }
-            // 只取"近类"里的真实深度点：补出来的像素与远类（布面）都不反投影
-            if z_mm[idx] <= 0.0 || z_scan[idx] <= 0.0 {
+            // 只取真实深度点：孔洞填充进来的像素（无深度）与被掩膜挖掉的点都不反投影
+            if z_mm[idx] <= 0.0 || muted[idx] {
                 continue;
             }
-            // 深度像素 → 彩色像素（两路分辨率不同，与 `Frame::depth_at_color` 同一近似）
-            let u = du as f64 * fw as f64 / fdw as f64;
-            let v = dv as f64 * fh as f64 / fdh as f64;
+            // 工作像素 → 彩色像素：`dw`/`dh` 是**工作**分辨率，`fw`/`fh` 是彩色。
+            // 两者相等（无复制、深度=彩色）时系数为 1；归一化后为 2，仍落在彩色坐标系上，
+            // 所以下面的 `unproject` 用彩色内参是对的，不需要缩放 `intr`。
+            let u = du as f64 * fw as f64 / dw as f64;
+            let v = dv as f64 * fh as f64 / dh as f64;
             let p_cam_mm = crate::vision::pnp::unproject(u, v, z_mm[idx], intr);
             let p_b_mm = t_b_ci.transform_point(&na::Point3::from(p_cam_mm)).coords;
             out.push(p_b_mm * 0.001); // 毫米 → 米（`from_points` 吃米）
@@ -520,8 +712,8 @@ where
         0.0
     };
     println!(
-        "[深度] 一帧 {}x{} / 深度 {}x{}：全帧有效 {valid_n} 点（细缝补 {filled_n}）；切出 {n_dom} 个连通域，\
-         最大域 {best_n} 像素；工作面 ROI {}x{}（{roi_px} 像素）内有效率 {eff:.1}%；抽稀 {sampled} → 反投影 {} 点",
+        "[深度] 一帧 {}x{} / 深度 {}x{}：全帧有效 {valid_n} 点；工作面 ROI {}x{}（{roi_px} 像素）\
+         内有效率 {eff:.1}%；抽稀 {sampled} → 反投影 {} 点",
         fw,
         fh,
         fdw,
@@ -552,6 +744,7 @@ where
 pub fn depth_cloud_from_camera(
     cfg: &crate::config::AppConfig,
     robot: &std::sync::Arc<std::sync::Mutex<libjaka::JakaA5>>,
+    t_b_p: [f64; 7],
 ) -> Result<DepthScan> {
     crate::vision::ensure_calibrated(cfg)?;
     // 手眼 `T_f_ci`（mm）：与 2.4 建系同一份配置
@@ -577,6 +770,7 @@ pub fn depth_cloud_from_camera(
     depth_cloud_from_frames(
         cfg,
         t_b_ci,
+        t_b_p,
         Some(robot),
         move || {
             grab_src
@@ -592,6 +786,107 @@ pub fn depth_cloud_from_camera(
     )
 }
 
+
+/// 判"深度图是 2×2 复制放大"的命中阈值（2×2 块内四值全等的比例）。
+///
+/// 真实图像上这个比例远低于它：两个相邻像素恰好量化到同一档很常见（实测 65%），
+/// 但**四个**同时相等且每次都在偶数相位上，只有"先算 640×400、再复制成 1280×800"能做到。
+/// 实测四相位 100% 相同，留 0.95 的余量防个别噪声像素。
+const DUP2X_HIT: f64 = 0.95;
+
+/// 检测深度图是不是 **2×2 复制放大**（Gemini 305 的 D2C 硬件对齐会这么干）。
+///
+/// 命中返回真实分辨率 `(w/2, h/2)`；不是复制品返回 `None`（此时不需要任何处理）。
+///
+/// 为什么必须归一化：复制品里"1280×800"上一半像素是重复值，独立空间样本只有 640×400。
+/// 若仍按 1280 跑，`scan_step_window_px=10` 实际只跨 5 个独立样本（判据变松一半），
+/// 抽稀 `STEP=4` 只覆盖 2 个独立像素（同一测量被四个采样点重复计权），
+/// `rms` 统计因此偏乐观——三个后果全是清单里没写的隐性偏差。
+fn detect_2x2_dup(d: &[u16], w: usize, h: usize) -> Option<(usize, usize)> {
+    // 尺寸必须是偶数才谈得上 2×2 对齐；奇数尺寸说明这条流没走复制路径
+    if w < 8 || h < 8 || w % 2 != 0 || h % 2 != 0 {
+        return None;
+    }
+    let (mut same, mut tot) = (0usize, 0usize);
+    for y in (0..h - 1).step_by(2) {
+        for x in (0..w - 1).step_by(2) {
+            let (a, b) = (d[y * w + x], d[y * w + x + 1]);
+            let (c, e) = (d[(y + 1) * w + x], d[(y + 1) * w + x + 1]);
+            // 全 0 = 该块无深度（反光/超量程），不参与判定
+            if a == 0 && b == 0 && c == 0 && e == 0 {
+                continue;
+            }
+            tot += 1;
+            if a == b && a == c && a == e {
+                same += 1;
+            }
+        }
+    }
+    // 样本太少（大片无深度）时不下结论：宁可当"不是复制品"，也不要在无效帧上误降采样
+    if tot < 200 {
+        return None;
+    }
+    if same as f64 / tot as f64 >= DUP2X_HIT {
+        Some((w / 2, h / 2))
+    } else {
+        None
+    }
+}
+
+/// 2×2 降采样：取每块**左上角**像素。
+///
+/// 与 [`detect_2x2_dup`] 同源：命中判据就是"四相位同值"，所以取哪一个相位都等价；
+/// 固定取左上角保证逐帧口径一致（不同相位取值会让同一像素在两帧间差一个量化级）。
+fn downsample_2x(d: &[u16], w: usize, h: usize) -> Vec<u16> {
+    let (nw, nh) = (w / 2, h / 2);
+    let mut out = Vec::with_capacity(nw * nh);
+    for y in 0..nh {
+        let row = (2 * y) * w;
+        for x in 0..nw {
+            out.push(d[row + 2 * x]);
+        }
+    }
+    out
+}
+
+/// 一组深度样本的**鲁棒均值**：按 MAD 剔掉离群帧，再对剩下的求平均。
+///
+/// `k` 是 MAD 倍数（配 `vision.camera.depth.mad_k`，`<= 0` 时按 3.0）。
+/// `floor` 是尺度下限（传深度量化单位），避免同类值占多数时 `MAD` 算成 0 而把样本全剔光。
+///
+/// 为什么不用中值：中值只留一个样本，抗离群的上限是"离群帧少于一半"。现场实测工件侧
+/// 飞点率 51.6%（`_r33_depth_noise` 实测，27 帧），中值取到的那个样本本身可能就是飞点；
+/// 而剔除后求平均既保住了离群免疫，又让剩下的 `n` 帧按 `√n` 压噪声——这是中值给不了的。
+///
+/// 样本少于 3 帧时无从估计尺度，直接平均（退化到原来的"只压随机噪声"）。
+fn robust_mean(buf: &mut [f64], k_mad: f64, floor: f64) -> f64 {
+    if buf.is_empty() {
+        return 0.0;
+    }
+    if buf.len() < 3 {
+        return buf.iter().sum::<f64>() / buf.len() as f64;
+    }
+    buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = buf[buf.len() / 2];
+    let mut dev: Vec<f64> = buf.iter().map(|v| (v - med).abs()).collect();
+    dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // 1.4826：正态分布下让 MAD 等于标准差
+    let mad = (dev[dev.len() / 2] * 1.4826).max(floor);
+    let lim = k_mad * mad;
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    for &v in buf.iter() {
+        if (v - med).abs() <= lim {
+            sum += v;
+            n += 1;
+        }
+    }
+    // 兜底：理论上至少中值本身落在 `lim` 内，这里仍防一手除零
+    if n == 0 {
+        med
+    } else {
+        sum / n as f64
+    }
+}
 
 /// 3×3 中值去噪 + **细缝**补洞（返回的数组只用于**判连通**，不参与反投影）。
 ///
@@ -701,58 +996,118 @@ fn dump_depth_png(
     crate::analysis::plot_common::save_png_rgb(&buf, w as u32, h as u32, path)
 }
 
-/// 沿一个方向扫描，每行/列只保留**z 均值最小的一段**（离相机最近的连续平台）。
+/// 把相机深度图换成**到基准面的有符号高度**（mm），供分带与选域使用。
 ///
-/// 为什么是"最近"而不是"最长"：板比布近 10~70mm，所以离相机最近的那段就是板；
-/// 用"最长段"会被面积更大的布面带偏（现场左上角丢失就是板边台阶不足 30mm、断不开，
-/// 最长段跳到了布面上）。段内允许 `|Δz| ≤ th` 的缓慢变化，板面倾斜/纹理不会把段切开。
-/// `vertical = true` 时按列扫。
-/// 从图像中心向两侧扫描（工件默认在视野中间），**看相邻高度差突变**。
+/// 逐像素反投影到相机系，再点乘基准面法向得到到面的距离；`0` 表示该像素没有深度。
+/// 符号取决于 `t_b_p` 的 z 轴朝向，只用于相对比较（分带只看高度差，不看绝对值）。
 ///
-/// 每行/列从中心出发向两侧走，`|Δz| > th`（相邻像素）或无效像素就停。
-/// 多帧中值后噪声已降到几 mm，`th = 20mm` 不会被纹理击穿，而板边（与布差 30~100mm）必停。
-fn scan_from_center(z: &[f64], w: usize, h: usize, th: f64, vertical: bool) -> Vec<bool> {
-    let mut keep = vec![false; w * h];
-    let lines = if vertical { w } else { h };
-    let len = if vertical { h } else { w };
-    let mid = len / 2;
-    for line in 0..lines {
-        let at = |pos: usize| -> usize {
-            if vertical {
-                pos * w + line
-            } else {
-                line * w + pos
+/// 为什么不在相机深度上分带：斜视时深度图里有一条线性倾斜，工件与背景的落差会随位置
+/// 变化，阈值没法定；转成高度后倾斜被基准面吸收，判据的单位也变成物理毫米。
+/// 反投影仍用原始相机深度，两者互不影响。
+fn height_above_plane(
+    z_mm: &[f64],
+    dw: usize,
+    dh: usize,
+    fw: u32,
+    fh: u32,
+    t_b_ci: &crate::vision::Iso,
+    t_b_p: &[f64; 7],
+    intr: &crate::config::CameraIntrinsics,
+) -> Vec<f64> {
+    let mut out = vec![0.0f64; dw * dh];
+    let Ok(t_b_p) = crate::public::geom::pose7_to_iso(t_b_p) else {
+        return out;
+    };
+    // 基准面在**相机系**下的法向与过点偏移：逐像素只剩一次点乘
+    let t_ci_p = t_b_ci.inverse() * t_b_p;
+    let n_ci = t_ci_p.rotation * na::Vector3::z();
+    let d_ci = n_ci.dot(&t_ci_p.translation.vector);
+    for dv in 0..dh {
+        for du in 0..dw {
+            let idx = dv * dw + du;
+            if z_mm[idx] <= 0.0 {
+                continue;
             }
-        };
-        let mut lo = mid;
-        while lo > 0 {
-            let a = z[at(lo)];
-            let b = z[at(lo - 1)];
-            if b <= 0.0 || (a - b).abs() > th {
-                break;
-            }
-            lo -= 1;
+            // 深度像素 → 彩色像素（两路分辨率不同，与反投影同一换算）
+            let u = du as f64 * fw as f64 / dw as f64;
+            let v = dv as f64 * fh as f64 / dh as f64;
+            let p_cam = crate::vision::pnp::unproject(u, v, z_mm[idx], intr);
+            out[idx] = n_ci.dot(&p_cam) - d_ci;
         }
-        let mut hi = mid;
-        while hi + 1 < len {
-            let a = z[at(hi)];
-            let b = z[at(hi + 1)];
-            if b <= 0.0 || (a - b).abs() > th {
-                break;
-            }
-            hi += 1;
-        }
-        for pos in lo..=hi {
-            let idx = at(pos);
-            if z[idx] > 0.0 {
-                keep[idx] = true;
+    }
+    out
+}
+
+/// 窗口累积差找深度台阶，返回"墙"掩膜。
+///
+/// 行方向与列方向各扫一遍：`|h(i+W) − h(i)| > jump` 时，窗口两端都标成墙。
+/// `h` 里 `0` 表示该像素没有深度（[`height_above_plane`] 的无效值），窗口任一端无效就不判。
+///
+/// 为什么不用相邻像素差：深度边缘的过渡被相机的飞点（一个像素同时收到前景与背景的反射）
+/// 和 D2C 对齐上采样摊开到 5~20 像素，逐像素只剩 1~4mm，任何固定阈值都跨不过去；
+/// 而窗口累积差判的是"这一段总共跨了多少"，与过渡带多宽无关。
+fn depth_step_wall(h: &[f64], w: usize, hh: usize, win: usize, jump: f64) -> Vec<bool> {
+    let mut wall = vec![false; w * hh];
+    let win = win.max(1);
+    // 行方向
+    if w > win {
+        for y in 0..hh {
+            let row = &h[y * w..(y + 1) * w];
+            for i in 0..w - win {
+                let (a, b) = (row[i], row[i + win]);
+                if a != 0.0 && b != 0.0 && (a - b).abs() > jump {
+                    // 窗口只用来"判定这里有没有台阶"，落点取窗口内**相邻差最大**的那一处，
+                    // 只标 1px —— 两端都标会在墙上摊出一条 `win` 宽的空带，把过渡带整片吃进墙里。
+                    let mut best = i;
+                    let mut best_d = -1.0;
+                    for k in i..(i + win) {
+                        let (p, q) = (row[k], row[k + 1]);
+                        if p != 0.0 && q != 0.0 {
+                            let d = (p - q).abs();
+                            if d > best_d {
+                                best_d = d;
+                                best = k;
+                            }
+                        }
+                    }
+                    wall[y * w + best] = true;
+                }
             }
         }
     }
-    keep
+    // 列方向
+    if hh > win {
+        for x in 0..w {
+            for j in 0..hh - win {
+                let (a, b) = (h[j * w + x], h[(j + win) * w + x]);
+                if a != 0.0 && b != 0.0 && (a - b).abs() > jump {
+                    let mut best = j;
+                    let mut best_d = -1.0;
+                    for k in j..(j + win) {
+                        let (p, q) = (h[k * w + x], h[(k + 1) * w + x]);
+                        if p != 0.0 && q != 0.0 {
+                            let d = (p - q).abs();
+                            if d > best_d {
+                                best_d = d;
+                                best = k;
+                            }
+                        }
+                    }
+                    wall[best * w + x] = true;
+                }
+            }
+        }
+    }
+    wall
 }
 
 /// 3×3 膨胀（边界 clamp）。
+///
+/// 存在理由：台阶墙落点是**逐行独立的**，深度噪声会让每行选出的边界位置左右漂，
+/// 相邻行的落点可能差 2px 以上，墙就断成锯齿、轮廓不闭合，[`fill_enclosed_holes`]
+/// 会从缺口灌进内部区域、判定为"没有工作面"。1px 膨胀把 1px 的缝补上，墙总宽 2px——
+/// 这是保证闭合的**最小值**，不是过渡带（旧版两端各标 1px 时墙带宽 `win+2`，W=20 时约 22px，
+/// 那才是把边缘过渡区整片吃掉的过渡带）。
 fn dilate(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
     let mut out = mask.to_vec();
     for y in 0..h {
@@ -780,89 +1135,268 @@ fn dilate(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
     out
 }
 
-/// 3×3 腐蚀（边界 clamp）。
-fn erode(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
-    let mut out = mask.to_vec();
+/// 把**被墙围住的内部区域**整块标出来（孔洞填充）。
+///
+/// **当前产线不再调用**——2.4 已换成 [`ray_scan_domain`]，因为它不要求墙闭环。这个实现保留
+/// 下来作为对照（离线实验里 A 方案就是它），也留着那组单测证明两种判据的差异；改回 flood fill
+/// 时直接用即可。
+///
+/// 从图像四边出发，只在 `!wall` 的像素上做 4 邻域扩散——扩散到的是**外面**（背景），
+/// 扩散不到的（被墙环围住的一切，含墙本身、沟槽、无深度的洞）算内部。
+/// 返回 `(内部掩膜, 被填进来的像素数)`；填充数 = 内部里属于墙的像素数。
+///
+/// 为什么障碍是**墙**而不是"无效深度"：背景本身有深度、也是可通行像素，若把它当障碍，
+/// 外面就进不来，整个画面会被判成内部（现场实测：最大域 800167 像素 = 78% 全帧）。
+///
+/// 为什么要填：工件内部的沟槽、沉孔、无深度的小洞同样会被台阶判据围住。若只取
+/// `z > 0 && !wall` 的连通域，工件会被这些内部结构切成几块，拿到的只是其中一块。
+#[allow(dead_code)]
+fn fill_enclosed_holes(wall: &[bool], w: usize, h: usize) -> (Vec<bool>, usize) {
+    let n = w * h;
+    let mut outside = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    // 四边入栈：边缘上的非墙像素都算外面
+    for x in 0..w {
+        for &y in &[0usize, h.saturating_sub(1)] {
+            let idx = y * w + x;
+            if !wall[idx] && !outside[idx] {
+                outside[idx] = true;
+                stack.push(idx);
+            }
+        }
+    }
     for y in 0..h {
-        for x in 0..w {
-            if !mask[y * w + x] {
+        for &x in &[0usize, w.saturating_sub(1)] {
+            let idx = y * w + x;
+            if !wall[idx] && !outside[idx] {
+                outside[idx] = true;
+                stack.push(idx);
+            }
+        }
+    }
+    while let Some(idx) = stack.pop() {
+        let (x, y) = (idx % w, idx / w);
+        for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+            let nx = x as isize + dx;
+            let ny = y as isize + dy;
+            if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
                 continue;
             }
-            let y0 = y.saturating_sub(1);
-            let y1 = (y + 1).min(h - 1);
-            let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(w - 1);
-            let mut all = true;
-            for yy in y0..=y1 {
-                for xx in x0..=x1 {
-                    if !mask[yy * w + xx] {
-                        all = false;
-                    }
-                }
+            let ni = ny as usize * w + nx as usize;
+            if wall[ni] || outside[ni] {
+                continue;
             }
-            if !all {
-                out[y * w + x] = false;
-            }
+            outside[ni] = true;
+            stack.push(ni);
         }
     }
-    out
+    let mut filled = 0usize;
+    let inside: Vec<bool> = (0..n)
+        .map(|i| {
+            let v = !outside[i];
+            if v && wall[i] {
+                filled += 1;
+            }
+            v
+        })
+        .collect();
+    (inside, filled)
 }
 
-/// 深度图的**连通域标记**：`0` = 无效像素，其余为域编号（1 起）。
+/// 一次"台阶判据 + 域选择"尝试的结果（失败回退时并排打印，见调用点）。
+struct DomainTry {
+    jump: f64,
+    n_wall: usize,
+    n_inside: usize,
+    n_dom: u32,
+    best_n: usize,
+}
+
+/// 定案的那一次尝试：连通域标签图 + 选中的域。
 ///
-/// 判据：先按 **3×3 邻域 z 极差 > `edge_mm`** 标出边缘像素，再在"有效且非边缘"的像素间做
-/// 4 连通。返回 `(label, 最大域的编号, 最大域像素数)`。
+/// `n_dom` 不在这里存：域内分层会重建标签图（只剩一个域），所以域数由
+/// [`split_domain_layers`] 的返回值决定，存在调用点的 `n_dom` 里。
+struct DomainPick {
+    label: Vec<u32>,
+    best_label: u32,
+    best_n: usize,
+}
+
+/// 台阶跳变量的**自适应初值**：`0.4 × (h 的 P2~P98 跨度)`，夹在 6mm 与配置上限之间。
 ///
-/// 为什么不用"相邻 1 像素差"：板边到台面常有倒角/阴影，是几像素宽的渐变，
-/// 相邻差跨不过阈值；3×3 极差能跨过这种过渡带，把工件面与台面真正切开。
-fn largest_depth_component(
-    z_mm: &[f64],
-    w: usize,
-    h: usize,
-    edge_mm: f64,
-) -> (Vec<u32>, u32, usize) {
-    // 1) 边缘：3×3 极差（窗口 clamp 到图像内，边界像素也要参与——否则边界一圈
-    //    永远不是边缘，两个域会从画面边缘"绕过去"重新连成一片）
-    let mut is_edge = vec![false; w * h];
+/// 为什么取 `0.4`：背景到工件是一个满量程落差 `Δh`，而台阶判据真正要越过的是
+/// "背景高度"与"工件边缘高度"之间的过渡；实测 0.4Δh 对 15~30mm 的落差都落在
+/// 6~12mm 的合理区间，既不切不出墙，也不会把曲面起伏当台阶。
+///
+/// 为什么用 P2/P98 而不是 min/max：边缘飞点会把极值拉到几十毫米（现场见过 −598mm），
+/// 用极值等于让一个坏像素决定整帧的判据。P2/P98 稳得多，代价是"工件只占画面 2% 以下"
+/// 时 P98 仍落在背景上、跨度算不出来——那种情况本来就过不了 5% 面积门槛。
+///
+/// `cap_mm` 是配置里的 `scan_step_jump_mm`，作为**上限**：现场证明过 15mm 能用的场合，
+/// 自适应不该反而往上走。
+/// 只看数值的薄封装（生产走 [`adaptive_jump_traced`]，它还要生成日志）。
+#[cfg(test)]
+fn adaptive_jump(h: &[f64], cap_mm: f64) -> f64 {
+    adaptive_jump_traced(h, cap_mm).0
+}
+
+/// 与 [`adaptive_jump`] 同一条算法，额外返回"这个值是怎么来的"，供日志直接打印。
+///
+/// 必须把"撞上限"和"真是自适应算出来的"分开报：现场 49mm 的 `h` 跨度会算出 19.6mm，
+/// 被上限 15mm 夹住——日志里如果只写 `jump 15.0mm`，读者会以为自适应在起作用，
+/// 实际上它一直等于配置值，改了参数也不会变。
+fn adaptive_jump_traced(h: &[f64], cap_mm: f64) -> (f64, String) {
+    const MIN_MM: f64 = 6.0;
+    let cap = cap_mm.max(MIN_MM);
+    let mut v: Vec<f64> = h.iter().copied().filter(|&x| x != 0.0).collect();
+    if v.len() < 1000 {
+        return (cap, format!("有效点只有 {} 个（<1000），不估分位、直接用配置值", v.len()));
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let q = |f: f64| -> f64 {
+        let i = ((v.len() - 1) as f64 * f).round() as usize;
+        v[i.min(v.len() - 1)]
+    };
+    let (p2, p98) = (q(0.02), q(0.98));
+    let span = (p98 - p2).abs();
+    let raw = 0.4 * span;
+    let jump = raw.clamp(MIN_MM, cap);
+    let how = if raw > cap {
+        format!(
+            "h P2..P98 = {p2:.1}..{p98:.1}mm（跨度 {span:.1}）→ 0.4×跨度 {raw:.1}mm **撞上限 {cap:.1}**，取上限"
+        )
+    } else if raw < MIN_MM {
+        format!(
+            "h P2..P98 = {p2:.1}..{p98:.1}mm（跨度 {span:.1}）→ 0.4×跨度 {raw:.1}mm **撞下限 {MIN_MM:.1}**，取下限"
+        )
+    } else {
+        format!("h P2..P98 = {p2:.1}..{p98:.1}mm（跨度 {span:.1}）→ 0.4×跨度 {raw:.1}mm")
+    };
+    (jump, how)
+}
+
+/// **四方向射线扫描**：每行取最左/最右的墙、每列取最上/最下的墙，四方向共同约束出内部区域。
+///
+/// 相比 [`fill_enclosed_holes`]：**不要求墙连成闭环**。它只找每条扫描线上**最外侧**的那道墙，
+/// 内部区域 = 「各行左右墙之间」∩「各列上下墙之间」。工件表面被噪声切出的碎墙全都在最外侧墙
+/// 的内侧，射线根本不看它们——这正是它能在 σ_z 十几毫米的深度图上仍然选出完整域的原因。
+///
+/// **边界沿外轮廓走**：`left[y]`/`right[y]` 取的是第 y 行的最外侧墙，随行连续变化（实测该工件
+/// 的 `left` 从 486 一路走到 463 再回来），不会退化成常数，所以拿到的是轮廓而不是矩形。
+/// 噪声只会让边界出现锯齿，不会把形状改掉。
+///
+/// **唯一的形状失真在凹处**：工件若有凹口，只要该行左右两侧都有实体、该列上下两侧都有实体，
+/// 凹口内的点仍会同时满足行、列约束而被包含进来——结果**近似凸包**，凹处被填平。凸形工件则
+/// 严格贴轮廓。这个工件接近凸形，实测填充率 0.93 是它本身截面接近方形导致的，不是算法矩形化。
+///
+/// 某一行/列完全没有墙时，那一行/列不参与判断、整行整列都判为外部——那说明工件没被相机覆盖到，
+/// 属于该失败的情形。
+///
+/// `shrink_frac` 是按**墙的 bbox 边长**向内收缩的比例（0 = 不收缩），见调用点
+/// （`domain_shrink_frac`）的说明。返回值第二项是实际用上的 `[mx, my]`（像素），
+/// 供日志核对"配置的比例到底落成了几个像素"。
+fn ray_scan_domain(wall: &[bool], w: usize, h: usize, shrink_frac: f64) -> (Vec<bool>, [usize; 2]) {
+    // 每行最左/最右的墙；每列最上/最下的墙。`usize::MAX` 表示该行/列没有墙。
+    let mut left = vec![usize::MAX; h];
+    let mut right = vec![usize::MAX; h];
+    let mut top = vec![usize::MAX; w];
+    let mut bottom = vec![usize::MAX; w];
+
     for y in 0..h {
         for x in 0..w {
-            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-            let y0 = y.saturating_sub(1);
-            let y1 = (y + 1).min(h - 1);
-            let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(w - 1);
-            for yy in y0..=y1 {
-                for xx in x0..=x1 {
-                    let v = z_mm[yy * w + xx];
-                    if v > 0.0 {
-                        lo = lo.min(v);
-                        hi = hi.max(v);
-                    }
+            if wall[y * w + x] {
+                if left[y] == usize::MAX {
+                    left[y] = x;
                 }
-            }
-            if hi - lo > edge_mm {
-                is_edge[y * w + x] = true;
+                right[y] = x;
             }
         }
     }
-    // 2) **形态学闭运算**（膨胀 → 腐蚀）：板面纹理/反光造成的 1~2 像素断口会被连起来，
-    //    而 20mm 以上的真实台阶跨不过去。
-    //    ⚠ 边缘像素**永远是墙**：闭运算会把 1 像素宽的分界线当成"窄缝"填掉，
-    //    若直接用它做通行掩膜，板与布会重新连成一片。所以最后再与 `!is_edge` 求交。
-    let mut mask: Vec<bool> = (0..w * h)
-        .map(|i| z_mm[i] > 0.0 && !is_edge[i])
-        .collect();
-    mask = erode(&dilate(&mask, w, h), w, h);
-    let pass: Vec<bool> = (0..w * h).map(|i| mask[i] && !is_edge[i]).collect();
+    for x in 0..w {
+        for y in 0..h {
+            if wall[y * w + x] {
+                if top[x] == usize::MAX {
+                    top[x] = y;
+                }
+                bottom[x] = y;
+            }
+        }
+    }
 
-    // 3) 连通（在闭运算后的通行掩膜上做，4 邻域）
+    // 墙的 bbox：收缩量按它的边长算（与离线实验"掩膜按 bbox 收缩 5%"同口径）。
+    let (mut bx0, mut by0, mut bx1, mut by1) = (w, h, 0usize, 0usize);
+    let mut any = false;
+    for y in 0..h {
+        for x in 0..w {
+            if wall[y * w + x] {
+                any = true;
+                bx0 = bx0.min(x);
+                bx1 = bx1.max(x);
+                by0 = by0.min(y);
+                by1 = by1.max(y);
+            }
+        }
+    }
+    // 一面墙都没有：直接返回空域（调用方按"没围出内部"处理，不再算收缩）
+    if !any {
+        return (vec![false; w * h], [0, 0]);
+    }
+    let f = shrink_frac.clamp(0.0, 0.45);
+    let mx = (((bx1 - bx0 + 1) as f64) * f).round() as usize;
+    let my = (((by1 - by0 + 1) as f64) * f).round() as usize;
+
+    // 按 `[mx, my]` 生成内部区域：逐行把左右各内缩 `mx`，逐列把上下各内缩 `my`。
+    let build = |mx: usize, my: usize| -> Vec<bool> {
+        let mut inside = vec![false; w * h];
+        for y in 0..h {
+            if left[y] == usize::MAX {
+                continue;
+            }
+            // `+1` 是原来"两端墙之间不含墙"的那 1px，再往内收 `mx`
+            let lo = left[y].saturating_add(1 + mx);
+            let hi = right[y].saturating_sub(mx);
+            if lo >= hi {
+                continue;
+            }
+            for x in lo..hi {
+                if top[x] == usize::MAX {
+                    continue;
+                }
+                if y > top[x].saturating_add(my) && y < bottom[x].saturating_sub(my) {
+                    inside[y * w + x] = true;
+                }
+            }
+        }
+        inside
+    };
+
+    let inside = build(mx, my);
+    if (mx > 0 || my > 0) && !inside.iter().any(|&b| b) {
+        // 收缩把域吃没了（工件很小 / 贴边）：宁可多含一圈边缘，也不要在能出域时直接失败。
+        // 这只在极小工件上发生，正常工件（域占 20% 左右）收缩 2% 不会到这里。
+        println!(
+            "[深度] 收缩 {:.1}%（{mx}×{my}px，按墙 bbox {}×{}）把域吃没了 → 本次按不收缩处理",
+            100.0 * f,
+            bx1 - bx0 + 1,
+            by1 - by0 + 1
+        );
+        return (build(0, 0), [0, 0]);
+    }
+    (inside, [mx, my])
+}
+
+/// 在给定掩膜上做 **4 邻域连通标记**，返回 `(label, 最大域的编号, 最大域像素数)`。
+///
+/// 只标 `mask` 为真的像素（`0` 表示不属于任何域）。分带已经由[`depth_step_wall`]完成，
+/// 这里不再自己算边缘。
+fn label_components(mask: &[bool], w: usize, h: usize) -> (Vec<u32>, u32, usize) {
     let mut label = vec![0u32; w * h];
     let mut best_label = 0u32;
     let mut best_n = 0usize;
     let mut next = 0u32;
     let mut stack: Vec<usize> = Vec::new();
     for seed in 0..w * h {
-        if !pass[seed] || label[seed] != 0 {
+        if !mask[seed] || label[seed] != 0 {
             continue;
         }
         next += 1;
@@ -879,7 +1413,7 @@ fn largest_depth_component(
                     continue;
                 }
                 let ni = ny as usize * w + nx as usize;
-                if !pass[ni] || label[ni] != 0 {
+                if !mask[ni] || label[ni] != 0 {
                     continue;
                 }
                 label[ni] = next;
@@ -894,25 +1428,37 @@ fn largest_depth_component(
     (label, best_label, best_n)
 }
 
-/// 从连通域里挑**工件工作面**：面积 ≥ 全帧 5%，且域内 z 均值**最小**（离相机最近）。
+/// 从外轮廓里挑**工件工作面**：面积 ≥ 全帧 5%，且域内 z 均值**最小**（离相机最近）。
 ///
-/// 门槛必须够高：1% 时现场选中了 19248px/251.4mm 的小块（标定板/板面凸起），
-/// 而真正的白板是 287589px/276.5mm。5%（约 5 万像素）能把这类小块全部滤掉，
-/// 剩下的只有"白板 / 布面"两个大域，再按 z 最小取板。
+/// 输入是[`fill_enclosed_holes`]填完孔洞的标签图，所以每个候选域已经是完整外轮廓，
+/// 内部的沟槽/沉孔不会再把它切开。
+///
+/// 面积门槛必须够高：1% 时现场选中了 19248px/251.4mm 的小块（标定板/板面凸起），
+/// 而真正的白板是 287589px/276.5mm。5%（约 5 万像素）能把这类小块全部滤掉。
+/// 剩下多个候选时按 z 均值最小取——工件立在背景上，是画面里离相机最近的那一层。
 fn pick_work_domain(label: &[u32], z: &[f64], total: usize, n_dom: u32) -> (u32, usize) {
     let n = n_dom as usize;
     let mut sum = vec![0.0f64; n + 1];
     let mut cnt = vec![0usize; n + 1];
+    // 面积按**域内全部像素**算（孔洞填充进来的像素也算面积），z 均值只对真实深度点求
+    let mut zc = vec![0usize; n + 1];
     for (idx, &l) in label.iter().enumerate() {
         let l = l as usize;
-        if l > 0 && z[idx] > 0.0 {
+        if l == 0 {
+            continue;
+        }
+        cnt[l] += 1;
+        if z[idx] > 0.0 {
             sum[l] += z[idx];
-            cnt[l] += 1;
+            zc[l] += 1;
         }
     }
     let mut cands: Vec<(u32, usize, f64)> = (1..=n)
         .filter(|&l| cnt[l] * 20 >= total) // 面积 ≥ 5% 全帧
-        .map(|l| (l as u32, cnt[l], sum[l] / cnt[l] as f64))
+        .map(|l| {
+            let zm = if zc[l] > 0 { sum[l] / zc[l] as f64 } else { f64::INFINITY };
+            (l as u32, cnt[l], zm)
+        })
         .collect();
     cands.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
     if cands.len() > 1 {
@@ -926,7 +1472,257 @@ fn pick_work_domain(label: &[u32], z: &[f64], total: usize, n_dom: u32) -> (u32,
                 .join("  ")
         );
     }
+    if cands.is_empty() {
+        // 没有候选是最难排查的一种：调用方只会拿到 0，看不出"是面积不够还是根本切太碎"。
+        // 这里把**实际最大的域**和门槛一起报出来，一眼就能判断差多少。
+        let (best_c, best_l) = (1..=n)
+            .map(|l| (cnt[l], l))
+            .max_by_key(|&(c, _)| c)
+            .unwrap_or((0, 0));
+        println!(
+            "[深度] 无满足面积门槛的域：最大域 {} 像素（{:.2}% 全帧，门槛 {:.2}% = {} 像素），\
+             共 {n} 个域；最大域 mean z = {:.1}mm",
+            best_c,
+            100.0 * best_c as f64 / total.max(1) as f64,
+            100.0 * 0.05,
+            total / 20,
+            if best_l > 0 && zc[best_l] > 0 { sum[best_l] / zc[best_l] as f64 } else { f64::NAN }
+        );
+    }
     cands.first().map(|c| (c.0, c.1)).unwrap_or((0, 0))
+}
+
+/// Otsu 阈值：在 `vals` 的等宽直方图上找**最大类间方差**的分割点。
+///
+/// 用等宽直方图而不是对所有候选值逐一试：`z` 的有效位数只有 0.1mm，
+/// 但取值可达几十万种；256 个 bin 在这个量程上分 bin 宽约 0.2mm，比量化步长还细。
+///
+/// 全等（`max == min`）时返回该值——调用方靠"两层均值差"判断值不值得分层，
+/// 这里不需要为退化情形单独设计。
+fn otsu_threshold(vals: &[f64]) -> f64 {
+    const BINS: usize = 256;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &v in vals {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if !(hi > lo) {
+        return lo;
+    }
+    let scale = (BINS as f64 - 1.0) / (hi - lo);
+    let mut hist = vec![0usize; BINS];
+    for &v in vals {
+        hist[(((v - lo) * scale).round() as usize).min(BINS - 1)] += 1;
+    }
+    let total = vals.len() as f64;
+    let sum_all: f64 = hist.iter().enumerate().map(|(i, &c)| i as f64 * c as f64).sum();
+    let (mut w0, mut sum0, mut best_var, mut best_i) = (0.0_f64, 0.0_f64, -1.0_f64, 0usize);
+    for (i, &c) in hist.iter().enumerate() {
+        w0 += c as f64;
+        if w0 == 0.0 {
+            continue;
+        }
+        let w1 = total - w0;
+        if w1 <= 0.0 {
+            break;
+        }
+        sum0 += i as f64 * c as f64;
+        let (m0, m1) = (sum0 / w0, (sum_all - sum0) / w1);
+        let var = w0 * w1 * (m0 - m1) * (m0 - m1);
+        if var > best_var {
+            best_var = var;
+            best_i = i;
+        }
+    }
+    lo + best_i as f64 / scale
+}
+
+/// 域内**分层清理**：把混进工作面域的背景/桌面剔出去，只留下离相机最近的那层工件。
+///
+/// # 为什么需要
+///
+/// [`ray_scan_domain`] 只保证"每行/列最外侧墙之间"，不保证"墙之间只有工件"。画面里若还有
+/// 桌面边缘、反光假墙、画面边界这些**更外侧的墙**，域会一路扩到它们那里，于是域内同时含
+/// 工件与桌面两层。离线 5 组实测（`R32-59`）：域里混进 **20%~34%** 的桌面、两层相差
+/// **12.7~18.7mm**。后果是二次面/ NURBS 面对的是"两个面拼一张面"——全场 `rms` 3.3~8.9mm，
+/// 而主体 `rms` 只有 1.5mm。**加帧、加控制点密度、收缩、残差剔除都压不掉它**：
+/// 收缩只动边缘（污染在域内部），剔除解决不了"两个面拼一张面"。
+///
+/// # 判据（四道，缺一不可）
+///
+/// 1. 对域内有效 `z` 做 [`otsu_threshold`]，一分二；
+/// 2. 两层**均值差 ≥ `gap_mm`**——否则域内本就单峰，没有可分的；
+/// 3. **两层的交界必须落在台阶墙上**（`frac_on_wall ≥ 0.35`）。这是"真两层"与
+///    "连续曲面被 Otsu 硬切"的分水岭：工件立在桌面上，两者的交界就是台阶墙本身；
+///    而马鞍面/抛物面这类连续曲面，Otsu 会把等值线切在曲面中间，那里根本没有墙。
+///
+///    **这一条是必须的**：马鞍面工件 z 跨度 19mm、Otsu 两层差 12.6mm，只按 1+2 判
+///    就会把工件的远侧一半当成"桌面"剔掉——域从 200×200 缩成 200×130，点云缺一块，
+///    配准后误差凭空翻倍。离线实测踩过这个坑。
+/// 4. 近层面积 ≥ `min_keep_frac` × 原面积，且只保留**最大连通域**（防反光把工件切碎）。
+///
+/// # 为什么取"离相机近"的那层
+///
+/// 这是本链路一直在用的物理先验（[`pick_work_domain`] 按域内 `z` 均值最小选域）：
+/// 工件立在桌面上，它的工作面一定比周围的背景更靠近相机。例外是"工件在凹槽里"，
+/// 那种场合第 4 条保护会挡住。
+///
+/// # 为什么不用"相邻像素差"分层
+///
+/// 台阶过渡带被噪声摊到 5~20px 宽（`R32-35` 观测），相邻像素的差只有 1~4mm，
+/// 用相邻差当判据永远跨不过那道坎。Otsu 看的是**整域分布**，不受过渡带宽影响。
+///
+/// 返回 `(新 best, 新面积, 新域数, 诊断说明)`；不做分层时原样返回前三个。
+#[allow(clippy::too_many_arguments)]
+fn split_domain_layers(
+    z: &[f64],
+    wall: &[bool],
+    label: &mut [u32],
+    best: u32,
+    w: usize,
+    h: usize,
+    gap_mm: f64,
+    min_keep_frac: f64,
+) -> (u32, usize, u32, Option<String>) {
+    let count = |label: &[u32], l: u32| label.iter().filter(|&&x| x == l).count();
+    let area0 = count(label, best);
+    if best == 0 || gap_mm <= 0.0 || area0 == 0 {
+        return (best, area0, label.iter().copied().max().unwrap_or(0), None);
+    }
+    let n_dom_now = label.iter().copied().max().unwrap_or(0);
+    // 域内有效的 z
+    let mut zv: Vec<f64> = Vec::with_capacity(area0);
+    for (i, &l) in label.iter().enumerate() {
+        if l == best && z[i] > 0.0 {
+            zv.push(z[i]);
+        }
+    }
+    if zv.len() < 100 {
+        return (best, area0, n_dom_now, None);
+    }
+    let thr = otsu_threshold(&zv);
+    let (mut n_near, mut s_near, mut n_far, mut s_far) = (0usize, 0.0_f64, 0usize, 0.0_f64);
+    for &v in &zv {
+        if v <= thr {
+            n_near += 1;
+            s_near += v;
+        } else {
+            n_far += 1;
+            s_far += v;
+        }
+    }
+    if n_near == 0 || n_far == 0 {
+        return (best, area0, n_dom_now, None);
+    }
+    let (m_near, m_far) = (s_near / n_near as f64, s_far / n_far as f64);
+    let gap = m_far - m_near; // z 小 = 离相机近，所以"远层减近层"为正
+    if gap.abs() < gap_mm {
+        return (
+            best,
+            area0,
+            n_dom_now,
+            Some(format!(
+                "域内两层差 {:.1}mm < {gap_mm:.0}mm（近层 {:.1}mm 占 {:.0}%），不分层",
+                gap.abs(),
+                m_near,
+                100.0 * n_near as f64 / zv.len() as f64
+            )),
+        );
+    }
+    // 近层 mask
+    let near: Vec<bool> = (0..label.len())
+        .map(|i| label[i] == best && z[i] > 0.0 && z[i] <= thr)
+        .collect();
+    // 交界处有多少落在台阶墙上——真两层 vs 连续曲面的分水岭
+    let (mut n_border, mut n_on_wall) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if label[i] != best || !near[i] {
+                continue;
+            }
+            for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let (nx, ny) = (x as isize + dx, y as isize + dy);
+                if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                    continue;
+                }
+                let j = ny as usize * w + nx as usize;
+                if label[j] != best || near[j] {
+                    continue;
+                }
+                n_border += 1;
+                if wall[j] {
+                    n_on_wall += 1;
+                }
+            }
+        }
+    }
+    let frac_on_wall = if n_border > 0 {
+        n_on_wall as f64 / n_border as f64
+    } else {
+        0.0
+    };
+    if frac_on_wall < 0.35 {
+        return (
+            best,
+            area0,
+            n_dom_now,
+            Some(format!(
+                "域内两层差 {:.1}mm，但交界只有 {:.0}% 落在台阶墙上（{} 像素交界）→ \
+                 这是**连续曲面**被 Otsu 硬切（马鞍面/抛物面本身就跨十几毫米），不分层",
+                gap.abs(),
+                100.0 * frac_on_wall,
+                n_border
+            )),
+        );
+    }
+    let area_near = near.iter().filter(|&&b| b).count();
+    if (area_near as f64) < min_keep_frac * area0 as f64 {
+        return (
+            best,
+            area0,
+            n_dom_now,
+            Some(format!(
+                "域内两层差 {:.1}mm 且交界在墙上（{:.0}%），但近层只剩 {:.0}%（<{:.0}% 保护）——\
+                 可能工件本身就在远侧，剔近层会删错",
+                gap.abs(),
+                100.0 * frac_on_wall,
+                100.0 * area_near as f64 / area0 as f64,
+                100.0 * min_keep_frac
+            )),
+        );
+    }
+    let (nl, nl_best, nl_n) = label_components(&near, w, h);
+    if nl_best == 0 || nl_n < 9 {
+        return (
+            best,
+            area0,
+            n_dom_now,
+            Some(format!("域内两层差 {:.1}mm 但近层连通域不足（最大 {nl_n}px），不分层", gap.abs())),
+        );
+    }
+    // 重建 label：只留近层的最大连通域（编号统一成 1，其它域清掉——下游只用 best）
+    for (i, &l) in nl.iter().enumerate() {
+        label[i] = if l == nl_best { 1 } else { 0 };
+    }
+    (
+        1,
+        nl_n,
+        1,
+        Some(format!(
+            "两层差 {:.1}mm（近层 {:.1}mm / 远层 {:.1}mm，阈值 {thr:.1}mm）、\
+             交界 {:.0}% 落在台阶墙上 → **剔掉远层**：域 {}px → {}px（保留 {:.0}%），\
+             剔掉的 {}px 是背景",
+            gap.abs(),
+            m_near,
+            m_far,
+            100.0 * frac_on_wall,
+            area0,
+            nl_n,
+            100.0 * nl_n as f64 / area0 as f64,
+            area0 - nl_n
+        )),
+    )
 }
 
 /// 把已拟合的二次面组装成 `Surface`（域按点云在基准面上的投影范围外扩 10%）。
@@ -1116,6 +1912,7 @@ pub fn from_nurbs(
             cond: 0.0,
             source: "cad".to_string(),
             fitted: true,
+            ..Default::default()
         },
     };
     patch.compile()?;
@@ -1269,9 +2066,39 @@ pub fn from_global_nurbs(
     // 边缘覆盖不足时 SVD 解会爆炸——现场控制点 z 出现过 −5.3m ~ +24.8m，面在板角翘起，
     // 预览网格乱飞、边缘判据也跟着乱。
     let diag_mean = (0..n).map(|k| ata[(k, k)]).sum::<f64>() / n as f64;
-    let lambda = (diag_mean * 1e-3).max(1e-9);
+    let lambda = (diag_mean * nurbs_tik0()).max(1e-12);
     for k in 0..n {
         ata[(k, k)] += lambda;
+    }
+    // **曲率惩罚（可选，默认关）**：二阶差分正则化。
+    //
+    // 与上面那条零阶 Tikhonov 的区别是本质的：`ata[k,k] += λ` 惩罚的是**控制点的值**，
+    // 而 0 是基准面原点，等于"把面往平面上拉"——对马鞍面本身就带偏，且压不住局部尖峰
+    // （尖峰是高频，零阶对它的约束和对整体倾斜一样弱）。
+    // 二阶差分 `c[i−1] − 2c[i] + c[i+1]` 才是**曲率**，对常数项与线性项（整体平移/倾斜）
+    // 严格无偏，只惩罚"不该有的起伏"。
+    //
+    // 用 `(1, −2, 1)` 的 3×3 外积累加，等价于 `RᵀR`（R 是二阶差分算子）。
+    let curv_k = nurbs_curv_lambda();
+    if curv_k > 0.0 {
+        let l2 = diag_mean * curv_k;
+        for j in 0..nv {
+            for i in 0..nu {
+                let m = j * nu + i;
+                for (a, b) in [
+                    (i.checked_sub(1).map(|ii| j * nu + ii), (i + 1 < nu).then(|| j * nu + i + 1)),
+                    (j.checked_sub(1).map(|jj| jj * nu + i), (j + 1 < nv).then(|| (j + 1) * nu + i)),
+                ] {
+                    let (Some(a), Some(b)) = (a, b) else { continue };
+                    let terms = [(a, 1.0f64), (m, -2.0), (b, 1.0)];
+                    for &(p1, c1) in &terms {
+                        for &(p2, c2) in &terms {
+                            ata[(p1, p2)] += l2 * c1 * c2;
+                        }
+                    }
+                }
+            }
+        }
     }
     let svd = ata.svd(true, true);
     let mut c = svd
@@ -1297,7 +2124,12 @@ pub fn from_global_nurbs(
     );
 
     // 残差（用同一套基重算拟合值）
-    let (mut sum2, mut max) = (0.0_f64, 0.0_f64);
+    //
+    // 这里的残差是 **`z` 差**（`|zf − p.z|`）而不是点到面距离：NURBS 是高度场表示，
+    // 法向偏差要除以 `√(1+|∇z|²)` 才是真距离。两者在 `|∇z| ≪ 1` 时等价，
+    // 而 `3.2` 的面（工件平面/缓曲面）都满足；统计口径靠 `ResidSummary` 与二次面路径对齐，
+    // 所以两种来源的 `rms_body_mm` / `outlier_frac` 可以横向比。
+    let mut res: Vec<f64> = Vec::with_capacity(local.len());
     for p in &local {
         let s = ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
         let t = ((p.y - y0) / (y1 - y0)).clamp(0.0, 1.0);
@@ -1309,11 +2141,13 @@ pub fn from_global_nurbs(
                 zf += wi * wj * c[j * nu + i];
             }
         }
-        let e = (zf - p.z).abs() * 1000.0;
-        sum2 += e * e;
-        max = max.max(e);
+        res.push((zf - p.z) * 1000.0);
     }
-    let rms = (sum2 / local.len() as f64).sqrt();
+    let summary = crate::planning::surface::ResidSummary::from_signed(
+        res,
+        crate::planning::surface::REJECT_MM,
+    );
+    let (rms, max) = (summary.rms_mm, summary.max_mm);
 
     // 控制点 xy 必须取 **Greville 横坐标**（`t_i = Σknots/(deg)`），不能取等距 `i/(nu-1)`：
     // Greville 满足 `Σ Nᵢ(u)·tᵢ = u`，所以当 `x_i = x0+(x1-x0)·t_i` 时曲线满足 `x(u) = x0+(x1-x0)·u`
@@ -1347,12 +2181,22 @@ pub fn from_global_nurbs(
             cond: 0.0,
             source: source.to_string(),
             fitted: true,
+            rms_body_mm: summary.rms_body_mm,
+            p50_mm: summary.p50_mm,
+            p95_mm: summary.p95_mm,
+            mean_signed_mm: summary.mean_signed_mm,
+            outlier_frac: summary.outlier_frac,
         },
     };
     patch.compile()?;
     println!(
-        "[面] 全局 NURBS：控制网 {nu}×{nv}（间距 {ctrl_mm:.0}mm），编译成 {} 段 Bézier，rms {rms:.3}mm，max {max:.3}mm",
-        patch.bezier.len()
+        "[面] 全局 NURBS：控制网 {nu}×{nv}（间距 {ctrl_mm:.0}mm），编译成 {} 段 Bézier，\
+         rms {rms:.3}mm（主体 {body:.3}，偏置 {bias:+.3}）、p95 {p95:.3}、max {max:.3}mm、离群率 {of:.1}%",
+        patch.bezier.len(),
+        body = summary.rms_body_mm,
+        bias = summary.mean_signed_mm,
+        p95 = summary.p95_mm,
+        of = 100.0 * summary.outlier_frac
     );
     let mut s = Surface::plane(t_b_p, 0.0, &new_surface_id(), plane_id);
     s.model_id = model_id.to_string();
@@ -1360,6 +2204,242 @@ pub fn from_global_nurbs(
     s.stats.frames = points_w_m.len();
     s.patches = vec![patch];
     Ok(s)
+}
+
+/// NURBS 全局拟合的**曲率惩罚系数**（相对正规方程对角均值的倍数）。
+///
+/// **默认 0 = 关闭**，此时拟合路径与加入本项之前逐位一致。
+///
+/// 用全局 `static` 而不是加参数，是因为生产路径的 `ctrl_mm` 本身就是硬编码在
+/// [`from_points`] 里的常量（`20.0`），整条链路不接配置；而本项目前只有离线实验
+/// （`_stl_icp_check --curv`）会打开。**仅供离线实验**：它是进程级状态，
+/// 并发调用 `from_points` 时会互相影响。
+static NURBS_CURV_K: AtomicU64 = AtomicU64::new(0);
+
+/// 设置曲率惩罚系数（0 关闭）。见 [`NURBS_CURV_K`] 的说明。
+pub fn set_nurbs_curv_lambda(k: f64) {
+    NURBS_CURV_K.store(k.to_bits(), Ordering::Relaxed);
+}
+
+fn nurbs_curv_lambda() -> f64 {
+    f64::from_bits(NURBS_CURV_K.load(Ordering::Relaxed))
+}
+
+/// **零阶 Tikhonov 系数**（相对正规方程对角均值）。默认 `1e-3`，与历史行为一致。
+///
+/// 正则项是 `λ‖x‖²`，即**惩罚控制点坐标本身的平方和**。`x` 是齐次控制点
+/// `[xw, yw, zw, w]`，而 `zw` 是相对基准面的绝对高度（`h = z`，基准面就是 `z = 0`），
+/// 所以这一项**把曲面往基准面上拉**：工件抬得越高，被拉得越狠。
+/// 它本来的职责只是让 `AᵀA + λI` 可逆（原来用绝对量 `1e-9`，对几万量级的数据项形同
+/// 虚设，边缘覆盖不足时 SVD 解会爆炸——现场控制点 z 出现过 −5.3m ~ +24.8m）。
+///
+/// **对曲面确实有偏**：平面件被整体压向基准面、鞍形件被压平一部分。偏置量级约
+/// `λ / (AᵀA 的特征值 + λ)`，对角方向约 `1e-3`，但 `AᵀA` 的最小特征值可远小于对角均值，
+/// 那些弱约束方向（边缘、覆盖不足处）会被压得更狠。
+///
+/// **不要随便调大**：它和曲率惩罚 [`NURBS_CURV_K`] 是两回事，后者对常数/线性项无偏。
+/// 调大只会让面整体贴回基准面，不解决过拟合。
+static NURBS_TIK0: AtomicU64 = AtomicU64::new(0x3F50624DD2F1A9FC); // 1e-3 的位模式
+
+/// 设置零阶 Tikhonov 系数（相对对角均值）。见 [`NURBS_TIK0`] 的说明。
+pub fn set_nurbs_tik0(k: f64) {
+    NURBS_TIK0.store(k.to_bits(), Ordering::Relaxed);
+}
+
+fn nurbs_tik0() -> f64 {
+    f64::from_bits(NURBS_TIK0.load(Ordering::Relaxed))
+}
+
+/// **控制点间距（mm）**。`> 0` 用定值（默认 20），`<= 0` 表示**按数据自适应**。
+///
+/// 现状是硬编码 `20.0`：控制网 `nu = ceil(span_x / ctrl_mm) + 1`、`nv` 同理，各自夹到
+/// `[4, 40]`。这个值对 200mm 见方的工件（11×10 控制点、约 2200 个数据点，即**每个控制点
+/// 约 20 个点支撑**）刚好，但对尺度差很多的工件就不合适：
+/// - **小工件**（span 50mm）→ `nu = 4`（撞下限），16 个控制点拟合几百个点，模型自由度过剩；
+/// - **大工件**（span 500mm）→ `nu = 26`，676 个控制点拟合几千个点，**每点支撑不足 →
+///   过拟合**，而且 `[4, 40]` 的上限还会在 span 超过 780mm 时截断。
+///
+/// 自适应取「每个控制点约 15~20 个点支撑」：`ctrl_mm = sqrt(span_x·span_y / (n / 15))`，
+/// 夹到 `[5, 50]`。这样控制网规模随**数据量**走，而不是随**物理尺寸**走。
+static NURBS_CTRL_MM: AtomicU64 = AtomicU64::new(0x4034000000000000); // 20.0 的位模式
+
+/// 设置控制点间距（mm）。`<= 0` 表示按数据自适应。见 [`NURBS_CTRL_MM`] 的说明。
+pub fn set_nurbs_ctrl_mm(v: f64) {
+    NURBS_CTRL_MM.store(v.to_bits(), Ordering::Relaxed);
+}
+
+fn nurbs_ctrl_mm() -> f64 {
+    f64::from_bits(NURBS_CTRL_MM.load(Ordering::Relaxed))
+}
+
+/// 按当前设置与控制点云规模决定控制点间距（mm）。
+fn pick_ctrl_mm(points: &[na::Vector3<f64>]) -> f64 {
+    let fixed = nurbs_ctrl_mm();
+    if fixed > 0.0 {
+        return fixed;
+    }
+    if points.is_empty() {
+        return 20.0;
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for p in points {
+        x0 = x0.min(p.x);
+        x1 = x1.max(p.x);
+        y0 = y0.min(p.y);
+        y1 = y1.max(p.y);
+    }
+    let sx = (x1 - x0).max(1e-3);
+    let sy = (y1 - y0).max(1e-3);
+    let n = points.len() as f64;
+    // 每个控制点约 15 个数据点支撑；下限 16 个控制点（4×4，刚好是 DEG+1 的平方）
+    let target = (n / 15.0).max(16.0);
+    ((sx * sy / target).sqrt() * 1000.0).clamp(5.0, 50.0)
+}
+
+/// 用已拟合的 NURBS 面重算逐点残差（mm，**带符号**：`zf - z`，正 = 面比点高）。
+/// 参数化与 [`from_global_nurbs`] 内部完全一致（`s`/`t` 由 `patch.domain` 归一并夹到 `[0,1]`），
+/// 否则重算出来的残差与拟合时用的不是一回事，剔除依据就错了。
+///
+/// 对外可见是给离线工具用的：`_stl_icp_check` 要拿"干净点"去跟 STL 配准——
+/// 用原始反投影点配准等于让坏点参与姿态估计，实测会把误差从 1.7mm 抬到 4.8mm。
+pub fn nurbs_residuals(
+    s: &Surface,
+    points_w_m: &[na::Vector3<f64>],
+    t_b_p: [f64; 7],
+) -> Option<Vec<f64>> {
+    let patch = s.patches.first()?;
+    let nurbs = patch.nurbs.as_ref()?;
+    let (pu, pv) = (nurbs.deg[0], nurbs.deg[1]);
+    let nu = nurbs.knots_u.len().checked_sub(pu + 1)?;
+    let nv = nurbs.knots_v.len().checked_sub(pv + 1)?;
+    if nu * nv != nurbs.ctrl.len() {
+        return None;
+    }
+    let mut se3 = crate::public::geom::pose7_to_iso(&t_b_p).ok()?;
+    se3.translation.vector *= 0.001;
+    let inv = se3.inverse();
+    let d = patch.domain;
+    let (x0, x1) = (d[0] * 0.001, d[1] * 0.001);
+    let (y0, y1) = (d[2] * 0.001, d[3] * 0.001);
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(points_w_m.len());
+    for p in points_w_m {
+        let l = inv.transform_point(&na::Point3::from(*p)).coords;
+        let su = ((l.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let tv = ((l.y - y0) / (y1 - y0)).clamp(0.0, 1.0);
+        let bu = basis_at(&nurbs.knots_u, pu, nu, su);
+        let bv = basis_at(&nurbs.knots_v, pv, nv, tv);
+        let mut zf = 0.0;
+        for &(i, wi) in &bu {
+            for &(j, wj) in &bv {
+                zf += wi * wj * nurbs.ctrl[j * nu + i][2];
+            }
+        }
+        out.push((zf - l.z) * 1000.0);
+    }
+    Some(out)
+}
+
+/// 点云 → 全局单张 NURBS，**带残差剔除**（`source == "depth"` 时用这条）。
+///
+/// # 为什么剔除要放在 NURBS 这一层
+///
+/// [`from_points`] 里的那次剔除建立在**二次面**的残差上。二次面是 SVD 代数初值 + GN
+/// 精修的最小二乘解，对离群点零鲁棒：坏点过半时它会被拉到 7~9mm 的坏解（离线实测
+/// 马鞍面工件正是如此），此时"拿它算残差"等于按错误的基准筛点，剔掉的可能反而是好点。
+/// 所以那里有 `TRUST_MM` 闸，二次面超过 3mm 就直接跳过剔除。
+///
+/// NURBS 不一样：正则化（`λ = 1e-3·diag`）+ 局部支撑（每点只落在 4×4 个基上）让单个坏点
+/// 的影响被限制在局部，解本身是稳的。所以"按 NURBS 面的残差剔点、再重拟合一次"是
+/// 有意义的——剔除的基准可信，重拟合才能真正改进。
+///
+/// # 三道闸（与二次面那条同口径）
+///
+/// ① 保留点数 < 50% 放弃（"面本身就碎"的场合）；② 保留 < 16 点放弃（`4×4` 控制点都不够）；
+/// ③ 重拟合后**主体 rms** 反而变大则撤销——比主体 rms（`|e| ≤ 3mm` 那部分）而不是全场 rms：
+/// 剔点后点集变小，全场 rms 必然跟着动，那个数不能用来判断"模型变好没有"。
+fn from_global_nurbs_robust(
+    points_w_m: &[na::Vector3<f64>],
+    t_b_p: [f64; 7],
+    plane_id: &str,
+    model_id: &str,
+    ctrl_mm: f64,
+    source: &str,
+) -> Result<Surface> {
+    use crate::planning::surface::REJECT_MM;
+    const MIN_KEEP_FRAC: f64 = 0.5;
+
+    let first = from_global_nurbs(points_w_m, t_b_p, plane_id, model_id, ctrl_mm, source, None)?;
+    if points_w_m.len() < 32 {
+        return Ok(first);
+    }
+    let Some(res) = nurbs_residuals(&first, points_w_m, t_b_p) else {
+        return Ok(first);
+    };
+    let keep: Vec<usize> = res
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.abs() <= REJECT_MM)
+        .map(|(i, _)| i)
+        .collect();
+    let frac = keep.len() as f64 / points_w_m.len() as f64;
+    let mut abs: Vec<f64> = res.iter().map(|e| e.abs()).collect();
+    abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let q = |f: f64| -> f64 {
+        let i = ((abs.len() - 1) as f64 * f).round() as usize;
+        abs[i.min(abs.len() - 1)]
+    };
+    if keep.len() < 16 || frac < MIN_KEEP_FRAC {
+        println!(
+            "[面] NURBS 残差剔除已跳过：按 {REJECT_MM:.1}mm 会从 {} 点删到 {} 点（{:.0}%，低于 {:.0}% 保护）——\
+             残差 p50 {:.2} / P90 {:.2}mm。这说明这张面本身没贴住数据，剔点救不回来，\
+             根因在域（是否只含工件）与材质，不在剔除",
+            points_w_m.len(),
+            keep.len(),
+            100.0 * frac,
+            100.0 * MIN_KEEP_FRAC,
+            q(0.5),
+            q(0.90)
+        );
+        return Ok(first);
+    }
+    let sub: Vec<na::Vector3<f64>> = keep.iter().map(|&i| points_w_m[i]).collect();
+    let Ok(second) = from_global_nurbs(&sub, t_b_p, plane_id, model_id, ctrl_mm, source, None) else {
+        println!("[面] NURBS 残差剔除已撤销：剔除后重拟合失败，用第一次的结果");
+        return Ok(first);
+    };
+    let (f1, f2) = (&first.patches[0].fit, &second.patches[0].fit);
+    if f2.rms_body_mm > f1.rms_body_mm + 1e-9 {
+        println!(
+            "[面] NURBS 残差剔除已撤销：主体 rms 从 {:.3} 反而升到 {:.3}mm——\
+             被剔的是贴合曲面的真实点，按原始点云拟合",
+            f1.rms_body_mm, f2.rms_body_mm
+        );
+        return Ok(first);
+    }
+    println!(
+        "[面] NURBS 残差剔除：{} → {} 点（删 {:.1}%，阈值 {REJECT_MM:.1}mm），\
+         主体 rms {:.3} → **{:.3}mm**、全场 {:.3} → {:.3}mm、离群率 {:.1}% → {:.1}%、偏置 {:+.3} → {:+.3}mm",
+        points_w_m.len(),
+        keep.len(),
+        100.0 * (1.0 - frac),
+        f1.rms_body_mm,
+        f2.rms_body_mm,
+        f1.rms_mm,
+        f2.rms_mm,
+        100.0 * f1.outlier_frac,
+        100.0 * f2.outlier_frac,
+        f1.mean_signed_mm,
+        f2.mean_signed_mm
+    );
+    Ok(second)
 }
 
 /// 控制点补洞：把**没有真实数据支撑**的控制点解成 Laplace 方程（邻域四点的平均）。
@@ -1487,7 +2567,11 @@ fn local_basis(knots: &[f64], deg: usize, span: usize, u: f64) -> Vec<f64> {
 }
 
 /// `(控制点下标, 基函数值)`，只返回非零项。
-fn basis_at(knots: &[f64], deg: usize, n_ctrl: usize, u: f64) -> Vec<(usize, f64)> {
+///
+/// 对外可见是给离线工具用的：`_stl_icp_check` 要在**拟合曲面上**（而不是只在数据点上）
+/// 均匀采样来评估绝对精度。只在数据点上评估会漏掉过拟合——NURBS 在数据点之间摆动时，
+/// 数据点上的残差完全看不出来。
+pub fn basis_at(knots: &[f64], deg: usize, n_ctrl: usize, u: f64) -> Vec<(usize, f64)> {
     let span = find_span(knots, deg, n_ctrl, u);
     let vals = local_basis(knots, deg, span, u);
     (0..=deg).map(|r| (span - deg + r, vals[r])).collect()
@@ -1539,6 +2623,8 @@ fn from_cloud_impl(
     // 每块：控制网（9 个齐次点，米）+ 块范围（mm）；保留行列位置，便于判连通
     let mut grid: Vec<Option<(Vec<[f64; 4]>, [f64; 4])>> = vec![None; nx * ny];
     let (mut sum2, mut cnt, mut zmax) = (0.0_f64, 0usize, 0.0_f64);
+    // 逐点残差（mm），供 `ResidSummary` 出主体 rms / 分位 / 离群率
+    let mut res_mm: Vec<f64> = Vec::new();
     for j in 0..ny {
         for i in 0..nx {
             let bx0 = x0 + (x1 - x0) * i as f64 / nx as f64;
@@ -1559,6 +2645,7 @@ fn from_cloud_impl(
             let Some(c) = fit_bez_quad(&smp) else { continue };
             for &(s, t, z) in &smp {
                 let e = (eval_bez_quad(&c, s, t) - z).abs();
+                res_mm.push((eval_bez_quad(&c, s, t) - z) * 1000.0); // 米 → mm，带符号
                 sum2 += e * e;
                 zmax = zmax.max(e);
                 cnt += 1;
@@ -1647,6 +2734,10 @@ fn from_cloud_impl(
         "分块曲面没拟出任何片：每块至少 9 个点——把 `block_mm` 调大或补采点"
     );
     let rms = if cnt > 0 { (sum2 / cnt as f64).sqrt() * 1000.0 } else { 0.0 };
+    let summary = crate::planning::surface::ResidSummary::from_signed(
+        std::mem::take(&mut res_mm),
+        crate::planning::surface::REJECT_MM,
+    );
     let stat = FitStat {
         rms_mm: rms,
         max_mm: zmax * 1000.0,
@@ -1654,6 +2745,11 @@ fn from_cloud_impl(
         cond: 0.0,
         source: source.to_string(),
         fitted: true,
+        rms_body_mm: summary.rms_body_mm,
+        p50_mm: summary.p50_mm,
+        p95_mm: summary.p95_mm,
+        mean_signed_mm: summary.mean_signed_mm,
+        outlier_frac: summary.outlier_frac,
     };
     let mut patches: Vec<SurfPatch> = Vec::with_capacity(blocks.len());
     for (ctrl, dom) in blocks {
@@ -1816,16 +2912,20 @@ pub fn stl_vertices(path: &str) -> Result<Vec<na::Vector3<f64>>> {
     if buf.len() >= 84 {
         let n = u32::from_le_bytes([buf[80], buf[81], buf[82], buf[83]]) as usize;
         if 84 + n * 50 == buf.len() {
+            // 每个三角形 50B：法向 3×f32(12B) + 顶点 3×12B + 属性 2B。
+            // 顶点必须**按顶点**跨 12B、顶点内跨 4B —— 之前这里是
+            // `base + k*12` 配 `v[k]`，等于把三个顶点的 x 分量当成一个点的 xyz，
+            // 二进制 STL 的所有三角面因此全是垃圾（ASCII 路径有单测、二进制没有，所以一直没暴露）。
+            let rd = |o: usize| -> f64 {
+                f32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]) as f64
+            };
             let mut out = Vec::with_capacity(n * 3);
             for i in 0..n {
-                let base = 84 + i * 50 + 12; // 跳过法向 3×f32
-                let mut v = [0.0_f64; 3];
-                for k in 0..3 {
-                    let o = base + k * 12;
-                    let x = f32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-                    v[k] = x as f64;
+                let base = 84 + i * 50 + 12; // 跳过法向
+                for j in 0..3 {
+                    let o = base + j * 12;
+                    out.push(na::Vector3::new(rd(o) * 0.001, rd(o + 4) * 0.001, rd(o + 8) * 0.001));
                 }
-                out.push(na::Vector3::new(v[0] * 0.001, v[1] * 0.001, v[2] * 0.001));
             }
             return Ok(out);
         }
@@ -1859,26 +2959,197 @@ fn thin(points: &[na::Vector3<f64>], max: usize) -> Vec<na::Vector3<f64>> {
         .collect()
 }
 
+/// **迭代剔除**：拟合一次 → 按残差剔掉不可信点 → 返回剩下的点（供正式拟合用）。
+///
+/// 这是全链路上**唯一**按残差剔点的地方。上游只做"量程过滤"（`z` 必须落在 100~3000mm）
+/// 与"掩膜跳过"（特征圆 / 静默的 `muted`），那两类都拦不住"在量程内、位置也对，
+/// 但深度值偏了几十毫米"的反光飞点——它们会被台阶判据的窗口累积差骗过，
+/// 一路进点云，然后被最小二乘当成真实形状拉歪整个面。
+///
+/// # 阈值
+///
+/// **固定 3mm**（与离线实验同口径），不做 `3σ` 自适应。
+///
+/// 为什么不自适应：坏点率过半时 MAD 本身就被撑大（现场实测离群率 52%），
+/// `3σ` 会算出 10~20mm——那等于什么都不剔，剔除功能形同虚设。
+/// 实测把这个上限放到 8mm 时，剔除后剩下的点里仍混着 3~8mm 的坏点，
+/// 重拟合反而更差（4.0 → 8.35mm），功能只能自己撤销自己。
+///
+/// 固定 3mm 的风险是"噪声小时误杀"？不会：拟合正确时残差就是噪声量级，
+/// 3mm 之外的本来就不是这张面。真遇到"面形起伏本身就过 3mm 且拟合不住"的场合，
+/// 下面的 50% 保护与"重拟合更差则撤销"两道闸会把它挡掉。
+///
+/// # 为什么剔除而不是加权
+///
+/// 加权最小二乘只降低坏点在**参数估计**里的分量；而下游（分块拟合的最近邻、
+/// ICP、Laplace 补洞的边界）都是**硬分配**，坏点照样参与。离线实验也证实：
+/// 剔除 + 加权（2.77mm）比只剔除（2.35mm）更差——剔完剩下的点本来就都可信，
+/// 再按 σ 降权等于白白浪费样本。
+///
+/// # 放弃剔除的三种情况
+///
+/// ① 剔除后剩余 < 50%（那种"面本身就碎"的场合，剔了反而只剩一块）；
+/// ② 剩余 < 9 点（拟合不出来）；
+/// ③ 重拟合的 rms **反而变大**（说明被剔掉的是真实形状，不是坏点）。
+fn reject_residual_outliers(points: &[na::Vector3<f64>], t_b_p: [f64; 7]) -> Vec<na::Vector3<f64>> {
+    use crate::planning::surface::{REJECT_MM, signed_distance};
+    const MIN_KEEP_FRAC: f64 = 0.5;
+    /// 二次面"贴得住数据"的门限（mm）。超过它，下面这套剔除**不该用**。
+    ///
+    /// 剔除的基准是 `first.params`——那是 SVD 代数初值 + GN 精修出来的最小二乘解，
+    /// 对离群点零鲁棒：坏点过半时它会被拉到 7~9mm 的坏解（离线实测马鞍面工件正是如此）。
+    /// 用这样一组参数算残差，等于按错误的基准筛点，剔掉的可能反而是好点。
+    ///
+    /// 这种场合的出路是降级到 NURBS：正则化（`λ = 1e-3·diag`）+ 局部支撑（每点只落在
+    /// 4 个基上）让它对坏点鲁棒得多，离线实测同一批点主体 rms 1.58mm。
+    const TRUST_MM: f64 = 3.0;
+
+    // 点太少时先验拟合本身不可靠，剔除没有意义
+    if points.len() < 20 {
+        return points.to_vec();
+    }
+    let Ok(first) = fit_patch(points, t_b_p, "depth") else {
+        return points.to_vec();
+    };
+    if first.fit.rms_mm > TRUST_MM {
+        println!(
+            "[面] 残差剔除已跳过：二次面本身残差 {:.2}mm > {TRUST_MM:.1}mm，这组参数不可信——\
+             拿它算残差会筛错点。交给 NURBS 路径（正则化 + 局部支撑，对坏点更鲁棒）",
+            first.fit.rms_mm
+        );
+        return points.to_vec();
+    }
+    let Ok(mut se3) = crate::public::geom::pose7_to_iso(&t_b_p) else {
+        return points.to_vec();
+    };
+    // 与 `fit_patch` 内部同一换系（`frame` 是 mm、点是米）
+    se3.translation.vector *= 0.001;
+    let inv = se3.inverse();
+    // 逐点残差绝对值（mm）
+    let mut res: Vec<(usize, f64)> = Vec::with_capacity(points.len());
+    for (i, p) in points.iter().enumerate() {
+        let local = inv.transform_point(&na::Point3::from(*p)).coords;
+        if let Some(d) = signed_distance(&first.params, &local) {
+            res.push((i, (d * 1000.0).abs()));
+        }
+    }
+    if res.len() < 20 {
+        return points.to_vec();
+    }
+    // 固定阈值（见函数头"# 阈值"）：不做 3σ 自适应，否则坏点过半时门槛被撑到
+    // 十几毫米，剔除等于没做。残差分布顺带打出来，便于核对阈值选得合不合适。
+    let lim = REJECT_MM;
+    let mut abs_e: Vec<f64> = res.iter().map(|&(_, e)| e).collect();
+    abs_e.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_e = abs_e[abs_e.len() / 2];
+    let p90_e = abs_e[((abs_e.len() - 1) as f64 * 0.90) as usize];
+
+    let keep: Vec<na::Vector3<f64>> = res
+        .iter()
+        .filter(|&&(_, e)| e <= lim)
+        .map(|&(i, _)| points[i])
+        .collect();
+    let kept_frac = keep.len() as f64 / points.len() as f64;
+    if keep.len() < 9 || kept_frac < MIN_KEEP_FRAC {
+        println!(
+            "[面] 残差剔除已跳过：按 {lim:.1}mm 会从 {} 点删到 {} 点（{:.0}%，低于 {:.0}% 保护）——\
+             残差中位 {med_e:.2} / P90 {p90_e:.2}mm，说明这张二次面本身就没贴住数据，\
+             不是「少数坏点」的情形，先查域与材质",
+            points.len(),
+            keep.len(),
+            100.0 * kept_frac,
+            100.0 * MIN_KEEP_FRAC
+        );
+        return points.to_vec();
+    }
+    // 核验必须比"**同一批点**上两个面谁更贴"，不能比"全场 rms 有没有下降"：
+    // 全场 rms 由新点集重算，点少了、坏点没了，它自然会变小——那不说明模型变好。
+    // 这里拿旧面在保留点上的 rms 与重拟合后在同一批点上的 rms 比，才回答"重拟合有没有改进"。
+    let mut e_old_keep: Vec<f64> = Vec::with_capacity(keep.len());
+    for &(_, e) in res.iter().filter(|&&(_, e)| e <= lim) {
+        e_old_keep.push(e * e);
+    }
+    let rms_old_on_keep = (e_old_keep.iter().sum::<f64>() / e_old_keep.len() as f64).sqrt();
+    match fit_patch(&keep, t_b_p, "depth") {
+        Ok(f2) if f2.fit.rms_mm <= rms_old_on_keep + 1e-9 => {
+            println!(
+                "[面] 残差剔除：{} → {} 点（删 {:.1}%，阈值 {lim:.1}mm，残差 p50 {med_e:.2} / P90 {p90_e:.2}mm），\
+                 保留点上 rms {:.3} → {:.3}mm，主体 {:.3}mm（偏置 {:+.3}）、离群率 {:.1}% → {:.1}%",
+                points.len(),
+                keep.len(),
+                100.0 * (1.0 - kept_frac),
+                rms_old_on_keep,
+                f2.fit.rms_mm,
+                f2.fit.rms_body_mm,
+                f2.fit.mean_signed_mm,
+                100.0 * first.fit.outlier_frac,
+                100.0 * f2.fit.outlier_frac
+            );
+            keep
+        }
+        Ok(f2) => {
+            // 重拟合在保留点上反而更差：说明剔掉的那批点承担了模型的形状，
+            // 不是坏点。这种情况在"二次面描述不了这类曲面"时会出现，撤销剔除是对的。
+            println!(
+                "[面] 残差剔除已撤销：去掉 {} 点后，保留点上 rms 从 {:.3} 升到 {:.3}mm——\
+                 被剔的是模型需要的形状（或第一次拟合落到了另一个解），按原始点云拟合",
+                points.len() - keep.len(),
+                rms_old_on_keep,
+                f2.fit.rms_mm
+            );
+            points.to_vec()
+        }
+        Err(e) => {
+            println!("[面] 残差剔除已撤销：剔除后重拟合失败（{e}），按原始点云继续");
+            points.to_vec()
+        }
+    }
+}
+
 /// 新面模型 id（本地时间）。
 fn new_surface_id() -> String {
     format!("s{}", crate::public::utils::now_stamp())
 }
 
 /// 打印一次拟合摘要（三来源共用）。
+///
+/// **必须同时报"全场"与"主体"两个 rms**：深度来源的面，全场 rms 里混着边缘飞点、
+/// 主体 rms 才是识别与加工真正拿到的精度，两者能差 3 倍以上（离线实测 5.03 vs 1.54mm）。
+/// 只报一个数会让人在两个方向上误判——看到 5mm 以为算法不行，看到 1.5mm 以为已经够用。
 pub fn print_fit(s: &Surface) {
     for (i, p) in s.patches.iter().enumerate() {
         println!(
-            "[面] 片{}：{} 点，rms {:.3}mm，max {:.3}mm，cond {:.1e}，domain u[{:.0},{:.0}] v[{:.0},{:.0}]",
+            "[面] 片{}：{} 点，rms {:.3}mm（**主体 {:.3}**，|e|>{:.0}mm 的占 {:.1}%）、\
+             p50 {:.3} / p95 {:.3} / max {:.3}mm，偏置 {:+.3}mm，cond {:.1e}，domain u[{:.0},{:.0}] v[{:.0},{:.0}]",
             i + 1,
             p.fit.n,
             p.fit.rms_mm,
+            p.fit.rms_body_mm,
+            crate::planning::surface::REJECT_MM,
+            100.0 * p.fit.outlier_frac,
+            p.fit.p50_mm,
+            p.fit.p95_mm,
             p.fit.max_mm,
+            p.fit.mean_signed_mm,
             p.fit.cond,
             p.domain[0],
             p.domain[1],
             p.domain[2],
             p.domain[3]
         );
+    }
+    // 主体 rms 与全场差 2 倍以上时点一句：这是"面形被坏点淹没"的典型形态，
+    // 不是拟合算法的问题，加密度/加帧都压不下去（离线实验的结论）。
+    if let Some(p) = s.patches.iter().find(|p| p.fit.rms_mm > 0.0) {
+        if p.fit.rms_mm > 2.0 * p.fit.rms_body_mm.max(1e-9) && p.fit.outlier_frac > 0.2 {
+            println!(
+                "[面] 注意：全场 rms 是主体 rms 的 {:.1} 倍、离群率 {:.0}%——\
+                 面形被不可信点主导。这一档加控制点密度 / 加帧都压不下来，\
+                 要先解决材质与照明（喷哑光、改入射角），或换视位重拍",
+                p.fit.rms_mm / p.fit.rms_body_mm.max(1e-9),
+                100.0 * p.fit.outlier_frac
+            );
+        }
     }
     println!(
         "[面] surface_id={} model_id={}（{}）",
@@ -2136,7 +3407,7 @@ pub fn run_menu(
             // **一次取帧**：灰度与深度都来自同一批 `Frame`——`depth_cloud_from_camera` 内部
             // 先降噪、再用缓存的灰度帧跑粗识别（`3.3` 的流程，面用 `2.4` 基准面）拿圆、
             // 挖洞、反投影；粗识别结果也从它带出来。
-            let scan = depth_cloud_from_camera(cfg, robot)?;
+            let scan = depth_cloud_from_camera(cfg, robot, t_b_p)?;
             let s = from_points(&scan.points, t_b_p, &plane_id, &model_id, "depth")?;
             print_fit(&s);
             // ---- 第二遍：同一批像素，换**新面**重投影 → 精确 (u,v) ----
@@ -2274,6 +3545,49 @@ mod tests {
         let v = stl_vertices(p.to_str().unwrap()).unwrap();
         assert_eq!(v.len(), 3);
         assert!((v[1].x - 0.01).abs() < 1e-12);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// 二进制 STL：每个三角形 50B，顶点必须按顶点跨 12B、顶点内跨 4B。
+    ///
+    /// 这条单测是补的：ASCII 路径一直有测、二进制没有，所以"把三个顶点的 x 分量当成
+    /// 一个点的 xyz"这个错误活了很久——所有二进制 STL（绝大多数导出器的默认格式）
+    /// 读出来都是垃圾，只有跟 STL 配准才会暴露。
+    #[test]
+    fn parse_binary_stl() {
+        // 两个三角形、共 6 个顶点，坐标故意让 x/y/z 各不相同：
+        // 一旦按错误的步长读，z 会等于另一个顶点的 x，断言立刻失败。
+        let tri: [[[f32; 3]; 3]; 2] = [
+            [[0.0, 0.0, 1.0], [10.0, 0.0, 2.0], [0.0, 20.0, 3.0]],
+            [[100.0, 0.0, 4.0], [110.0, 200.0, 5.0], [100.0, 220.0, 6.0]],
+        ];
+        let mut buf: Vec<u8> = vec![0u8; 80];
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        for t in &tri {
+            for _ in 0..3 {
+                buf.extend_from_slice(&0f32.to_le_bytes()); // 法向
+            }
+            for v in t {
+                for c in v {
+                    buf.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            buf.extend_from_slice(&0u16.to_le_bytes()); // 属性
+        }
+        let dir = std::env::temp_dir().join("dsh_surface_scan_stl_bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t_bin.stl");
+        std::fs::write(&p, &buf).unwrap();
+        let v = stl_vertices(p.to_str().unwrap()).unwrap();
+        assert_eq!(v.len(), 6, "两个三角形应有 6 个顶点");
+        // 顶点 1 = (10, 0, 2) mm → (0.010, 0.0, 0.002) m
+        assert!((v[1].x - 0.010).abs() < 1e-9, "v1.x={}", v[1].x);
+        assert!((v[1].y - 0.0).abs() < 1e-9, "v1.y={}", v[1].y);
+        assert!((v[1].z - 0.002).abs() < 1e-9, "v1.z={}（错误步长会读到 0.020）", v[1].z);
+        // 顶点 4 = (110, 200, 5) mm
+        assert!((v[4].x - 0.110).abs() < 1e-9, "v4.x={}", v[4].x);
+        assert!((v[4].y - 0.200).abs() < 1e-9, "v4.y={}", v[4].y);
+        assert!((v[4].z - 0.005).abs() < 1e-9, "v4.z={}", v[4].z);
         std::fs::remove_file(&p).ok();
     }
 
@@ -2477,9 +3791,9 @@ mod tests {
         assert_eq!(label[0], 0, "角落没被包围，不补");
     }
 
-    /// 台阶判据：3×3 极差 > `edge_mm` 的行当墙，两侧各成一片。
+    /// 窗口累积差：跨 10mm 台阶时，**只在梯度最大处标 1px**，远处与另一侧都不标。
     #[test]
-    fn depth_components_split_on_step() {
+    fn depth_step_wall_marks_single_boundary() {
         // 5×4：前 3 行 z=200、最后一行 z=210（台阶 10mm > 3mm）
         let (w, h) = (5usize, 4usize);
         let mut z = vec![0.0f64; w * h];
@@ -2488,16 +3802,229 @@ mod tests {
                 z[y * w + x] = if y < 3 { 200.0 } else { 210.0 };
             }
         }
-        let (label, best, n) = largest_depth_component(&z, w, h, 3.0);
-        assert_eq!(best, 1, "第一片应是最大域");
-        assert_eq!(n, 10, "台阶行当墙被剔除，剩 2 行 × 5 列 = 10");
-        assert_eq!(label[2 * w], 0, "台阶行（第 3 行）是边缘墙，不参与连通");
-        assert_eq!(label[3 * w], 0, "台阶另一侧也贴着墙，同样是边缘");
+        let wall = depth_step_wall(&z, w, h, 1, 3.0);
+        assert!(wall[2 * w], "台阶上侧（梯度最大处）是墙");
+        assert!(!wall[3 * w], "墙不带过渡带：下侧不再另标一行");
+        assert!(!wall[0], "离台阶远的那行不是墙");
 
-        // 无效像素（0）不参与连通；闭运算会把这种单像素缺口补上，最大域仍是 10
-        let mut z2 = z.clone();
-        z2[0] = 0.0;
-        let (_, _, n2) = largest_depth_component(&z2, w, h, 3.0);
-        assert_eq!(n2, 10, "闭运算应把单像素缺口补上，最大域仍是 10");
+        // 窗口比台阶宽时同样能跨出来（缓过渡也能触发），落点仍是梯度最大处
+        let wall_w = depth_step_wall(&z, w, h, 3, 3.0);
+        assert!(!wall_w[0], "窗口起点不标，只标真实边界");
+        assert!(wall_w[2 * w], "窗口 3px 跨到第 3 行，边界落在第 2 行");
+    }
+
+    /// 孔洞填充：被墙环围住的算内部，能通到画面边缘的不算。
+    /// 四方向射线：只看每行/列最外侧的墙，内部碎墙不参与——这正是它抗噪声的原因。
+    #[test]
+    fn ray_scan_ignores_inner_walls() {
+        let (w, h) = (9usize, 7usize);
+        let mut wall = vec![false; w * h];
+        // 外框：行 2/6、列 2/6
+        for i in 2..=6 {
+            wall[2 * w + i] = true;
+            wall[6 * w + i] = true;
+            wall[i * w + 2] = true;
+            wall[i * w + 6] = true;
+        }
+        // 工件内部一道"噪声墙"
+        wall[4 * w + 4] = true;
+
+        let (inside, margin) = ray_scan_domain(&wall, w, h, 0.0);
+        assert_eq!(margin, [0, 0], "不收缩时 margin 必须是 0（老行为逐位不变）");
+        assert!(inside[4 * w + 4], "内部碎墙也在域内（射线只认最外侧）");
+        assert!(inside[3 * w + 3], "碎墙左侧仍是内部");
+        assert!(inside[4 * w + 5], "碎墙右侧仍是内部");
+        assert!(!inside[1 * w + 1], "外框之外不算内部");
+        assert!(!inside[2 * w + 2], "最外侧墙本身不算内部（边界内缩 1px）");
+
+        // 某一行完全没有墙 → 该行整行判为外部（工件没被覆盖到）
+        let mut partial = wall.clone();
+        for x in 0..w {
+            partial[3 * w + x] = false;
+        }
+        let (inside2, _) = ray_scan_domain(&partial, w, h, 0.0);
+        assert!(!inside2[3 * w + 4], "该行无墙，不能凭空判成内部");
+    }
+
+    /// 域收缩：按墙 bbox 边长内缩，收缩后原边缘带必须落在域外；
+    /// 收缩把域吃没时必须退回不收缩（而不是直接判失败）。
+    #[test]
+    fn ray_scan_domain_shrinks_by_bbox_frac() {
+        let (w, h) = (21usize, 21usize);
+        let mut wall = vec![false; w * h];
+        // 外框：行 2/18、列 2/18 → bbox 17×17
+        for i in 2..=18 {
+            wall[2 * w + i] = true;
+            wall[18 * w + i] = true;
+            wall[i * w + 2] = true;
+            wall[i * w + 18] = true;
+        }
+        let (base, m0) = ray_scan_domain(&wall, w, h, 0.0);
+        assert_eq!(m0, [0, 0]);
+        assert!(base[10 * w + 10], "中心在域内");
+        assert!(base[3 * w + 3], "不收缩时贴边（墙内第 1px）也在域内");
+
+        // 17px × 0.2 ≈ 3px 内缩
+        let (shrunk, m) = ray_scan_domain(&wall, w, h, 0.2);
+        assert_eq!(m, [3, 3], "17px bbox × 0.2 = 3.4 → 四舍五入 3");
+        assert!(shrunk[10 * w + 10], "中心仍在域内");
+        assert!(!shrunk[5 * w + 5], "收缩后原边缘带（墙内第 3px）落在域外");
+        assert!(shrunk[6 * w + 6], "再往里 1px 就回到域内");
+
+        // 收缩把域吃没：极小工件（4×4 墙环，内空只有 1px）
+        let mut tiny = vec![false; w * h];
+        for i in 4..=8 {
+            tiny[4 * w + i] = true;
+            tiny[8 * w + i] = true;
+            tiny[i * w + 4] = true;
+            tiny[i * w + 8] = true;
+        }
+        let (t0, _) = ray_scan_domain(&tiny, w, h, 0.0);
+        assert!(t0[6 * w + 6], "不收缩时 3×3 内空有域");
+        let (t1, mt) = ray_scan_domain(&tiny, w, h, 0.45);
+        assert_eq!(mt, [0, 0], "收缩吃没域时必须退回不收缩");
+        assert!(t1[6 * w + 6], "退回后与本收缩一致，不至于直接失败");
+    }
+
+    /// 2×2 复制检测：四相位全等的合成图必须命中并按半分辨率返回；
+    /// 只有两两相同（水平复制）的图不算——那说明是图像内部的真实结构。
+    #[test]
+    fn detects_2x2_duplicated_depth() {
+        let (w, h) = (64usize, 48usize);
+        // 真值：每个 2×2 块取同一个"底层"值，模拟相机先算 32×24 再复制放大
+        let mut dup = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((y / 2 * 7 + x / 2 * 3) % 250) as u16 + 5;
+                dup[y * w + x] = v;
+            }
+        }
+        assert_eq!(detect_2x2_dup(&dup, w, h), Some((w / 2, h / 2)));
+
+        // 只有水平方向复制（每行 x 与 x+1 相同，但上下行独立）→ 不是 2×2 复制
+        let mut hdup = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                hdup[y * w + x] = ((y * 13 + x / 2 * 5) % 250) as u16 + 5;
+            }
+        }
+        assert_eq!(detect_2x2_dup(&hdup, w, h), None);
+
+        // 大片无深度（有效块不足 200）时不下结论
+        let mut sparse = vec![0u16; w * h];
+        for y in 0..8 {
+            for x in 0..8 {
+                sparse[y * w + x] = 120;
+            }
+        }
+        assert_eq!(detect_2x2_dup(&sparse, w, h), None, "样本太少不应误判");
+    }
+
+    /// 降采样取左上角：与检测判据同源，逐帧口径一致。
+    #[test]
+    fn downsample_2x_takes_top_left() {
+        let (w, h) = (4usize, 4usize);
+        let d: Vec<u16> = (0..16).collect();
+        let s = downsample_2x(&d, w, h);
+        assert_eq!(s.len(), 4);
+        // 2×2 块左上角：(0,0)=0、(0,2)=2、(2,0)=8、(2,2)=10
+        assert_eq!(s, vec![0, 2, 8, 10]);
+    }
+
+    /// 自适应 jump：跨度大 → 0.4Δh；跨度小 → 不下探到噪声，夹在 6mm；
+    /// 配置值始终是上限；有效点太少时退回配置值。
+    ///
+    /// 注意用**非零**基准高度：`h = 0.0` 是 `height_above_plane` 的"无深度"哨兵，
+    /// 真实场景里 `h` 恰好等于 0.0 的概率可忽略，自适应会把它当无效点过滤掉。
+    #[test]
+    fn adaptive_jump_follows_span() {
+        // 80% 在 5mm、20% 在 30mm → P2=5、P98=30，跨度 25 → 0.4×25=10
+        let mut h: Vec<f64> = vec![5.0; 2000];
+        for v in h.iter_mut().skip(1600) {
+            *v = 30.0;
+        }
+        assert!((adaptive_jump(&h, 15.0) - 10.0).abs() < 0.5, "{}", adaptive_jump(&h, 15.0));
+
+        // 跨度只有 8mm → 0.4×8=3.2，被 6mm 下限夹住
+        let mut h2: Vec<f64> = vec![5.0; 2000];
+        for v in h2.iter_mut().skip(1600) {
+            *v = 13.0;
+        }
+        assert!((adaptive_jump(&h2, 15.0) - 6.0).abs() < 1e-9);
+
+        // 跨度 60mm → 0.4×60=24，被配置上限 15mm 夹住
+        let mut h3: Vec<f64> = vec![5.0; 2000];
+        for v in h3.iter_mut().skip(1600) {
+            *v = 65.0;
+        }
+        assert!((adaptive_jump(&h3, 15.0) - 15.0).abs() < 1e-9, "配置值是上限");
+
+        // 有效点不足 1000 → 直接用配置值（样本不够时分位数没意义）
+        let h4 = vec![5.0; 500];
+        assert!((adaptive_jump(&h4, 15.0) - 15.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fill_enclosed_holes_fills_interior_only() {
+        let (w, h) = (7usize, 7usize);
+        // 3×3 的墙环（行 2/4、列 2/4），中心 (3,3) 被围住
+        let mut wall = vec![false; w * h];
+        for i in 2..=4 {
+            wall[2 * w + i] = true;
+            wall[4 * w + i] = true;
+            wall[i * w + 2] = true;
+            wall[i * w + 4] = true;
+        }
+        let (inside, filled) = fill_enclosed_holes(&wall, w, h);
+        assert!(inside[3 * w + 3], "环心被围住，算内部");
+        assert!(!inside[0], "环外通到画面边缘，算外部");
+        assert_eq!(filled, 8, "被填的墙像素 = 环本身 8 个");
+
+        // 墙不闭合（只有一行），外面能绕过去，不算孔洞
+        let mut open_wall = vec![false; w * h];
+        for i in 2..=4 {
+            open_wall[2 * w + i] = true;
+        }
+        let (inside2, filled2) = fill_enclosed_holes(&open_wall, w, h);
+        assert_eq!(filled2, 3, "只有那 3 个墙像素落在内部（它们本身不通到边缘）");
+        assert!(inside2[2 * w + 3], "墙像素永远算内部");
+        assert!(!inside2[3 * w + 3], "墙后面的空地仍通到边缘，算外部");
+    }
+
+    /// 连通标记：只在掩膜内做 4 邻域连通，掩膜外的像素标签为 0。
+    #[test]
+    fn label_components_marks_mask_only() {
+        let (w, h) = (4usize, 3usize);
+        let mut mask = vec![false; w * h];
+        for x in 0..3 {
+            mask[x] = true; // 第 0 行前 3 个像素
+        }
+        mask[2 * w + 3] = true; // 第 2 行最后 1 个，独立
+        let (label, best, n) = label_components(&mask, w, h);
+        assert_eq!(n, 3, "最大域 3 像素");
+        assert_eq!(best, 1, "先标到的那片编号为 1");
+        assert_eq!(label[0], 1);
+        assert_eq!(label[1 * w], 0, "掩膜外不标记");
+    }
+
+    /// 鲁棒均值：飞点被 MAD 剔掉，剩下的样本按平均降噪。
+    #[test]
+    fn robust_mean_drops_outlier() {
+        // 4 帧在 240 附近 + 1 帧飞点在 260：飞点应被剔除
+        let mut v = vec![240.0, 239.8, 260.0, 240.2, 240.1];
+        let r = robust_mean(&mut v, 3.0, 1.0);
+        assert!(r < 241.0, "飞点 260 应被剔除，实际得到 {r}");
+        assert!((r - 240.025).abs() < 1e-6, "剩下 4 帧的平均应为 240.025，得到 {r}");
+
+        // 全部相同：MAD = 0，靠尺度下限兜底，不能把样本剔光
+        let mut same = vec![240.0; 5];
+        assert!((robust_mean(&mut same, 3.0, 1.0) - 240.0).abs() < 1e-9);
+
+        // 少于 3 帧：无从估计尺度，直接平均
+        let mut two = vec![240.0, 250.0];
+        assert!((robust_mean(&mut two, 3.0, 1.0) - 245.0).abs() < 1e-9);
+
+        // 空输入：返回 0（调用方用 0 表示"这一段该像素无效"）
+        assert_eq!(robust_mean(&mut [], 3.0, 1.0), 0.0);
     }
 }

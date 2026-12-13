@@ -154,6 +154,27 @@ pub trait FrameSource: Send {
     fn frame_interval(&self) -> Duration {
         Duration::from_millis(33)
     }
+
+    /// 设置彩色**自动曝光**开关。
+    ///
+    /// 默认实现**报不支持**：回放/网络源背后没有真相机，没有曝光可调。
+    ///
+    /// 现场为什么需要它：背景换成深色、占比又大时，自动曝光会被大片暗区带偏，
+    /// 把白色标定板冲成一片死白（或反过来压到全黑），棋盘格连黑格边都分不出来。
+    /// 标定入口会先用它关掉自动曝光、扫一档能检出棋盘格的固定值，标定结束再恢复。
+    fn set_auto_exposure(&mut self, _on: bool) -> anyhow::Result<()> {
+        anyhow::bail!("该帧源不支持设置曝光（只有实机 Orbbec 源可以）")
+    }
+
+    /// 设置**手动曝光值**（单位与相机 SDK 一致）。调用前应先关自动曝光。
+    fn set_exposure_value(&mut self, _value: i32) -> anyhow::Result<()> {
+        anyhow::bail!("该帧源不支持设置曝光（只有实机 Orbbec 源可以）")
+    }
+
+    /// 读当前**自动曝光是否开启**。
+    fn get_auto_exposure(&mut self) -> anyhow::Result<bool> {
+        anyhow::bail!("该帧源不支持读取曝光（只有实机 Orbbec 源可以）")
+    }
 }
 
 // ==========================================================================
@@ -395,6 +416,8 @@ pub fn open_source(cfg: &crate::config::VisionCameraConfig) -> anyhow::Result<Bo
             cfg.height,
             cfg.fps,
             cfg.depth.stream,
+            cfg.depth.stream_width,
+            cfg.depth.stream_height,
         )?)),
         other => bail!(
             "不支持的 vision.camera.source: {other}（支持 network / local / orbbec）"

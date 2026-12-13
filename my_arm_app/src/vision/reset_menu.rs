@@ -180,6 +180,13 @@ pub fn cmd_reset(
     let params = ResetParams::from(&cfg.vision.reset);
     // 共享源：视觉线程与预览线程走同一把锁。
     ensure_preview_source(cfg);
+    // 曝光自适应：与其他标定入口同一套做法——先按当前曝光试一帧，检不出才扫档。
+    // 扫不出来不中止：复位本来就自带"目标丢失 → 沿光轴后退搜索"的兜底，
+    // 在这个环节卡住反而挡住了它。guard 活到复位结束，收尾时恢复自动曝光。
+    let _exposure_guard = crate::vision::exposure::best_effort(
+        cfg,
+        "——仍检不出就按原流程继续（目标可能不在视野，闭环与后退搜索会自己找）",
+    );
     let thread = spawn_vision_thread(cfg);
     println!(
         "视觉线程已启动，开始闭环（最多 {} 轮，单步 ≤{:.0}mm / {:.0}°，停滞 {} 轮退出；\

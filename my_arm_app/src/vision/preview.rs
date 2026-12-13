@@ -144,6 +144,20 @@ impl FrameSource for PreviewSource {
     fn frame_interval(&self) -> Duration {
         self.inner.frame_interval()
     }
+
+    // 曝光控制要**透传**给真正的相机源。否则标定前的曝光搜索会拿到 trait 默认实现
+    // （"该帧源不支持曝光控制"）而静默跳过——包装器只转发 grab 的话，实机也调不到相机。
+    fn set_auto_exposure(&mut self, on: bool) -> anyhow::Result<()> {
+        self.inner.set_auto_exposure(on)
+    }
+
+    fn set_exposure_value(&mut self, value: i32) -> anyhow::Result<()> {
+        self.inner.set_exposure_value(value)
+    }
+
+    fn get_auto_exposure(&mut self) -> anyhow::Result<bool> {
+        self.inner.get_auto_exposure()
+    }
 }
 
 /// 单连接服务：浏览器一个标签页就够用，第二个连接会排队。

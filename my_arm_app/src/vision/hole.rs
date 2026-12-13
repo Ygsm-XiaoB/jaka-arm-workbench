@@ -2,12 +2,12 @@
 //!
 //! 圆孔检测与整个 `3.2 圆孔识别` 流程已经不在这里：检测走 [`super::feature_detect`]
 //! （多类型形状分类），落盘与校准走 [`super::obs_session`] / [`super::calibrate`]。
-//! 本模块只剩两样被共用的东西，**放在这里是因为判据常量与合并口径都起源于圆孔链路**，
-//! 挪走会让"板不让排、重复孔不让并"这两条经验失散：
 //!
-//! 1. [`in_board_region`]：标定板在**基准面 `p` 系**里的占地，由 `vision.target` 算出来
-//!    （12×9 格、格长 10mm、原点在左下格中心、四周外扩 `board_margin_mm`）。
-//!    板留在视野里当锚时，板上的黑格帧帧都在，帧数筛查与尺寸筛查都拦不住，必须在归并前排掉。
+//! 1. [`in_board_region`] / [`board_region_mm`]：标定板在**基准面 `p` 系**里的占地，由
+//!    `vision.target` 算出来（12×9 格、格长 10mm、原点在左下格中心、四周外扩 `board_margin_mm`）。
+//!    **产线当前不调用**——点识别的排除判据已统一成"是否落在工作面定义域内"（`hit_ray` 在域外
+//!    直接不返回交点，调用方计入 `dropped`），比按板占地画矩形更贴近真实语义。两个函数保留作
+//!    对照，也留着那组单测；将来若又要按板占地排，直接用。
 //! 2. [`merge_into_holes`]：把本批观测并进 `observations[]`（同一物理孔按 2mm + 半径一致性认作一个）。
 //!
 //! **口径**：板区窗口只有 [`crate::config::VisionTargetConfig::board_window_mm`] 一个来源，
@@ -18,7 +18,9 @@ use crate::planning::work::HoleRecord;
 
 /// 该**基准面 `p` 系**坐标是否落在板区（板上的黑格）。
 ///
-/// ⚠ **前提：板仍在 `2.4` 建系时的位置**。窗口是按建系那一刻的板位姿算的常量；
+/// **产线当前不调用**（见模块注释：排除判据已改成"工作面定义域外"），保留作对照。
+///
+/// ⚠ 若重新启用：**前提是板仍在 `2.4` 建系时的位置**。窗口是按建系那一刻的板位姿算的常量；
 /// 板被挪走/转过之后，判据不再对应实际黑格位置——那时先要把板移出视野，
 /// 或重新做 `2.4`，不能指望这道判据兜住。
 ///
@@ -26,12 +28,14 @@ use crate::planning::work::HoleRecord;
 /// （各边再外半格），四周外扩 `board_margin_mm`。闭区间——贴边的黑格中心也要排掉。
 ///
 /// 注意口径：`(u,v)` 与 `points[]` 同系（`p` 系），调用方直接传，**不需要再搬系**。
+#[allow(dead_code)]
 pub(crate) fn in_board_region(u_mm: f64, v_mm: f64, target: &VisionTargetConfig) -> bool {
     let (u0, u1, v0, v1) = target.board_window_mm();
     (u0..=u1).contains(&u_mm) && (v0..=v1).contains(&v_mm)
 }
 
-/// 板区的 `u` / `v` 范围（打印用）。
+/// 板区的 `u` / `v` 范围（打印用）。**产线当前不调用**，随 [`in_board_region`] 一起保留。
+#[allow(dead_code)]
 pub(crate) fn board_region_mm(target: &VisionTargetConfig) -> ((f64, f64), (f64, f64)) {
     let (u0, u1, v0, v1) = target.board_window_mm();
     ((u0, u1), (v0, v1))
