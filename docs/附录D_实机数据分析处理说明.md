@@ -38,7 +38,7 @@
 ## 1. 入口与适用范围
 
 ```powershell
-cd E:\06.project_Code\robot_control\my_arm_app
+cd <仓库根>\my_arm_app
 .\target\debug\examples\analyze_record.exe <输入文件> [输出名] [--ref <轨迹文件>] [--no-ref]
 ```
 
@@ -246,7 +246,7 @@ R14-15 的实测收益（同一份方案 3 记录）：加速度峰值降 26%~45
 ## 9. 命令与参数速查
 
 ```powershell
-cd E:\06.project_Code\robot_control\my_arm_app
+cd <仓库根>\my_arm_app
 .\target\release\examples\arm_app.exe      # 菜单 8「数据分析」，按提示输入文件名 / 参考轨迹 / 输出名
 ```
 
