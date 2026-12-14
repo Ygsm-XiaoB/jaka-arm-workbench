@@ -20,8 +20,7 @@ my_arm_app/target_fix/
 # 现场数据与运行产物（首次使用由菜单生成，见 README）
 my_arm_app/config.json
 my_arm_app/current_state.json
-my_arm_app/process_targets.json
-my_arm_app/process_targets - 排除重复孔失败.json
+my_arm_app/process_targets*.json
 my_arm_app/work_traj.json
 my_arm_app/planning_traj.json
 my_arm_app/tool_calibration.json
