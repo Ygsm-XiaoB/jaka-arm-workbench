@@ -102,19 +102,24 @@ obs_session::run_detect：project_to_surface → 板区排除 → merge_frames �
 
 ### M.4.2 最小改动（P0，已实现）
 
-`vision/capture.rs` 已落地：`3.2`/`3.3` 每次识别在 `paths.vision_calib_dir/capture_<时间戳>/` 下
-写**原图 + 旁挂侧车**：
+`vision/capture.rs` 已落地：`3.2`/`3.3` 每次识别把**原图 + 旁挂侧车**写到同一个
+`paths.vision_calib_dir/capture/` 目录（**不再按批次开子目录**）：
 
 ```text
-frame_000.png   相机灰度帧
-frame_000.json  {"frame":0,"mode":"land","backend":"nn",
-                 "detections":[{"kind","u_px","v_px","radius_px","quality","axis_px"}]}
+cap_20261212_190714_0001.png   相机灰度帧
+cap_20261212_190714_0001.json  {"frame":1,"stamp":"20261212_190714",
+                                "file":"cap_20261212_190714_0001.png",
+                                "mode":"land","backend":"nn",
+                                "detections":[{"kind","u_px","v_px","radius_px","quality","axis_px"}]}
 ```
 
-配置 `vision.capture`（`enable` 默认开、`max_frames` 10、`dir` 空 = `vision_calib`）；
+文件名 = `cap_<时间戳>_<编号>`：时间戳是写盘时刻（`YYYYMMDD_HHMMSS`），编号在整个 `capture/`
+目录内**全局递增**（新批次扫描已有文件续编），因此按文件名排序即采集顺序。
+
+配置 `vision.capture`（`enable` 默认开、`max_frames` 10、`dir` 空 = `<vision_calib>/capture`）；
 写盘失败只打印一次、不影响识别。`observations[]` 本身仍只存毫米坐标——侧车是**训练/复盘用的副本**。
 
-需要补充的是：**真机难例的收集**仍需现场跑几次 `3.3`，再把 `capture_*` 里的图裁成训练样本。
+需要补充的是：**真机难例的收集**仍需现场跑几次 `3.3`，再把 `capture/` 里的图裁成训练样本。
 
 ### M.4.3 数据来源与规模
 

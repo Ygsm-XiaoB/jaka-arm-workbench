@@ -260,7 +260,8 @@ impl Default for VisionDetectConfig {
 /// 识别取帧落盘（`vision.capture` 段）。
 ///
 /// `3.2`/`3.3` 每次识别把**原图**与**旁挂侧车 JSON**（检测器当时的像素坐标/半径/类型）
-/// 写到 `paths.vision_calib_dir/capture_<时间戳>/`，供神经网络训练与失败复盘。
+/// 写到 `paths.vision_calib_dir/capture/`——**所有批次共用一个目录**，文件名带时间戳与全局编号
+/// （`cap_<YYYYMMDD_HHMMSS>_<编号>.png`），供神经网络训练与失败复盘。
 /// 只写检测结果，不改任何几何口径；写盘失败只打印一次、不影响识别主流程。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -269,7 +270,7 @@ pub struct VisionCaptureConfig {
     pub enable: bool,
     /// 每批最多保存多少帧
     pub max_frames: usize,
-    /// 保存根目录；空 = `paths.vision_calib_dir`（再空则相对 `vision_calib`）
+    /// 落盘目录；空 = `<paths.vision_calib_dir>/capture`（再空则相对 `vision_calib/capture`）
     pub dir: String,
 }
 

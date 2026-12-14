@@ -525,13 +525,20 @@ pub fn run_detect(
         surface_id: surface.surface_id.clone(),
         ..Default::default()
     };
-    // 取帧落盘：每批一个目录，原图与侧车成对保存（见 `vision/capture.rs`）。
-    // 失败只打印、不影响识别主流程。
-    let capture_dir = if cfg.vision.capture.enable {
-        match crate::vision::capture::make_dir(cfg) {
-            Ok(d) => Some(d),
+    // 取帧落盘：所有批次共用一个 `capture/` 目录，文件名带时间戳与全局编号
+    // （见 `vision/capture.rs`）。失败只打印、不影响识别主流程。
+    let mut capture_sink = if cfg.vision.capture.enable {
+        match crate::vision::capture::Sink::new(cfg) {
+            Ok(s) => {
+                println!(
+                    "[抓拍] 落盘目录 {}（本批编号自 {:04} 起）",
+                    s.dir().display(),
+                    s.next_index()
+                );
+                Some(s)
+            }
             Err(e) => {
-                println!("[抓拍] 目录创建失败（{e:#}）：本批不落图");
+                println!("[抓拍] 落盘目录准备失败（{e:#}）：本批不落图");
                 None
             }
         }
@@ -563,16 +570,9 @@ pub fn run_detect(
             frames_used += 1;
             let det = detect_frame(cfg, frame, kinds, &kcfg, backend)?;
             // 旁挂侧车：原图 + 像素坐标/半径/类型（供训练与复盘；`observations[]` 只有毫米坐标）
-            if let Some(dir) = capture_dir.as_ref() {
+            if let Some(sink) = capture_sink.as_mut() {
                 if frames_used <= cfg.vision.capture.max_frames {
-                    if let Err(e) = crate::vision::capture::save_frame(
-                        dir,
-                        frame,
-                        &det,
-                        frames_used,
-                        mode.tag(),
-                        backend.tag(),
-                    ) {
+                    if let Err(e) = sink.save(frame, &det, mode.tag(), backend.tag()) {
                         println!("[抓拍] 第 {frames_used} 帧保存失败（{e:#}）");
                     }
                 }
