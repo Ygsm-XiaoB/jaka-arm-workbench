@@ -64,8 +64,6 @@ const OB_FORMAT_MJPG: i32 = 5;  // `ob_format`：MJPEG（`ObTypes.h`，别名 `O
 const OB_STREAM_DEPTH: i32 = 3; // `ob_stream_type`：深度流（`ObTypes.h`，**=3，不是 1**）。
 const OB_FRAME_DEPTH: i32 = 3;  // `ob_frame_type`：深度帧（`ObTypes.h`，**=3**）。
 const OB_FORMAT_Y16: i32 = 8;   // `ob_format`：Y16、16 位单通道（`ObTypes.h`，**=8**）。深度值单位 0.1mm。
-const DEPTH_W: u32 = 1280;      // 深度流请求分辨率的历史默认值；实际由 `CameraDepthConfig::stream_width/height` 决定。
-const DEPTH_H: u32 = 800;       // 为什么取 1280×800（而不是 640×480），见 `OrbbecFrameSource::new` 的文档注释。
 // 对齐模式（`ObTypes.h` 的 `ob_align_mode`）：0=DISABLE / 1=D2C_HW / 2=D2C_SW / 3=C2D_SW。
 // 实测 SW(2) 在 Gemini 305 上**不生效**（深度仍出 640×480 原生分辨率），先试硬件 D2C(1)。
 const OB_ALIGN_D2C_HW: i32 = 1;

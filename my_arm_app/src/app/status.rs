@@ -32,8 +32,8 @@ pub fn menu() -> anyhow::Result<()> {
             }
             "2" => {
                 let cfg = config();
-                let robot = session::robot()?;
-                crate::vision::surface_scan::run_menu(&cfg, &robot)?;
+                // 不预先连机械臂：3.2 里只有真正取相机/走位时才连（离线多视位不需要）
+                crate::vision::surface_scan::run_menu(&cfg, None)?;
                 Ok(false)
             }
             "3" => {

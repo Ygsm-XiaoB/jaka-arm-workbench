@@ -16,6 +16,12 @@ pub mod planning;   // 轨迹规划端：运动学、生成器、重采样、抽
 pub mod tool;       // 工具坐标系：工具参数表 + 正/逆变换、4/6 点标定与校验、实机标定菜单。规划端在工具空间采样后逆变换回法兰，分析端把法兰 FK 正变换到工具空间。
 pub mod vision;     // 视觉伺服：取帧 / 棋盘格检测 / PnP / 手眼 / 标定 / 工作面记录与复位 / 轨迹录制后处理 / 实时跟随。执行端 `r n` 与 `app/` 共用这一套。
 
+// 可视化前端（`ui` feature 门控）。**不进生产 exe**：`arm_app` 构建不开这个 feature，
+// 也就不会编 eframe/rfd。入口是 `examples/arm_view.rs`，设计见《附录 N 可视化前端设计方案》。
+pub mod trace;
+#[cfg(feature = "ui")]
+pub mod ui;
+
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use anyhow::Context;

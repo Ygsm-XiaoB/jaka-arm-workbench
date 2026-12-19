@@ -38,6 +38,24 @@ pub struct AppConfig {
     pub tool: ToolConfig,                                                               // 当前工具编号（0 = 不加载工具）
     // 视觉伺服参数（附录 E §6.4）
     pub vision: VisionConfig,                                                           // 相机标定 / 目标板 / 跟随限制
+    /// 可视化前端的过程快照（期 2）：关时 3.2 的输出与结果逐字不变。
+    pub ui: UiConfig,
+}
+
+/// 可视化前端开关（附录 N §9.1）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    /// 过程快照（18 阶段）落盘。默认关；只在前端排查「从哪一步开始崩」时打开。
+    pub trace_enable: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            trace_enable: false,
+        }
+    }
 }
 
 /// 工具坐标系参数。
@@ -586,21 +604,80 @@ pub struct CameraDepthConfig {
     /// 惩罚的是控制网的二阶差分 `c[i−1] − 2c[i] + c[i+1]`，也就是曲率——它只抑制
     /// "不该有的起伏"，对整体平移与倾斜严格无偏。
     ///
-    /// **为什么默认开着**：`3.2` 用 11×10 个控制点去拟合不到三千个点，控制网比数据能
-    /// 支撑的更密，曲面会在**数据点之间**摆动。数据点上的残差完全看不出来（每个点由
-    /// 16 个控制点加权，摆动互相抵消），但把拟合面本身均匀采样后去跟 STL 比，误差就
-    /// 暴露了：离线两组实测曲面 `rms` 3.375 / 5.384mm，而且 164437 那组**曲面 max
-    /// 飞到 184mm**——面在某个角上彻底失控。开到 10 之后降到 2.250 / 2.293mm、
-    /// max 6.1mm。
-    ///
-    /// **代价**：内残差（点到面）会略变差——1.438 → 1.614、1.466 → 1.742mm，
-    /// 离群率 1.6% → 4.0%、2.7% → 4.4%。这是划算的：加工关心的是面在**任意位置**
-    /// 的绝对偏差，而不是面在采样点上有多个服帖。
-    ///
-    /// **不要开到 50 以上**：马鞍面自身就有曲率（`R = 520mm`，控制点间距 20mm 时二阶
-    /// 差分约 1.5mm），压过头会把真实形状也削平，曲面 `rms` 反而回升（实测 50 → 3.095、
-    /// 100 → 3.245mm）。
+    /// **当前默认 `0.0`（关闭）**：Hilbert 输出顺序 + P2-13 精炼修复后做过 λ×cap 扫描
+    /// （离线，24770 点，Hilbert 序）：λ=0 最优（rms 1.5810 / 主体 1.4913 / 离群 3.15%），
+    /// λ 增大 rms、主体、离群总体变差（λ=1：1.6360/1.5441/3.29%；λ=10：1.6911/1.5623/4.88%；
+    /// λ=15：1.7275/1.5801/5.66%）。历史上默认 10 是为小样本下控制网在数据点之间摆动
+    /// （旧数据曲面 rms 3.375/5.384→2.250/2.293mm）；本版本拟合链带 Hilbert 固定顺序 +
+    /// 残差剔除 + P2-13 精炼，默认改为 0。需要正则化时取 1 左右即可。
+    /// 范围 0~100；50 以上会把马鞍面的真实曲率也削平（旧实测 50→3.095、100→3.245mm）。
     pub nurbs_curv_k: f64,
+
+    /// **曲率惩罚自适应倍率上限**：`k_eff = curv_k · clamp((σ_body/1.2mm)^1.5, 0.15, 本值)`。
+    ///
+    /// 自适应按初审面的主体残差 `σ_body` 缩放曲率惩罚系数，噪声大时往上抬；本值是这条抬升的
+    /// 上界。**设 `1.0` 即"噪声大时不加强、只在干净数据上减弱"**；下限 0.15 由实现夹住。
+    /// 默认 `1.5`。仅当 `nurbs_curv_k > 0` 时起作用（当前默认 λ=0 下不生效；λ 扫描中
+    /// cap 1.0 与 1.5 的 rms 差 ≤0.012mm，属次要因素）。
+    pub curv_factor_cap: f64,
+
+    /// 多视位融合前的**低可信点 σ̂ 门限**（mm）：`point_sigma_mm` 大于它的点不进融合。
+    /// `0` = 关闭；离线可用 `multiview_observe::set_fuse_sigma_gate_mm` 显式覆盖（覆盖优先）。
+    /// **默认 `10.0`**：离线三场景×门限对比（3×10、Hilbert 序）里 gate=10 让 200803 全部组
+    /// rms 1.6568→1.5761（λ=10）/ 1.3881（λ=0），过滤组 1.6816→1.5710 / 1.4314；
+    /// gate=5 对全部组变坏（剔后点太少）、gate=15 改善小；泡沫塑料 σ̂ 中位 1.05~1.53mm 不受影响。
+    pub fuse_sigma_gate_mm: f64,
+
+    /// 多视位融合前的**相机深度窗口**（占全场景中位深度的比例）：
+    /// `|z_cam − 中位| / 中位 > 本值` 的点不进融合。
+    ///
+    /// 背景/桌面与工件在**相机深度**上差 10%~30%，而融合的分格统计只看 `p` 系高度、
+    /// 分不开这两层（`σ̂` 中位数被抬到 9~13mm 主因）。离线 A/B（200803，`_p0_ab`）：
+    /// `0.15`（中位 258.9mm → 窗口 220.0~297.7mm）剔 770 点（1.2%），
+    /// z 向 RMS 2.910→2.160mm、z 最大偏差 31.3→4.9mm；**单独用**时 3D 口径略变差
+    /// （点云 xy 覆盖收缩、边缘外推变远），必须与 [`Self::fuse_consist_gate_k`] 一起用。
+    /// `0` = 关闭。
+    pub fuse_depth_window_frac: f64,
+
+    /// 多视位融合前的 σ̂ 门限**按保留率反解**：`> 0` 时忽略 [`Self::fuse_sigma_gate_mm`]，
+    /// 取 σ̂ 分布的第 `keep_frac` 分位作门限（`0.40` = 保留 40% 最稳的点）。
+    ///
+    /// 离线实测（200803，`_p0_ab`）：深度分层后 σ̂ 分布右偏（P50=11.83、P85=19.92mm），
+    /// 按 P85 取门限反而比固定 10mm 更松；按保留 40% 反解得 10.04mm，与本场景固定 10mm
+    /// 等价，但可跨场景自适应（泡沫塑料 σ̂ 中位 1~1.5mm 时不会误伤）。
+    /// `0` = 关闭（用固定门限）。
+    pub fuse_sigma_keep_frac: f64,
+
+    /// 跨视位**一致性门**的倍数：格内跨视位 z 极差 `> 本值 × 全场景极差中位` 时，
+    /// 剔掉偏离格中位超过 `阈值/2` 的视位观测。`0` = 关闭（退回原 `max(2mm, 3×MAD)` 判据）。
+    ///
+    /// 原判据在只有 2~3 视位的格上几乎不触发（200803 剔 0 个）。本判据取 `2.5` 时
+    /// 200803 超限格 1679、剔 2521 点（3.9%），3D 口径 5.797→5.172mm（λ=0）、
+    /// 3.525→3.489mm（λ=3），z 1.791→1.763mm。
+    pub fuse_consist_gate_k: f64,
+
+    /// 面拟合后的**外推稳定性**告警阈值（mm）。`S5` = 面在参数域边界外推 5mm 时的 z 变化量
+    /// （控制网边界差分 × 5mm/间距，四边取最大），写进 `surface` 的 diag。
+    ///
+    /// 离线实测：λ=0 时 200803/201210/纸盒 的 S5 = 20.9/16.3/25.6mm；λ≥3 时 0.6~3.2mm。
+    /// 200803 有真值：λ=0 的 3D RMS 5.797mm、λ=3 的 3.525mm——**S5 > 8mm 即"外推失控"**。
+    /// `0` = 关闭告警。
+    pub s5_warn_mm: f64,
+
+    /// **平面件的 λ**：点云平面度（到最佳拟合平面的 RMS）低于
+    /// [`Self::planar_planarity_mm`] 时，用这个 λ 替代 [`Self::nurbs_curv_k`]。默认 `0.0`。
+    ///
+    /// 近平面件的曲率惩罚会磨掉真实存在的微小起伏（纸盒离线实测：λ=3 的 body 0.727mm、
+    /// λ=0 的 0.598mm）。曲面件（马鞍面 38mm 跨度）平面度远大于阈值，不受影响。
+    /// `0` = 沿用 `nurbs_curv_k`（关闭自动降 λ）。
+    pub planar_curv_k: f64,
+    /// **平面度阈值**（mm）：点云到最佳拟合平面的 RMS 低于它即判为平面件，改用
+    /// [`Self::planar_curv_k`]。`0` = 关闭自动降 λ。
+    ///
+    /// `1.5` 取在纸盒与泡沫块量级（z 跨度 3.3mm 的泡沫块平面度约 1~2mm）：
+    /// 纸盒 λ=0 body 0.598 / λ=3 body 0.727，泡沫块 λ=0 rms 0.731 / λ=3 0.759——两件都是
+    /// λ=0 更好，而鞍面（平面度几十毫米）必须 λ=3。
+    pub planar_planarity_mm: f64,
 }
 
 /// 针孔 + 5 参数畸变（OpenCV 口径）：`fx/fy/cx/cy` 单位是像素，
@@ -942,9 +1019,10 @@ impl Default for CameraDepthConfig {
             min_ring_points: 24,
             hole_z_tol_mm: 2.0,
             hole_tilt_tol_deg: 10.0,
-            // 3 段 × 5 帧 = 15 帧（30fps 下约 0.5s）：5 帧中值抗 2 帧连续飞点，3 段平均降噪 √3。
+            // 3 段 × 10 帧 = 30 帧（默认）。离线对比 3×5：单视位 rms 10.2604→7.8779，
+            // 融合 1.7119→1.6568；多视位绝对精度改善并首次两口径都优于单视位。
             temporal_segments: 3,
-            frames_per_segment: 5,
+            frames_per_segment: 10,
             // 3.0：正态下约留 99.7%，现场实测工件侧飞点率过半，靠它把离群帧剔掉再平均。
             mad_k: 3.0,
             // 10px：实测纵向最长过渡带约 12~20px，取 10 能在缓过渡上仍跨出 15mm。
@@ -961,9 +1039,26 @@ impl Default for CameraDepthConfig {
             domain_layer_gap_mm: 10.0,
             // 0.4：切掉超过 60% 就认为切错了，放弃分层。
             domain_layer_min_keep: 0.4,
-            // 10：离线两组实测的拐点（曲面 rms 2.250 / 2.293mm、max 6.1mm）；
-            // 5 略保守（两组都 2.363mm）但压不住边缘失控；50 以上会把马鞍面削平。
-            nurbs_curv_k: 10.0,
+            // 3.0：按**绝对精度**口径选（200803 离线 A/B `_p0_ab`/`_lam_proxy`）：
+            // λ=0 的 3D RMS 5.797 / z 2.910mm，λ=3 的 3.525 / 1.791mm，λ=10 的 3.034 / 1.824mm。
+            // 内部 rms 反而 λ=0 最好（1.353 vs 1.429）——内部指标不能用来选 λ。
+            nurbs_curv_k: 3.0,
+            // 1.5：曲率自适应抬升的上界（λ=0 时不生效；λ 扫描里 cap 为主要因素以下量级）。
+            curv_factor_cap: 1.5,
+            // 10.0：融合前低可信点 σ̂ 门限（mm）——σ̂ 大于它的点不进融合；0 = 关闭。
+            fuse_sigma_gate_mm: 10.0,
+            // 0.15：融合前相机深度窗口（±15%，200803 中位 258.9mm → 220.0~297.7mm）。
+            fuse_depth_window_frac: 0.15,
+            // 0.40：σ̂ 门限按保留 40% 反解（200803 ≈10.04mm，与固定 10mm 等价）。
+            fuse_sigma_keep_frac: 0.40,
+            // 2.5：跨视位一致性门倍数（200803 阈值 12.69mm，剔 3.9% 观测）。
+            fuse_consist_gate_k: 2.5,
+            // 8.0：外推稳定性告警（λ=0 三场景 16~26mm，λ≥3 时 0.6~3.2mm）。
+            s5_warn_mm: 8.0,
+            // 0.0：平面件用 λ=0（纸盒 body 0.598 vs λ=3 的 0.727）。
+            planar_curv_k: 0.0,
+            // 3.0：平面度阈值（mm）。纸盒实测 2.67mm、泡沫块约 1~2mm、鞍面几十毫米。
+            planar_planarity_mm: 3.0,
         }
     }
 }
@@ -1302,6 +1397,7 @@ impl Default for AppConfig {
             simulink: SimulinkConfig::default(),
             tool: ToolConfig::default(),
             vision: VisionConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -1671,9 +1767,65 @@ impl AppConfig {
         }
         if !(0.0..=100.0).contains(&v.camera.depth.nurbs_curv_k) {
             warnings.push(format!(
-                "vision.camera.depth.nurbs_curv_k={} 不在 0~100：0 关闭曲率惩罚，\
-                 10 是离线实测的拐点，50 以上会把马鞍面的真实曲率也削平",
+                "vision.camera.depth.nurbs_curv_k={} 不在 0~100：0 关闭曲率惩罚（当前默认，λ×cap 扫描最优），\
+                 50 以上会把马鞍面的真实曲率也削平",
                 v.camera.depth.nurbs_curv_k
+            ));
+        }
+        if !(0.15..=1.5).contains(&v.camera.depth.curv_factor_cap) {
+            warnings.push(format!(
+                "vision.camera.depth.curv_factor_cap={} 不在 0.15~1.5：\
+                 它是曲率自适应倍率的上界，1.0=噪声大时不加强（k_eff 不超过 nurbs_curv_k），\
+                 1.5=原有行为",
+                v.camera.depth.curv_factor_cap
+            ));
+        }
+        if !(0.0..=100.0).contains(&v.camera.depth.fuse_sigma_gate_mm) {
+            warnings.push(format!(
+                "vision.camera.depth.fuse_sigma_gate_mm={} 不在 0~100：0 关闭（低可信点不剔除），\
+                 10 是三场景×门限离线对比推荐值",
+                v.camera.depth.fuse_sigma_gate_mm
+            ));
+        }
+        if !(0.0..=0.9).contains(&v.camera.depth.fuse_depth_window_frac) {
+            warnings.push(format!(
+                "vision.camera.depth.fuse_depth_window_frac={} 不在 0~0.9：0 关闭（不做相机深度分层），\
+                 0.15 是 200803 A/B 推荐值",
+                v.camera.depth.fuse_depth_window_frac
+            ));
+        }
+        if !(0.0..1.0).contains(&v.camera.depth.fuse_sigma_keep_frac) {
+            warnings.push(format!(
+                "vision.camera.depth.fuse_sigma_keep_frac={} 不在 [0,1)：0 关闭（用固定门限），\
+                 0.40 是 200803 A/B 推荐值（保留 40% 最稳点）",
+                v.camera.depth.fuse_sigma_keep_frac
+            ));
+        }
+        if !(0.0..=10.0).contains(&v.camera.depth.fuse_consist_gate_k) {
+            warnings.push(format!(
+                "vision.camera.depth.fuse_consist_gate_k={} 不在 0~10：0 关闭（退回 max(2mm,3×MAD)），\
+                 2.5 是 200803 A/B 推荐值",
+                v.camera.depth.fuse_consist_gate_k
+            ));
+        }
+        if !(0.0..=100.0).contains(&v.camera.depth.planar_curv_k) {
+            warnings.push(format!(
+                "vision.camera.depth.planar_curv_k={} 不在 0~100：平面件使用的 λ（是否启用见 planar_planarity_mm）",
+                v.camera.depth.planar_curv_k
+            ));
+        }
+        if !(0.0..=50.0).contains(&v.camera.depth.planar_planarity_mm) {
+            warnings.push(format!(
+                "vision.camera.depth.planar_planarity_mm={} 不在 0~50：0 关闭平面件自动降 λ，\
+                 1.5 是纸盒/泡沫块量级",
+                v.camera.depth.planar_planarity_mm
+            ));
+        }
+        if !(0.0..=100.0).contains(&v.camera.depth.s5_warn_mm) {
+            warnings.push(format!(
+                "vision.camera.depth.s5_warn_mm={} 不在 0~100：0 关闭外推稳定性告警，\
+                 8.0 是三场景 λ=0 失控/λ≥3 稳定的分界",
+                v.camera.depth.s5_warn_mm
             ));
         }
         if !(v.camera.depth.scan_step_jump_mm > 0.0) {

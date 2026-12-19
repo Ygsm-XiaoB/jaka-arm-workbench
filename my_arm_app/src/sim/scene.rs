@@ -38,6 +38,7 @@ use rsbullet::{
 
 use crate::SimJakaA5;
 use crate::config::{SERVO_DT, config};
+use crate::execution::calc_cartesian_for_jaka;
 use crate::execution::load_traj;
 use crate::planning::surface::{Surface, SurfPatch};
 use crate::planning::work::ProcessFile;
@@ -100,6 +101,8 @@ const SURFACE_LINE_STRIDE: usize = 13;
 /// 场景元素全部来自 `process_targets.json`，与轨迹文件无关；`traj` 只决定播不播、播哪份。
 pub struct ScenePlayback {
     pub traj: Option<String>,
+    /// 实机记录（`record_*.json`）：画实际轨迹线；没给 `traj` 时也用它回放关节。
+    pub record: Option<String>,
     /// 起始帧
     pub start: usize,
     /// 倍率（0.05~4.0）
@@ -113,12 +116,16 @@ pub struct ScenePlayback {
     /// 是否接管 stdin 做播放控制。**生产菜单必须传 `false`**：全进程唯一读 stdin 的是
     /// `public::input::input_hub`，这里再开一个线程会和它抢行。
     pub terminal_control: bool,
+    /// 窗口是否最大化。生产菜单 `5 仿真预览` 保持 `true`；前端遥控
+    /// （`sim_preview`）传 `false`——否则一启动就全屏盖住终端。
+    pub maximize: bool,
 }
 
 impl Default for ScenePlayback {
     fn default() -> Self {
         Self {
             traj: None,
+            record: None,
             start: 0,
             rate: 1.0,
             paused: false,
@@ -129,6 +136,7 @@ impl Default for ScenePlayback {
             // 用完把线程收掉。这里默认 true + 调用方写 `..Default::default()` 就等于
             // "每次进 `5 仿真预览` 都漏一个 detached 的 stdin 读线程"，播完之后它继续抢行。
             terminal_control: false,
+            maximize: true,
         }
     }
 }
@@ -282,31 +290,149 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
 
     // ---------------- 回放数据 ----------------
     // 逐帧 `reset_joint_state` 而不是 `move_traj`：只有自己按帧设角度，才能暂停 / 跳帧 / 拖时间轴。
-    let joints: Vec<[f64; 6]> = match traj_arg {
+    // 段范围也留着：计划线要按段换色
+    let (mut joints, mut seg_ranges): (Vec<[f64; 6]>, Vec<(usize, usize)>) = match traj_arg {
         Some(path) => {
             let loaded = load_traj(&PathBuf::from(&path))?;
-            let j: Vec<[f64; 6]> = loaded
-                .segments
-                .iter()
-                .flat_map(|s| s.points.iter())
-                .map(|p| p.joints)
-                .collect();
+            let mut j = Vec::new();
+            let mut ranges = Vec::new();
+            for s in &loaded.segments {
+                let start = j.len();
+                j.extend(s.points.iter().map(|p| p.joints));
+                ranges.push((start, j.len()));
+            }
             println!(
                 "[场景] 回放 {path}：{} 段 / {} 点 / 计划 {:.2}s",
                 loaded.segments.len(),
                 j.len(),
                 loaded.planned_duration
             );
-            j
+            (j, ranges)
         }
-        None => Vec::new(),
+        None => (Vec::new(), Vec::new()),
     };
+    // 只给了记录：用记录的关节角回放（实际运动，不是计划）
+    if joints.is_empty() {
+        if let Some(p) = opt.record.as_ref() {
+            joints = load_record_joints(p)?;
+            if !joints.is_empty() {
+                seg_ranges.push((0, joints.len()));
+                println!("[场景] 回放记录 {p}：{} 点", joints.len());
+            }
+        }
+    }
+    // 既没轨迹也没记录：造一条"原地不动"的模拟轨迹（default_joint 重复）。
+    // 目的：让无轨迹启动走与有轨迹**完全相同**的路径——`total > 0`，暂停时进
+    // `sleep(8ms)` 的暂停分支，bullet 的窗口消息（WM_SIZE）能被处理，GL viewport
+    // 正常；`total == 0` 时循环全速 step 会把消息饿死（画面只占左下角）且很快
+    // 撞到 `steps` 上限退出（"第一次启动窗口自动关闭"）。
+    if joints.is_empty() {
+        let q = cfg.execution.default_joint;
+        let n = 100usize;
+        joints = vec![q; n];
+        seg_ranges.push((0, n));
+        println!("[场景] 没给轨迹，用原地不动的模拟轨迹（{n} 帧）启动");
+        // 模拟 `load_traj` 的耗时：有轨迹时这一段加载让窗口先稳定、把外部
+        // `SetWindowPos` 排队的 WM_SIZE/WM_PAINT 处理完再进主循环；无轨迹若
+        // 瞬间进循环，viewport 会停在初始尺寸（画面只在左下角）。
+        std::thread::sleep(Duration::from_millis(1500));
+    }
     let total = joints.len();
     let start_q = joints.first().copied().unwrap_or(cfg.execution.default_joint);
     seek(&mut physics.client, robot.body_id, &robot.joint_indices, &start_q)?;
 
+    // ---------------- 轨迹线（期 3） ----------------
+    // 计划线：每个回放点过 FK 得法兰 xyz（mm）——与 `record.pose_mm_deg` 同一口径
+    // （记录端就是 `calc_cartesian_for_jaka`，不含工具变换），所以两条线可直接比。
+    let plan_xyz_mm: Vec<[f64; 3]> = joints
+        .iter()
+        .map(|q| {
+            calc_cartesian_for_jaka(q)
+                .map(|p| [p[0], p[1], p[2]])
+                .unwrap_or([f64::NAN; 3])
+        })
+        .collect();
+    // 计划线按段换色。`life_time = 0` 是永久，所以只在这里画一次，不能每帧重画。
+    const SEG_COLORS: [[f64; 3]; 6] = [
+        [0.90, 0.15, 0.15],
+        [0.95, 0.55, 0.10],
+        [0.15, 0.45, 0.90],
+        [0.15, 0.75, 0.55],
+        [0.65, 0.25, 0.80],
+        [0.85, 0.20, 0.55],
+    ];
+    let mut plan_segments = 0usize;
+    for (si, &(start, end)) in seg_ranges.iter().enumerate() {
+        let c = SEG_COLORS[si % SEG_COLORS.len()];
+        for i in start..end.saturating_sub(1) {
+            let (a, b) = (plan_xyz_mm[i], plan_xyz_mm[i + 1]);
+            if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+                continue;
+            }
+            line(
+                &mut physics.client,
+                &na::Point3::new(a[0] * MM, a[1] * MM, a[2] * MM),
+                &na::Point3::new(b[0] * MM, b[1] * MM, b[2] * MM),
+                c,
+                2.5,
+            )?;
+            plan_segments += 1;
+        }
+    }
+
+    // 实际线：蓝色细线，直接取记录里的末端 xyz
+    let record_xyz_mm = match opt.record.as_ref() {
+        Some(p) => load_record_xyz(p)?,
+        None => Vec::new(),
+    };
+    let mut real_segments = 0usize;
+    for i in 0..record_xyz_mm.len().saturating_sub(1) {
+        let (a, b) = (record_xyz_mm[i], record_xyz_mm[i + 1]);
+        if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+            continue;
+        }
+        line(
+            &mut physics.client,
+            &na::Point3::new(a[0] * MM, a[1] * MM, a[2] * MM),
+            &na::Point3::new(b[0] * MM, b[1] * MM, b[2] * MM),
+            [0.10, 0.30, 0.95],
+            1.6,
+        )?;
+        real_segments += 1;
+    }
+
+    // 偏差：两条线同序号比（点数不同时比前 min 个）。回放画面是近似，
+    // 数字以这里为准（与 `analysis` 同源同口径）。
+    if !plan_xyz_mm.is_empty() && !record_xyz_mm.is_empty() {
+        let n = plan_xyz_mm.len().min(record_xyz_mm.len());
+        let (mut mx, mut sum, mut cnt) = (0.0f64, 0.0f64, 0usize);
+        for i in 0..n {
+            let (a, b) = (plan_xyz_mm[i], record_xyz_mm[i]);
+            if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+                continue;
+            }
+            let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+            mx = mx.max(d);
+            sum += d;
+            cnt += 1;
+        }
+        println!(
+            "[轨迹线] 计划 {plan_segments} 段（{} 段换色）、实际 {real_segments} 段、同序号最大偏差 {mx:.2}mm、均值 {:.2}mm（{cnt} 对）",
+            seg_ranges.len(),
+            if cnt > 0 { sum / cnt as f64 } else { 0.0 }
+        );
+    } else if plan_segments > 0 || real_segments > 0 {
+        println!(
+            "[轨迹线] 计划 {plan_segments} 段、实际 {real_segments} 段（缺另一条线，不算偏差）"
+        );
+    }
+
     // 只取窗口句柄（写标题栏状态用），并恢复最大化
-    let hwnd = if is_gui { maximize_own_window() } else { 0 };
+    let hwnd = if is_gui {
+        maximize_own_window(opt.maximize)
+    } else {
+        0
+    };
 
     // ---------------- 播放控制 ----------------
     let mut frame: usize = opt.start.min(total.saturating_sub(1));
@@ -421,6 +547,35 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
             }
         }
 
+        // 暂停时也要能跳帧：`seek`/`next`/`prev` 把 `frame` 改了，但下面的暂停分支
+        // 会 `continue`，不在这里重设关节，模型就不会动（拖滑块后"要按播放才到位"就是这个）。
+        if total > 0 && !playing && frame != last_seek {
+            seek_instant(
+                &mut physics.client,
+                robot.body_id,
+                &robot.joint_indices,
+                &joints[frame],
+            )?;
+            last_seek = frame;
+            last = std::time::Instant::now();
+            // 暂停分支不跑主 step，但位姿变了必须推进一步，渲染器才会重画。
+            let _ = physics.step();
+            if let Ok(ls) = physics.client.get_link_state(
+                robot.body_id,
+                robot.end_effector_link,
+                true,
+                false,
+            ) {
+                let p = ls.world_link_frame.translation;
+                println!(
+                    "[控制] 帧 {frame} 法兰 ({:.1}, {:.1}, {:.1})mm",
+                    p.x * 1000.0,
+                    p.y * 1000.0,
+                    p.z * 1000.0
+                );
+            }
+        }
+
         // 暂停：不推进、不重设目标，只睡一觉（画面冻结）。
         // 标题栏在这里也要刷一次——暂停分支不跑进度打印，否则标题会停在进入暂停前那一帧，
         // 让人以为"暂停没生效"。
@@ -481,6 +636,12 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
             return Ok(());
         }
         steps += 1;
+        // 无轨迹（total == 0）时没有暂停分支的 sleep，循环全速 step 会把窗口消息
+        // （WM_SIZE）饿死 → bullet 的 GL viewport 停在初始尺寸，画面只占左下角。
+        // 每步让一下 CPU，bullet 的窗口消息才有机会被处理。
+        if total == 0 {
+            std::thread::sleep(Duration::from_millis(8));
+        }
 
         // 工具圆柱只做视觉，每 4 步贴一次法兰即可（60Hz，看不出拖影）
         if steps % TOOL_FOLLOW_EVERY == 0 {
@@ -1107,6 +1268,109 @@ fn follow_tool(
     );
 }
 
+/// 从 `record_*.json` 取末端 xyz（mm）。
+///
+/// 记录端的 `pose_mm_deg` 就是 `calc_cartesian_for_jaka` 的结果（法兰，不含工具），
+/// 与计划线同一口径，所以两条线可以直接相减。
+fn load_record_xyz(path: &str) -> Result<Vec<[f64; 3]>> {
+    let v = read_record(path)?;
+    let pts = v
+        .get("points")
+        .and_then(|p| p.as_array())
+        .context("记录文件缺 points")?;
+    Ok(pts
+        .iter()
+        .filter_map(|p| {
+            let a = p.get("pose_mm_deg")?.as_array()?;
+            Some([
+                a.first()?.as_f64()?,
+                a.get(1)?.as_f64()?,
+                a.get(2)?.as_f64()?,
+            ])
+        })
+        .collect())
+}
+
+/// 从 `record_*.json` 取关节角（rad）：只给记录时也按实际运动回放。
+fn load_record_joints(path: &str) -> Result<Vec<[f64; 6]>> {
+    let v = read_record(path)?;
+    let pts = v
+        .get("points")
+        .and_then(|p| p.as_array())
+        .context("记录文件缺 points")?;
+    let mut out = Vec::with_capacity(pts.len());
+    for p in pts {
+        let Some(a) = p.get("joint_rad").and_then(|x| x.as_array()) else {
+            continue;
+        };
+        let mut q = [0.0f64; 6];
+        let mut ok = true;
+        for (k, slot) in q.iter_mut().enumerate() {
+            match a.get(k).and_then(|x| x.as_f64()) {
+                Some(v) => *slot = v,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            out.push(q);
+        }
+    }
+    Ok(out)
+}
+
+fn read_record(path: &str) -> Result<serde_json::Value> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("读记录失败：{path}"))?;
+    serde_json::from_str(&text).with_context(|| format!("解析记录失败：{path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 口径验证：记录里的 `joint_rad` 过 FK，应与同一份记录的 `pose_mm_deg` 重合
+    /// （记录端本来就是这么算的）。这条不成立，计划线与实际线就没法比。
+    #[test]
+    #[ignore = "需要 realtime_record 下有真实记录"]
+    fn fk_matches_recorded_pose() {
+        let p = "realtime_record/record_261203203317_plan_3.json";
+        if !std::path::Path::new(p).exists() {
+            println!("没有样本记录，跳过");
+            return;
+        }
+        // 记录里的关节角（测试内联解析；生产不再有"只给记录回放"的入口）
+        let v = read_record(p).unwrap();
+        let joints: Vec<[f64; 6]> = v
+            .get("points")
+            .and_then(|x| x.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|pt| {
+                let a = pt.get("joint_rad")?.as_array()?;
+                let mut q = [0.0f64; 6];
+                for (k, slot) in q.iter_mut().enumerate() {
+                    *slot = a.get(k)?.as_f64()?;
+                }
+                Some(q)
+            })
+            .collect();
+        let xyz = load_record_xyz(p).unwrap();
+        let mut mx = 0.0f64;
+        let mut n = 0usize;
+        for (q, x) in joints.iter().zip(xyz.iter()).take(300) {
+            let fk = calc_cartesian_for_jaka(q).unwrap();
+            let d = ((fk[0] - x[0]).powi(2) + (fk[1] - x[1]).powi(2) + (fk[2] - x[2]).powi(2))
+                .sqrt();
+            mx = mx.max(d);
+            n += 1;
+        }
+        println!("前 {n} 点：FK vs 记录 pose 最大差 {mx:.4} mm");
+        assert!(mx < 1.0, "FK 口径与记录不一致：{mx} mm");
+    }
+}
+
 // ==========================================================================
 // 播放控制
 // ==========================================================================
@@ -1164,6 +1428,23 @@ fn seek(
     Ok(())
 }
 
+/// 暂停跳帧专用：把 6 个关节**硬设**到目标。
+///
+/// 播放时用 [`seek`]（位置电机）是为了平滑；但暂停时每帧只 step 一次，电机要几十毫秒
+/// 才追上，表现就是"拖滑块后模型不动，点播放才到位"。硬设没有滞后，代价是不能每帧做
+/// （会抖），而暂停跳帧本来就只做一次。
+fn seek_instant(
+    client: &mut PhysicsClient,
+    body_id: i32,
+    joint_indices: &[i32],
+    q: &[f64; 6],
+) -> Result<()> {
+    for (k, &ji) in joint_indices[0..6].iter().enumerate() {
+        client.reset_joint_state(body_id, ji, q[k], Some(0.0))?;
+    }
+    Ok(())
+}
+
 /// 把状态写到窗口标题栏。
 ///
 /// Bullet 的 GUI 在这台机器上**不渲染调试文字**（`add_user_debug_text` 画不出来），
@@ -1210,7 +1491,7 @@ fn enable_dpi_awareness() {
 ///
 /// Bullet 的 GUI 窗口由引擎创建，`DebugVisualizerOptions` 里没有尺寸接口，只能按 PID
 /// 用 `EnumWindows` 认领（不依赖类名/标题）。
-fn maximize_own_window() -> usize {
+fn maximize_own_window(maximize: bool) -> usize {
     #[cfg(windows)]
     {
         use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -1251,8 +1532,10 @@ fn maximize_own_window() -> usize {
                 EnumWindows(pick, 0);
                 let hwnd = FOUND.load(Ordering::SeqCst);
                 if hwnd != 0 {
-                    ShowWindow(hwnd, SW_MAXIMIZE);
-                    println!("[场景] 窗口已最大化（DPI 感知已开启）");
+                    if maximize {
+                        ShowWindow(hwnd, SW_MAXIMIZE);
+                        println!("[场景] 窗口已最大化（DPI 感知已开启）");
+                    }
                     return hwnd;
                 }
                 std::thread::sleep(Duration::from_millis(50));

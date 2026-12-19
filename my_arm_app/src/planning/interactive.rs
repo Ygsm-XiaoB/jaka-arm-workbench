@@ -12,7 +12,6 @@
 //!   **唯一例外是 stdin EOF（`prompt::EofCancelled`）与非终端输入必须退出**——
 //!   继续重规划只会重复读取同一段已耗尽的输入。
 
-use std::io::IsTerminal;
 use anyhow::{Context, ensure};
 use nalgebra as na;
 
@@ -338,7 +337,9 @@ static STDIN_TTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// 在进程启动、第一次读 stdin 之前调用一次（`app::run` / `app::run_planning_only` 开头）。
 pub fn probe_stdin_tty() {
-    let _ = STDIN_TTY.set(std::io::stdin().is_terminal());
+    // 不直接 `std::io::stdin().is_terminal()`：那会拿 stdin 的全局锁，可能与
+    // `input_hub` 的读线程（持锁阻塞在 read_line）互相卡住——用同一个不拿锁的平台判断。
+    let _ = STDIN_TTY.set(crate::public::prompt::stdin_is_tty());
 }
 
 /// 当前进程是不是 `spec_import` 拉起的 `--internal-planning` 批处理子进程。
@@ -1264,4 +1265,3 @@ pub fn joint_len(points: &[[f64; 6]]) -> f64 {
 pub fn mode_label(mode: &str) -> &'static str {
     if mode == "joint" { "joint" } else { "free_pose" }
 }
-

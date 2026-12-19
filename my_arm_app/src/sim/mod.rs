@@ -11,3 +11,4 @@
 //! （网格、mesh、工具跟随）与它是两件事。
 
 pub mod scene;
+pub mod cli;

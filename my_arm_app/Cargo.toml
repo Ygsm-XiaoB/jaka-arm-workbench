@@ -43,6 +43,18 @@ opencv = { version = "0.102", optional = true, default-features = false, feature
 # `onnxruntime.dll` 随 exe 分发、不链接进 exe。**默认关闭**，构建时显式 `--features vision_nn`。
 ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic"] }
 
+# 可视化前端外壳（`ui` feature 门控，独立 example `arm_view`，不进生产 exe）。
+# glow 后端（OpenGL）而不是 wgpu：体积小、不引入 GPU 抽象层，见附录 N §2.3。
+# `default_fonts` 只给拉丁字母，中文字体在 `ui::install_cn_font` 里运行时加载。
+eframe = { version = "0.33.3", optional = true, default-features = false, features = [
+    "default_fonts",
+    "glow",
+] }
+# 原生文件对话框：浏览器拿不到本地路径，这是桌面前端的必要能力（附录 N §8.2）。
+rfd = { version = "0.15.4", optional = true }
+# 页签 C 的交互曲线（C2）。0.34.1 依赖 egui 0.33，与 eframe 0.33.3 对齐。
+egui_plot = { version = "0.34.1", optional = true }
+
 [features]
 # 默认不启用任何可选后端：`cargo build` = 标定手写 + 点位手写，无 DLL 依赖。
 # 需要时显式启用：`--features vision_cv`（OpenCV 标定）、`--features vision_nn`（NN 检测）；
@@ -54,3 +66,16 @@ rerun = ["dep:roplat_rerun"]
 vision_cv = ["dep:opencv"]
 # 目标检测交给神经网络：位置（2 类分割）+ 32×32 ROI 分类，见 `vision/detect_nn.rs`。
 vision_nn = ["dep:ort"]
+# 可视化前端外壳（`arm_view`）。默认关闭：生产 `arm_app` 不编译 GUI 依赖。
+ui = ["dep:eframe", "dep:rfd", "dep:egui_plot"]
+
+[[example]]
+name = "nn_probe"
+required-features = ["vision_nn"]
+
+[[example]]
+name = "arm_view"
+required-features = ["ui"]
+
+# 仿真预览入口在 `src/bin/sim_preview.rs`（Cargo 自动发现），参数解析在
+# `src/sim/cli.rs`。产物 `target/release/sim_preview.exe` 由页签 B 用管道遥控。

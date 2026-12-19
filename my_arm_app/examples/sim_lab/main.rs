@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 //! **仿真实验工具**（外围、可复用；不是生产流程的一部分）。
 //!
 //! 按实验类别分成多个文件，避免单个 `.rs` 越写越大：
@@ -8,6 +10,7 @@
 //! ├── common.rs      公共层：出图、按 mask 分区统计、场景构件、NDC→z 换算
 //! ├── semantics.rs   阶段 1 · 接口语义（h1~h6）
 //! ├── depth.rs       阶段 2 · 深度链（offline）
+//! ├── surface_eval.rs R36 · 曲面滤波与拟合质量指标（形状/尺寸/材质/视位矩阵）
 //! └── （后续）imaging.rs / render_chain.rs / views.rs / errchain.rs / realdata.rs
 //! ```
 //!
@@ -33,9 +36,12 @@ mod common;
 mod compensate;
 mod conj;
 mod depth;
+mod depth_noise;
 mod gate;
 mod gbuffer;
 mod imaging;
+mod multiview;
+mod mv_real;
 mod plane2d;
 mod plant;
 mod psf;
@@ -44,6 +50,7 @@ mod scale;
 mod semantics;
 mod source;
 mod stats;
+mod surface_eval;
 mod surface_pts;
 mod symmetry;
 
@@ -261,7 +268,69 @@ fn main() -> Result<()> {
     }
     write_stage(&out, "rn.md", "# 随机源自检\n\n", &doc)?;
 
+    // ---------------- R33 · 实机标定的区域不可信深度噪声（独立产物，不混入既有阶段） ----------------
+    if which == "r33noise" {
+        let t0 = std::time::Instant::now();
+        let body = match depth_noise::r33noise(&out) {
+            Ok(s) => s,
+            Err(e) => format!("### r33noise · **失败**\n\n```\n{e:#}\n```\n\n"),
+        };
+        println!("[r33noise] 完成（{:.2}s）", t0.elapsed().as_secs_f64());
+        write_stage(&out, "r33_noise_model.md", "# R33 · 深度噪声仿真模型\n\n", &body)?;
+    }
+
+    // ---------------- R34 · 实机多视位流程离线模拟（固定视位重复 9 槽，仅验证输出） ----------------
+    if which == "r34real" {
+        let t0 = std::time::Instant::now();
+        match mv_real::r34real(&out) {
+            Ok(s) => println!("{s}\n[r34real] 完成（{:.2}s）", t0.elapsed().as_secs_f64()),
+            Err(e) => println!("[r34real] 失败：{e:#}"),
+        }
+    }
+
+    // ---------------- R34 · 导出马鞍面生产滤波后深度图（与实机深度图对照） ----------------
+    if which == "r33depthimg" {
+        let t0 = std::time::Instant::now();
+        match depth_noise::r33depthimg(&out) {
+            Ok(()) => println!("[r33depthimg] 完成（{:.2}s），输出 {}", t0.elapsed().as_secs_f64(), out.display()),
+            Err(e) => println!("[r33depthimg] 失败：{e:#}"),
+        }
+    }
+
+    // ---------------- R33 · 多角度马鞍面基准面融合实验 ----------------
+    if which == "r33fusion" {
+        let t0 = std::time::Instant::now();
+        let body = match multiview::r33fusion(&out) {
+            Ok(s) => s,
+            Err(e) => format!("### r33fusion · **失败**\n\n```\n{e:#}\n```\n\n"),
+        };
+        println!("[r33fusion] 完成（{:.2}s）", t0.elapsed().as_secs_f64());
+        write_stage(&out, "r33_fusion.md", "# R33 · 多角度基准面融合与生产拟合\n\n", &body)?;
+    }
+
+    // ---------------- R36 · 曲面滤波/拟合质量指标的多形状仿真评估 ----------------
+    if which == "r36eval" {
+        let t0 = std::time::Instant::now();
+        let body = match surface_eval::r36eval(&out) {
+            Ok(s) => s,
+            Err(e) => format!("### r36eval · **失败**\n\n```\n{e:#}\n```\n\n"),
+        };
+        println!("[r36eval] 完成（{:.2}s）", t0.elapsed().as_secs_f64());
+        // 本实验不用 segmentation_mask、相机也不在原点，不能套 write_stage 的通用头
+        let head = "# R36 · 曲面滤波与拟合质量指标仿真评估\n\n\
+                    > 由 `my_arm_app/examples/sim_lab/` 生成（外围实验工具，非生产流程）。\n\
+                    > 相机在 p 系 `(0,0,281.7)` 俯视，工件基准 `g0=34mm`；分区按解析真值（`Render.kind`）与拟合求值，不用 `segmentation_mask`。\n\n";
+        let p = out.join("r36_surface_eval.md");
+        std::fs::write(&p, head.to_string() + &body)?;
+        println!("\n产物：{}", p.display());
+    }
+
     if !(all
+        || which == "r33noise"
+        || which == "r33fusion"
+        || which == "r33depthimg"
+        || which == "r34real"
+        || which == "r36eval"
         || which.starts_with('h')
         || which == "offline"
         || which == "reach"
@@ -288,7 +357,7 @@ fn main() -> Result<()> {
         || which == "symmetry_geom"
         || which == "rn")
     {
-        eprintln!("未知子命令：{which}（可用：all / h1..h6 / offline / reach / imaging / stats / plant / source / matrix / psf / fixed / defocus / asym / latency / scale / surface / plane2d / compensate / anchor / conj / gate / carry / carry3d / symmetry / symmetry_geom / rn）");
+        eprintln!("未知子命令：{which}（可用：all / h1..h6 / offline / reach / imaging / stats / plant / source / matrix / psf / fixed / defocus / asym / latency / scale / surface / plane2d / compensate / anchor / conj / gate / carry / carry3d / symmetry / symmetry_geom / rn / r33noise / r33fusion / r33depthimg / r34real / r36eval）");
     }
     Ok(())
 }

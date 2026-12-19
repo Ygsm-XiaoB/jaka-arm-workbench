@@ -334,6 +334,14 @@ pub fn exec_file(
         ),
     }
 
+    // 执行期间把输入变成"中止"：`busy_guard` 让全局读线程把读到的任何一行
+    // 转成 `request_abort()`（见 `public/input.rs`），执行端的关节轮询每帧检查
+    // `abort_requested()`（`execution/robot_io.rs`），收到即 bail 停止本段。
+    // `follow_menu` / `record_menu` 本来就是这套做法，实机执行这一路漏了。
+    // 前端「⛔ 停止执行」发的是 `abort`：忙期任何一行都算中止；空闲时它是无效命令，
+    // 不会像空行那样被 `prompt::line` 当"取默认值"。
+    let busy = crate::public::input::busy_guard();
+
     let run_start = Instant::now();
     let mut exec_result: anyhow::Result<()> = Ok(());
     for (idx, seg) in loaded.segments.iter().enumerate() {
@@ -381,6 +389,8 @@ pub fn exec_file(
     }
 
     record_guard.stop();
+    // 记录停了就立刻放开输入，否则用户回菜单后的第一次回车会被当"中止"吃掉。
+    drop(busy);
     println!("[主线程] 实机关节数据记录结束，数据已自动保存。");
     // 逐帧诊断在**整条轨迹**（全部段）跑完后统一落一个 CSV。
     crate::execution::flush_servo_diag();

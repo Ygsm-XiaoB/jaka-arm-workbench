@@ -31,7 +31,7 @@ use nalgebra as na;
 use crate::config::AppConfig;
 use crate::planning::surface::Surface;
 use crate::planning::work::{PointRecord, ProcessFile};
-use crate::vision::feature_detect::{self, FeatureKind, KindCfg};
+use crate::vision::feature_detect::{self, FeatureKind, FeatureObs, KindCfg};
 use crate::vision::{Iso, pose7_to_iso};
 
 /// 一次检出（面内坐标，已投影到工作面）。
@@ -357,7 +357,13 @@ fn detect_frame(
             }
             #[cfg(not(feature = "vision_nn"))]
             {
-                println!("[识别] 未编译神经网络后端（`vision_nn` feature）：本次回退手写检测器");
+                // 这是**编译期事实**，每帧都会走到这条分支（15 帧 × 9 视位 = 135 次），
+                // 逐帧打印会把日志淹掉，只报第一次。
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    println!("[识别] 未编译神经网络后端（`vision_nn` feature）：本次回退手写检测器");
+                }
                 feature_detect::detect(&frame.gray, frame.w, frame.h, kinds, kcfg)
             }
         }
@@ -376,7 +382,7 @@ pub fn run_detect(
     backend: Option<DetectBackend>,
     pre_frames: Option<&[crate::vision::Frame]>,
     pre_t_b_ci: Option<Iso>,
-) -> Result<(Vec<LandedObs>, Iso)> {
+) -> Result<(Vec<LandedObs>, Iso, Vec<FeatureObs>)> {
     let backend = backend.unwrap_or_else(|| DetectBackend::from_config(&cfg.vision.detect.backend));
     crate::vision::ensure_calibrated(cfg)?;
     let mut file = crate::planning::work::load_for_update(cfg)?;
@@ -478,12 +484,14 @@ pub fn run_detect(
 
     let names: Vec<&str> = kinds.iter().map(|k| k.title()).collect();
     if mode == DetectMode::DryRun {
-        // 3.2 建面前的预检。**结果有两个用途**：挖螺钉/凸台的洞（掩膜），以及面建成后由
-        // `refine_landed` 精修成工作点、随面一起写进 `points[]`——所以它不是纯掩膜。
+        // 3.2 建面前的预检。**各视位只把它当掩膜用**：挖掉螺钉/凸台/孔，让面拟合干净；
+        // 工作点一律等面建成后，用这批**像素坐标**配新面重投影（`land_pixels`）——
+        // 融合前还没有面，按旧面投出来的 `(u,v)` 会成片落在域外（现场日志里"丢弃 197 个"）。
+        // 单视位仍复用这里返回的 `rough`（旧面 → 新面只需重投一次，见 `refine_landed`）。
         // 不另打 3.3 的标题：现场看到 `== 3.3 ==` 会以为工作面失败后流程跑串了。
         println!();
         println!(
-            "== 3.2 建面前的特征预检（结果：挖洞 + 落盘为工作点）· {} ==",
+            "== 3.2 建面前的特征预检（只用于掩膜挖洞；工作点在建面后按新面重投影）· {} ==",
             if names.is_empty() { "全部".to_string() } else { names.join(" / ") }
         );
     } else {
@@ -517,6 +525,10 @@ pub fn run_detect(
         t.inverse().translation.vector
     };
     let mut rows: Vec<LandedObs> = Vec::new();
+    // **像素域检出**（未投影，全部保留）。多视位融合时融合前还没有面：
+    // 按旧面投影的结果会成片落在域外（现场日志里"因面域外丢弃 197 个"），
+    // 所以融合后要用这份像素坐标配**新面**重新投影成工作点。
+    let mut pixel_dets: Vec<FeatureObs> = Vec::new();
     // 深度判读：`(u,v)` 恒在 `p` 系，开关键制
     let report_depth = cfg.vision.camera.depth.enable && cfg.vision.camera.depth.apply_hole;
     let mut depth_miss: std::collections::BTreeMap<crate::vision::depth::DepthMiss, usize> =
@@ -569,6 +581,8 @@ pub fn run_detect(
             };
             frames_used += 1;
             let det = detect_frame(cfg, frame, kinds, &kcfg, backend)?;
+            // 先留一份像素坐标：下面投影失败的检出不会进 `rows`，但融合后还要用
+            pixel_dets.extend(det.iter().cloned());
             // 旁挂侧车：原图 + 像素坐标/半径/类型（供训练与复盘；`observations[]` 只有毫米坐标）
             if let Some(sink) = capture_sink.as_mut() {
                 if frames_used <= cfg.vision.capture.max_frames {
@@ -651,7 +665,7 @@ pub fn run_detect(
     }
     if rows.is_empty() && mode == DetectMode::DryRun {
         println!("[识别] 没有检出任何特征（只识别模式，返回空：3.2 会按裸点云建面）");
-        return Ok((Vec::new(), t_ci_p));
+        return Ok((Vec::new(), t_ci_p, pixel_dets));
     }
     ensure!(
         !rows.is_empty(),
@@ -692,7 +706,7 @@ pub fn run_detect(
         }
         if mode == DetectMode::DryRun && batch.obs.is_empty() {
             println!("[识别] 质量分把点全部剔除（只识别模式，返回空）");
-            return Ok((Vec::new(), t_ci_p));
+            return Ok((Vec::new(), t_ci_p, pixel_dets));
         }
         ensure!(
             !batch.obs.is_empty(),
@@ -704,7 +718,7 @@ pub fn run_detect(
     batch.obs.retain(|o| o.frames >= min_frames);
     if mode == DetectMode::DryRun && batch.obs.is_empty() {
         println!("[识别] 所有检出都达不到最小帧数（只识别模式，返回空）");
-        return Ok((Vec::new(), t_ci_p));
+        return Ok((Vec::new(), t_ci_p, pixel_dets));
     }
     ensure!(!batch.obs.is_empty(), "所有检出都达不到最小帧数（{min_frames}）");
     // 尺寸筛查（只对圆孔）：同一工作面上的孔应当接近，半径偏离**中位数**超
@@ -732,7 +746,7 @@ pub fn run_detect(
             }
             if mode == DetectMode::DryRun && batch.obs.is_empty() {
                 println!("[识别] 尺寸筛查把点全部剔除（只识别模式，返回空）");
-                return Ok((Vec::new(), t_ci_p));
+                return Ok((Vec::new(), t_ci_p, pixel_dets));
             }
             ensure!(
                 !batch.obs.is_empty(),
@@ -744,7 +758,7 @@ pub fn run_detect(
 
     // 只识别（`3.2` 粗/精定位）：筛查完就交结果，不写文件、不问"下一批"
     if mode == DetectMode::DryRun {
-        return Ok((batch.obs, t_ci_p));
+        return Ok((std::mem::take(&mut batch.obs), t_ci_p, pixel_dets));
     }
 
     // 跨批面内校准：`(u,v)` 恒在 `p` 系（`frame` 加载时已校验 = `t_b_p`），所以无条件可用。
@@ -810,7 +824,7 @@ pub fn run_detect(
             "2" => replace = true,
             _ => {
                 println!("[识别] 本批不落盘：{} 未改动", cfg.paths.process_targets_json);
-                return Ok((Vec::new(), t_ci_p));
+                return Ok((Vec::new(), t_ci_p, pixel_dets));
             }
         }
     } else if !crate::public::prompt::confirm(
@@ -825,7 +839,7 @@ pub fn run_detect(
     .unwrap_or(true)
     {
         println!("[识别] 本批不落盘：{} 未改动", cfg.paths.process_targets_json);
-        return Ok((Vec::new(), t_ci_p));
+        return Ok((Vec::new(), t_ci_p, pixel_dets));
     }
     if replace {
         let n_obstacles = file.obstacles.len();
@@ -930,7 +944,7 @@ pub fn run_detect(
         // 重跑整个功能：重新取帧，点表在写盘那一步已经合并好。
         // 落盘模式下调用方不关心返回值，这里给空（`Land` 永远不会是 `DryRun`）。
         run_detect(cfg, robot, kinds, DetectMode::Land, Some(backend), None, None)?;
-        return Ok((Vec::new(), t_ci_p));
+        return Ok((Vec::new(), t_ci_p, pixel_dets));
     }
 
     // 全部拍完才问生成——否则每拍一批就被追问一次，中途点错就按半张点表出了轨迹。
@@ -950,7 +964,7 @@ pub fn run_detect(
             crate::planning::work::run(cfg)?;
         }
     }
-    Ok((Vec::new(), t_ci_p))
+    Ok((Vec::new(), t_ci_p, pixel_dets))
 }
 
 /// 该 `(u,v)` 处"1 像素 ≈ 多少 mm"的距离估计：用**面上点到 `p` 系原点**的距离近似

@@ -62,6 +62,7 @@ STL 配准与绝对误差：把 3.2 建面的点云 ICP 到工件 STL，量绝�
   --out <目录>
                       图像输出目录（默认 <目录>/_stl_check）
   --curv K            NURBS 曲率惩罚系数（默认 0=关；相对正规方程对角均值）
+  --curv-cap K        曲率自适应倍率上限（默认取配置 1.5；1.0 = 噪声大时不加强）
   -h, --help          本帮助
 ";
 
@@ -77,6 +78,7 @@ fn run() -> Result<()> {
     let mut intr: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
     let mut curv: Option<f64> = None;
+    let mut curv_cap: Option<f64> = None;
     let mut shrink: Option<f64> = None;
     let mut export: Option<PathBuf> = None;
     let mut plane_ref = false;
@@ -92,6 +94,10 @@ fn run() -> Result<()> {
             "--curv" => {
                 i += 1;
                 curv = Some(args.get(i).context("--curv 后要跟数字")?.parse()?);
+            }
+            "--curv-cap" => {
+                i += 1;
+                curv_cap = Some(args.get(i).context("--curv-cap 后要跟数字")?.parse()?);
             }
             "--shrink" => {
                 i += 1;
@@ -135,13 +141,18 @@ fn run() -> Result<()> {
     // 平面工件的理想形状已知（就是平面），所以"曲面到该平面的偏差"就是绝对精度，
     // 不需要 STL 也不需要 ICP。
     if plane_ref {
-        return run_plane(&dir, frames, intr, out, curv, shrink, tik0, ctrl);
+            return run_plane(
+                &dir, frames, intr, out, curv, curv_cap, shrink, tik0, ctrl, export.as_deref(),
+            );
     }
     let stl = stl.context("缺少 --stl：这个工具的核心就是跟 STL 比")?;
     let out_dir = out.unwrap_or_else(|| dir.join("_stl_check"));
 
     // ---- 1) 点云：与现场同一份生产链路 ----
     let mut cfg = AppConfig::default();
+    if let Some(c) = curv_cap {
+        cfg.vision.camera.depth.curv_factor_cap = c.clamp(0.15, 1.5);
+    }
     cfg.vision.calib_done = true;
     let intr_path = intr.unwrap_or_else(|| dir.join("meta.json"));
     let (k, kdesc) = load_intrinsics(&intr_path)?;
@@ -189,6 +200,10 @@ fn run() -> Result<()> {
     )?;
     let pts_all = scan.points;
     ensure!(pts_all.len() >= 32, "点云只有 {} 点，没法配准", pts_all.len());
+    // 拟合阶段用的曲率自适应上限，按本次配置设一次（与 `--curv` 覆盖同一进程级开关）
+    my_arm_app::vision::surface_scan::set_nurbs_curv_factor_cap(
+        cfg.vision.camera.depth.curv_factor_cap,
+    );
     if let Some(k) = curv {
         my_arm_app::vision::surface_scan::set_nurbs_curv_lambda(k);
         println!("[配准] 曲率惩罚系数：**手工覆盖为 {k}**");
@@ -770,11 +785,16 @@ fn run_plane(
     intr: Option<PathBuf>,
     out: Option<PathBuf>,
     curv: Option<f64>,
+    curv_cap: Option<f64>,
     shrink: Option<f64>,
     tik0: Option<f64>,
     ctrl: Option<f64>,
+    export: Option<&Path>,
 ) -> Result<()> {
     let mut cfg = AppConfig::default();
+    if let Some(c) = curv_cap {
+        cfg.vision.camera.depth.curv_factor_cap = c.clamp(0.15, 1.5);
+    }
     cfg.vision.calib_done = true;
     let intr_path = intr.unwrap_or_else(|| dir.join("meta.json"));
     let (k, kdesc) = load_intrinsics(&intr_path)?;
@@ -821,6 +841,9 @@ fn run_plane(
     )?;
     let pts_all = scan.points;
     ensure!(pts_all.len() >= 32, "点云只有 {} 点", pts_all.len());
+    my_arm_app::vision::surface_scan::set_nurbs_curv_factor_cap(
+        cfg.vision.camera.depth.curv_factor_cap,
+    );
     if let Some(k) = curv {
         my_arm_app::vision::surface_scan::set_nurbs_curv_lambda(k);
         println!("[平面] 曲率惩罚系数：**手工覆盖为 {k}**");
@@ -866,6 +889,11 @@ fn run_plane(
             na::UnitQuaternion::from_axis_angle(&na::Vector3::x_axis(), std::f64::consts::PI)
         });
     let iso = na::Isometry3::from_parts(na::Translation3::from(-(rot * c)), rot);
+    if let Some(p) = export {
+        // 平面模式没有 STL：iso 对齐后参考平面就是 z=0；MATLAB 用 |z| 作为到最佳拟合平面的绝对偏差(mm)
+        export_surface_json(p, Path::new("PLANE_REF: best-fit plane z=0 in ISO-aligned frame (no STL)"), &iso, &surface)?;
+        println!("[导出] 平面模式 NURBS + 配准矩阵 → {}", p.display());
+    }
     println!(
         "[平面] 参考面：{tilt:.2}°（相机相对工件面的倾斜，已转平）"
     );

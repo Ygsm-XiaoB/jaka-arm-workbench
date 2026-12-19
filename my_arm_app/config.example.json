@@ -106,7 +106,7 @@
         "domain_layer_min_keep": 0.4,
         "domain_shrink_frac": 0.02,
         "enable": false,
-        "frames_per_segment": 5,
+        "frames_per_segment": 10,
         "hole_tilt_tol_deg": 10.0,
         "hole_z_tol_mm": 2.0,
         "mad_k": 3.0,
@@ -114,7 +114,8 @@
         "max_tilt_deg": 8.0,
         "min_points": 60,
         "min_ring_points": 24,
-        "nurbs_curv_k": 10.0,
+        "nurbs_curv_k": 3.0,
+        "fuse_sigma_gate_mm": 10.0,
         "ring_dirs": 24,
         "ring_inner": 1.1,
         "ring_outer": 4.0,
@@ -124,7 +125,13 @@
         "stream": true,
         "stream_height": 800,
         "stream_width": 1280,
-        "temporal_segments": 3
+        "temporal_segments": 3,
+        "fuse_depth_window_frac": 0.15,
+        "fuse_sigma_keep_frac": 0.4,
+        "fuse_consist_gate_k": 2.5,
+        "s5_warn_mm": 8.0,
+        "planar_curv_k": 0.0,
+        "planar_planarity_mm": 3.0
       },
       "device": "",
       "fps": 30,
@@ -287,5 +294,8 @@
       "mask_min_radius_mm": 3.0,
       "mask_dilate_mm": 2.0
     }
+  },
+  "ui": {
+    "trace_enable": false
   }
 }

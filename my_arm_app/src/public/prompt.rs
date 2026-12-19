@@ -43,8 +43,42 @@ pub fn line(prompt: &str) -> Option<String> {
     );
     print!("{}", prompt);
     io::stdout().flush().ok();
-    let text = crate::public::input::read_line_opt()?;
-    Some(text)
+    let text = crate::public::input::read_line_opt();
+    // 终端里有本地回显，用户敲的回车自己会换行；管道/前端里没有回显，
+    // 不补这一下下一个提示会粘在同一行（前端就是这么看到两个问句混行的）。
+    if text.is_some() && !stdin_is_tty() {
+        println!();
+    }
+    text
+}
+
+/// 判断 stdin 是不是终端——**不能**直接 `io::stdin().is_terminal()`：
+/// 它会拿 `stdin` 的全局锁，而 `input_hub` 的读线程正持着那把锁阻塞在 `read_line` 上，
+/// 主线程会卡到下一次输入才能继续（"第一次回车不生效、要按两次"就是这么来的）。
+///
+/// Windows 下直接问 OS：`GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE))`。
+/// 语义与 `is_terminal()` 完全一致（真终端 true；重定向/管道/无控制台 false），
+/// 而 `CONIN$` 只看"有没有控制台"、不管 stdin 是否被重定向——脚本里会误判成终端，
+/// 所以不用它。这里也不经过 std 的 stdin 锁。
+pub(crate) fn stdin_is_tty() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetStdHandle(n: u32) -> isize;
+            fn GetConsoleMode(h: isize, mode: *mut u32) -> i32;
+        }
+        let h = GetStdHandle(0xFFFF_FFF6); // STD_INPUT_HANDLE = -10
+        if h == 0 || h == -1 {
+            return false;
+        }
+        let mut mode = 0u32;
+        GetConsoleMode(h, &mut mode) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        std::io::IsTerminal::is_terminal(&io::stdin())
+    }
 }
 
 /// 读一行；EOF 视为"用户取消"，返回错误而不是死循环（等价于 `Eof::Cancel` 的 [`line`]）。

@@ -56,8 +56,10 @@ pub mod handeye;
 pub mod hole;
 // 面点同源的识别会话：3.3 的取帧 / 投影 / 归并 / 落盘
 pub mod obs_session;
+pub mod offline;
 // 工作面识别的三条来源（示教点 / STL / 深度点云）→ `Surface`
 pub mod surface_scan;
+pub mod multiview_observe;
 // 观测层：标定闸门 / 手眼位姿 / 多帧平均 / 取证（见 observe.rs 的模块头）
 pub mod observe;
 // Orbbec Gemini 305 取流（附录 F §4，方案 A：直连 SDK C API）
