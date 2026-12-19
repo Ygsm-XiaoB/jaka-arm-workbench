@@ -13,6 +13,7 @@ use robot_behavior::behavior::*;
 use crate::config::config;
 use crate::execution::LockExt;
 use crate::public::session;
+use crate::public::utils::PUSH_FRESH_MS;
 
 /// 上电 → 使能之间的固定等待（硬件自检窗口，见模块头）。
 pub const POWER_ON_SETTLE_SECS: u64 = 10;
@@ -54,7 +55,7 @@ pub fn power_on() -> anyhow::Result<()> {
     while std::time::Instant::now() < deadline {
         let synced = state_arc
             .read()
-            .map(|s| s.enabled[0] && s.is_fresh(Duration::from_millis(200)))
+            .map(|s| s.enabled[0] && s.is_fresh(Duration::from_millis(PUSH_FRESH_MS)))
             .unwrap_or(false);
         if synced {
             confirmed = true;

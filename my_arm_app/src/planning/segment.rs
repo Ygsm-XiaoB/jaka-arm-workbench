@@ -140,7 +140,11 @@ pub fn execute_segments(plans: Vec<SegmentPlan>, ctx: ExecCtx<'_>) -> anyhow::Re
                     }
                     last.modes.extend(acc.modes.iter().cloned());
                     last.merged = true;
-                    // 拼接产物：暂停停顿沿用被拼接段的（拼接本来就不产生停顿）
+                    // 拼接本身不产生停顿，但**被拼接段的 dwell 不能丢**：`op` 给"过渡到上方"
+                    // 这类段设的 `dwell_above_s` 就在 `acc.wait` 里，丢了会让机械臂到位即进给。
+                    if let Some(wait) = acc.wait {
+                        last.wait = Some(last.wait.unwrap_or(0.0) + wait);
+                    }
                     println!("[拼接] {} 已并入上一段（累计 {} 点）", acc.label, last.raw.len());
                     continue;
                 }
@@ -188,7 +192,6 @@ pub fn execute_segments(plans: Vec<SegmentPlan>, ctx: ExecCtx<'_>) -> anyhow::Re
             ctx.solver,
             ctx.fcfg,
             part.merged,
-            false,
             part.law,
         )?;
         segments.push(seg);

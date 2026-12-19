@@ -28,9 +28,13 @@
 //!
 //! # 线程与生命周期
 //!
-//! `ob_pipeline_*` 句柄**不是线程安全的**。这里靠两条约定兜住：
-//! ① 由 `VisionThread` 的**唯一**工作线程持有（`FrameSource: Send`，不要求 `Sync`）；
-//! ② 句柄只在 `Drop` 里销毁，中途不复制。
+//! `ob_pipeline_*` 句柄**不是线程安全的**。这里靠三条约定兜住：
+//! ① **同一时刻只有一个消费者在 `grab` 里等帧**：`camera::vision_busy` 这道闸门在 `grab`
+//!    期间置位、预览泵看到就让路。缺了它，泵与视觉链会把同一路帧流对半分，而下面的
+//!    `ob_pipeline_wait_for_frameset` 是阻塞调用、还占着 `camera::src_slot` 的锁；
+//! ② `grab` 之外只有曝光三件套会碰句柄，它们也走 `src_slot` 的锁，与 `grab` 互斥
+//!    （`FrameSource: Send`，不要求 `Sync`：句柄本身只在锁内使用，不并发）；
+//! ③ 句柄只在 `Drop` 里销毁，中途不复制。
 //!
 //! # 运行前提
 //!
@@ -434,6 +438,11 @@ impl OrbbecFrameSource {
 }
 
 impl FrameSource for OrbbecFrameSource {
+    /// 取一帧（彩色 + 同一 frameset 里的深度）。
+    ///
+    /// 下面的 `wait_for_frameset` 是**阻塞**调用：调用方必须经 `camera` 的 `vision_busy`
+    /// 闸门（生产入口 `camera::open_src` 已包好），否则它会占着 `src_slot` 的锁等满超时，
+    /// 把预览泵和命令一起拖住。
     fn grab(&mut self) -> anyhow::Result<Option<Frame>> {
         let mut err: *mut ObError = ptr::null_mut();
         let frameset = unsafe {

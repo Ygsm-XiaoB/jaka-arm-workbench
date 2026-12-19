@@ -70,7 +70,7 @@ pub(crate) fn report_servo_diag(
         frames, total, t_last
     );
     println!(
-        "               帧间隔 中位 {:.2}ms / p95 {:.2}ms / 最大 {:.2}ms；落后帧 {}；首帧跳帧 {}点，中途跳帧 {} 点",
+        "               帧间隔 中位 {:.2}ms / p95 {:.2}ms / 最大 {:.2}ms；落后帧 {}；首帧落后 {} 点，中途落后 {} 点",
         pick(0.5),
         pick(0.95),
         gaps.last().copied().unwrap_or(0.0),

@@ -81,7 +81,7 @@ pub fn r34real(out: &Path) -> Result<String> {
                 },
                 || {},
             )?;
-            let s = multiview_observe::summarize(&scan, slot, "固定视位(实机数据重复)", t_b_p);
+            let s = multiview_observe::summarize(&scan, slot, "固定视位(实机数据重复)");
             let line = format!(
                 "  #{} {}：点 {}，σ̂ P50/P90 {:.2}/{:.2} mm，飞点 {:.1}%，有效 {:.1}%，拟合 {}（n={}，rms {:.3} / 主体 {:.3} mm，离群 {:.1}%）\n",
                 s.index + 1, s.label, s.points, s.sigma_p50_mm, s.sigma_p90_mm, s.flyer_pct, s.valid_pct, s.fit_path, s.fit_n, s.fit_rms_mm, s.fit_body_mm, s.fit_outlier_pct

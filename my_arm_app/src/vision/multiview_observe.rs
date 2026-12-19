@@ -76,7 +76,7 @@ fn pct(vals: &mut [f32], q: f64) -> f32 {
 }
 
 /// 从一个已完成的 `DepthScan` 提取可观测质量摘要与独立拟合结果。
-pub fn summarize(view: &DepthScan, index: usize, label: &str, t_b_p: [f64; 7]) -> ViewSummary {
+pub fn summarize(view: &DepthScan, index: usize, label: &str) -> ViewSummary {
     let q = &view.quality;
     let n = q.sigma_mm.len();
     let mut sig_all: Vec<f32> = Vec::new();
@@ -99,7 +99,14 @@ pub fn summarize(view: &DepthScan, index: usize, label: &str, t_b_p: [f64; 7]) -
     let mut fit_rms = 0.0f64;
     let mut fit_body = 0.0f64;
     let mut fit_outlier = 0.0f64;
-    if let Ok(s) = surface_scan::from_points(&view.points, t_b_p, "r34_multi", "r34_multi", "depth") {
+    // 识别链统一在 `p` 系：点云已是 p 系，参数域取单位位姿
+    if let Ok(s) = surface_scan::from_points(
+        &view.points,
+        surface_scan::IDENTITY_POSE7,
+        "r34_multi",
+        "r34_multi",
+        "depth",
+    ) {
         if let Some(p) = s.patches.first() {
             fit_path = if p.nurbs.is_some() { "全局NURBS".into() } else { "二次隐式".into() };
             fit_n = p.fit.n;
@@ -191,10 +198,10 @@ pub fn extrap_stability_mm(s: &Surface) -> f64 {
 
 pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::Vector3<f64>>, Surface, String)> {
     anyhow::ensure!(!views.is_empty(), "没有可融合的视位");
-    // b 系米 → p 系 mm 的逆变换（t_b_p 平移是 mm）
-    let mut fr = crate::public::geom::pose7_to_iso(&t_b_p)?;
-    fr.translation.vector *= 0.001;
-    let inv = fr.inverse();
+    // 识别链统一在 `p` 系：点云用各视位的 `points`（米，p 系），分格/一致性门/平均都在 p 系里做。
+    // `t_b_p` 只在两处用到：① 最后写进 `Surface.t_b_p`（下游把面搬回 b 系）；② 相机深度窗口用
+    // `points`（b 系）反算相机深度。
+    let b_to_p_iso = crate::public::geom::pose7_to_iso(&t_b_p)?; // b ← p（mm）
     // 汇总所有视位点（b系米）、逐点 σ̂(mm) 与**相机深度**（供分层用）。
     // 两步过滤在这里做完：① 相机深度窗口（背景/桌面在深度上与工件差 10%~30%）
     // ② σ̂ 门限（固定值，或按"保留率反解"取分位——分层后 σ̂ 分布右偏，P85 反而放宽）。
@@ -218,7 +225,9 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
             raw_p.push(*p);
             raw_sig.push(*sg);
             raw_view.push(vi as u16);
-            raw_zcam.push(inv_c.transform_point(&na::Point3::from(*p * 1000.0)).coords.z);
+            // 相机深度：p 系点 → b 系（`t_b_p`）→ 相机系（`t_b_ci⁻¹`），与原 b 系点等价
+            let p_b = b_to_p_iso.transform_point(&na::Point3::from(*p * 1000.0));
+            raw_zcam.push(inv_c.transform_point(&p_b).coords.z);
         }
     }
     // ① 相机深度窗口
@@ -227,22 +236,28 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
     let mut z_window = (f64::NAN, f64::NAN);
     if win_frac > 0.0 && !raw_zcam.is_empty() {
         let mut zs: Vec<f64> = raw_zcam.iter().copied().filter(|z| *z > 1.0 && *z < 5000.0).collect();
-        zs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let zmed = zs[zs.len() / 2];
-        let lo = zmed * (1.0 - win_frac);
-        let hi = zmed * (1.0 + win_frac);
-        z_window = (lo, hi);
-        let before = keep_idx.len();
-        keep_idx.retain(|&i| raw_zcam[i] >= lo && raw_zcam[i] <= hi);
-        dropped_depth = before - keep_idx.len();
-        println!(
-            "[多视位] 相机深度窗口：中位 {:.1}mm、窗口 [{:.1}, {:.1}]mm——剔除 {} 点，保留 {} 点",
-            zmed,
-            lo,
-            hi,
-            dropped_depth,
-            keep_idx.len()
-        );
+        if zs.is_empty() {
+            // 有效深度一个都不在相机窗口内（外参错、点云落在相机后方，正是视位错的时候）：
+            // 没有中位可算，这一步跳过，z_window 保持 NaN，所有点按"未设深度窗口"继续。
+            println!("[多视位] 相机深度窗口：有效深度全在外，跳过该步");
+        } else {
+            zs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let zmed = zs[zs.len() / 2];
+            let lo = zmed * (1.0 - win_frac);
+            let hi = zmed * (1.0 + win_frac);
+            z_window = (lo, hi);
+            let before = keep_idx.len();
+            keep_idx.retain(|&i| raw_zcam[i] >= lo && raw_zcam[i] <= hi);
+            dropped_depth = before - keep_idx.len();
+            println!(
+                "[多视位] 相机深度窗口：中位 {:.1}mm、窗口 [{:.1}, {:.1}]mm——剔除 {} 点，保留 {} 点",
+                zmed,
+                lo,
+                hi,
+                dropped_depth,
+                keep_idx.len()
+            );
+        }
     }
     // ② σ̂ 门限
     let gate = if keep_frac > 0.0 && !keep_idx.is_empty() {
@@ -251,9 +266,18 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
             .map(|&i| raw_sig[i] as f64)
             .filter(|v| v.is_finite())
             .collect();
-        s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let qi = (((s.len() - 1) as f64) * keep_frac).round() as usize;
-        s[qi.min(s.len() - 1)].max(3.0)
+        if s.is_empty() {
+            // σ̂ 全是非有限值（上游没填或已损坏）：没有排序样本可反解分位，退回配置的固定门限。
+            println!(
+                "[多视位] σ̂ 门限：可分位反解的 σ̂ 全非有限，退回固定门限 {:.2}mm",
+                base_gate
+            );
+            base_gate
+        } else {
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let qi = (((s.len() - 1) as f64) * keep_frac).round() as usize;
+            s[qi.min(s.len() - 1)].max(3.0)
+        }
     } else {
         base_gate
     };
@@ -289,7 +313,7 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
     let mut xs: Vec<f64> = Vec::with_capacity(all_p.len());
     let mut ys: Vec<f64> = Vec::with_capacity(all_p.len());
     for p in &all_p {
-        let l = inv.transform_point(&na::Point3::from(*p)).coords * 1000.0;
+        let l = *p * 1000.0;
         xs.push(l.x);
         ys.push(l.y);
     }
@@ -305,7 +329,7 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
     let nx = (((x1 - x0) / cell).floor() as usize + 1).min(700);
     let ny = (((y1 - y0) / cell).floor() as usize + 1).min(700);
     let cell_of = |p: &na::Vector3<f64>| -> usize {
-        let l = inv.transform_point(&na::Point3::from(*p)).coords * 1000.0;
+        let l = *p * 1000.0;
         let ix = (((l.x - x0) / cell).floor() as i64).clamp(0, nx as i64 - 1) as usize;
         let iy = (((l.y - y0) / cell).floor() as i64).clamp(0, ny as i64 - 1) as usize;
         iy * nx + ix
@@ -414,10 +438,25 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
                 let mut dev: Vec<f64> = zs.iter().map(|z| (z - med).abs()).collect();
                 dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let mad = dev[dev.len() / 2];
-                let tau = (2.0f64).max(3.0 * 1.4826 * mad);
+                // zs 单位是米，阈值 2mm=0.002m；`3×1.4826×MAD` 同单位
+                let tau = (0.002f64).max(3.0 * 1.4826 * mad);
                 obs.iter().enumerate().filter(|(_, o)| (o.1[2] - med).abs() <= tau).map(|(i, _)| i).collect()
             };
-            if k.is_empty() { vec![0] } else { k }
+            // 全剔时保留最接近共识的一个，而不是任意第一个（HashMap 迭代顺序随机，等价于随机挑）
+            if k.is_empty() {
+                let mut best = 0usize;
+                let mut best_dev = f64::INFINITY;
+                for (i, o) in obs.iter().enumerate() {
+                    let d = (o.1[2] - med).abs();
+                    if d < best_dev {
+                        best_dev = d;
+                        best = i;
+                    }
+                }
+                vec![best]
+            } else {
+                k
+            }
         } else {
             vec![0]
         };
@@ -440,7 +479,15 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
     // `NURBS_CURV_LAMBDA=10` 状态下可让同一融合点集拟出好面（离群≈5%）或坏面（离群≈47%）
     // （R33-25~34 实测）。Hilbert 排序只依赖坐标：确定可复现、空间局部性强、各向同性。
     sort_by_hilbert(&mut fused);
-    let s = surface_scan::from_points(&fused, t_b_p, "r34_multi", "r34_multi", "depth")?;
+    // 点云与融合都已 p 系：拟合参数域取单位位姿；`Surface.t_b_p` 写真实基准面位姿
+    let mut s = surface_scan::from_points(
+        &fused,
+        surface_scan::IDENTITY_POSE7,
+        "r34_multi",
+        "r34_multi",
+        "depth",
+    )?;
+    s.t_b_p = t_b_p;
     let s5 = extrap_stability_mm(&s);
     let s5_warn = crate::config::config().vision.camera.depth.s5_warn_mm;
     if s5_warn > 0.0 && s5 > s5_warn {
@@ -618,7 +665,7 @@ pub fn run_manual(
         }
             crate::trace::set_tag(&format!("手动视位{}", i + 1));
             let scan = surface_scan::depth_cloud_from_camera(cfg, robot, t_b_p)?;
-            let s = summarize(&scan, i, "手动视位", t_b_p);
+            let s = summarize(&scan, i, "手动视位");
         print_summary(&s);
         scans.push(scan);
     }
@@ -669,8 +716,18 @@ fn run_auto_from(
     // 先采它，为的是拿到"工件在哪"：球心 = 这个视位点云的域中心。
     println!("[多视位] 第 1/{} 个视位：初始位姿（不动）", VIEW_COUNT);
     crate::trace::set_tag("自动视位1");
-    let scan0 = surface_scan::depth_cloud_from_camera(cfg, robot, t_b_p)?;
-    let s0 = summarize(&scan0, 0, "自动视位", t_b_p);
+    // 第 1 视位是球心的唯一来源，失败就没有球面视位表可算，不能像后续视位那样跳过；
+    // 先打原因，再按"有效视位不足"的统一口径报错。
+    let scan0 = match surface_scan::depth_cloud_from_camera(cfg, robot, t_b_p) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("[多视位] 第 1/{} 个视位（初始位姿）取点云失败：{e:#}", VIEW_COUNT);
+            anyhow::bail!(
+                "有效视位只有 0 个（至少 3 个才能融合）：第 1 个视位（初始位姿）取点云失败：{e:#}"
+            );
+        }
+    };
+    let s0 = summarize(&scan0, 0, "自动视位");
     print_summary(&s0);
     let center_mm = cloud_center_mm(&scan0.points)
         .context("第一视位点云为空：算不出球心（先确认初始位姿能看到工件）")?;
@@ -687,23 +744,54 @@ fn run_auto_from(
     );
     let total = 1 + targets.len();
     let mut scans: Vec<DepthScan> = vec![scan0];
+    // 采集失败的视位（序号 + 原因）：单个视位失败不再丢已采视位，末尾统一写进错误信息
+    let mut failures: Vec<String> = Vec::new();
     for (k, &target) in targets.iter().enumerate() {
+        let view_no = k + 2;
         println!(
             "\n[多视位] 移动到第 {}/{} 个位姿：{}",
-            k + 2,
+            view_no,
             total,
             auto_calib::joint_str(&target)
         );
-        execution::wait_until_target_reached(robot, target, &cfg.execution)?;
+        if let Err(e) = execution::wait_until_target_reached(robot, target, &cfg.execution) {
+            println!(
+                "[多视位] 第 {}/{} 个视位（第 {} 个位姿）走位失败，跳过：{e:#}",
+                view_no, total, view_no
+            );
+            failures.push(format!("第 {view_no} 个视位走位失败：{e:#}"));
+            continue;
+        }
         std::thread::sleep(std::time::Duration::from_millis(auto_calib::HANDEYE_SETTLE_MS));
-        crate::trace::set_tag(&format!("自动视位{}", k + 2));
-        let scan = surface_scan::depth_cloud_from_camera(cfg, robot, t_b_p)?;
+        crate::trace::set_tag(&format!("自动视位{}", view_no));
+        let scan = match surface_scan::depth_cloud_from_camera(cfg, robot, t_b_p) {
+            Ok(v) => v,
+            Err(e) => {
+                println!(
+                    "[多视位] 第 {}/{} 个视位取点云失败，跳过：{e:#}",
+                    view_no, total
+                );
+                failures.push(format!("第 {view_no} 个视位取点云失败：{e:#}"));
+                continue;
+            }
+        };
         // 采完就查：这个视位看到的还是不是第一视位那块工件？只提示、不拒绝
-        let _ = check_view_consistency(&scans[0], &scan, k + 2);
-        let s = summarize(&scan, k + 1, "自动视位", t_b_p);
+        let _ = check_view_consistency(&scans[0], &scan, view_no);
+        let s = summarize(&scan, k + 1, "自动视位");
         print_summary(&s);
         scans.push(scan);
     }
+    let fail_msg = if failures.is_empty() {
+        format!("没有失败的视位，球面视位表只给出 {} 个可用位姿", targets.len())
+    } else {
+        failures.join("；")
+    };
+    anyhow::ensure!(
+        scans.len() >= 3,
+        "有效视位只有 {} 个（至少 3 个才能融合）：{}",
+        scans.len(),
+        fail_msg
+    );
     finish(cfg, &scans, t_b_p)
 }
 
@@ -940,8 +1028,16 @@ pub(crate) fn finish(
     let out = match fuse_views_diag(scans, t_b_p) {
             Ok((pts, s, diag)) => {
                 {
-                    // 融合后的点云也落盘（b 系，米），前端 3D 视图可看
-                    let fused3: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
+                    // 融合后的点云（p 系）先搬回 b 系再落盘：前端 3D 视图按基座系渲染
+                    let mut b_iso = crate::public::geom::pose7_to_iso(&t_b_p)?;
+                    b_iso.translation.vector *= 0.001;
+                    let fused3: Vec<[f64; 3]> = pts
+                        .iter()
+                        .map(|p| {
+                            let q = b_iso.transform_point(&na::Point3::from(*p)).coords * 1000.0;
+                            [q.x, q.y, q.z]
+                        })
+                        .collect();
                     crate::trace::stage_cloud("step_13_views_fuse", &fused3);
                 }
                 println!("[多视位] 融合策略：{}", diag);

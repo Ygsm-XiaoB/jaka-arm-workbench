@@ -30,6 +30,13 @@
 //! "这一帧下发的指令"与"控制器实际到达的角"，不能拿"本帧步长"去比——
 //! 步长被 `step_budget` 限死（`scale=0.3` 时只有 0.0056 rad），永远小于 0.03 的阈值，
 //! 那条安全停车就形同虚设。实测角由 10000 推送提供（`measured_joint_rad`，零 TCP 成本）。
+//!
+//! # 连续 Hold 也要能停车
+//!
+//! 拟合不出参考 / 单帧 IK 失败时本帧不下发（`FrameOut::Hold`），但"保持不动"本身不是
+//! 安全状态：目标越界、被遮挡、标定板检不出时会一直 Hold，机械臂不动而界面还显示跟随中。
+//! `policy::should_stop` 的六条判据全都需要"有一个能算的目标"才能成立，所以连续 Hold
+//! 由 `FollowCore` 自己计数，满 `HOLD_ABORT_FRAMES` 按 `StopCause::HoldStuck` 停车。
 
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
@@ -53,7 +60,19 @@ use crate::execution::{
     wait_until_queue_ready,
 };
 use crate::planning::KinematicsSolver;
-use crate::public::utils::{FkSolver, calc_cart_dist, continuous_euler_deg, pose_from_mm_deg};
+use crate::public::utils::{FkSolver, calc_cart_dist, continuous_euler_deg, pose_jaka_from_mm_deg};
+
+/// 连续 Hold（本帧不下发）达到这么多帧就停车。
+///
+/// 8ms 一拍，50 帧约 0.4s。单帧的 IK 抖动、拟合窗口还没铺满都可以忍；持续 0.4s
+/// 说明目标已经落在能算的范围之外（越界、遮挡、标定板检不出），再保持下去就是
+/// "界面显示跟随中、机械臂不动、六条停车判据一条都不响"。
+const HOLD_ABORT_FRAMES: usize = 50;
+
+/// `FollowCore::hold_warned` 的下标：两处 Hold 出口（拟合无参考 / IK 失败）
+/// 各自只在第一次进入时打印一次原因，8ms 逐帧打印会把日志刷爆。
+const HOLD_NO_REF: usize = 0;
+const HOLD_IK: usize = 1;
 
 /// 跟随统计。
 ///
@@ -174,6 +193,13 @@ pub struct FollowCore<'a> {
     /// 天然就有 ~75% 的帧"没观测"，那样一进 follow 就误判「丢帧过多」停车。
     obs_times: Vec<Instant>,
     cmd_mismatch_since: Option<Instant>,
+    /// 连续进入 Hold 的帧数（成功出一帧就清零）与累计帧数
+    hold_run: usize,
+    hold_total: usize,
+    /// 最近一次 Hold 的原因（日志与停车统计用）
+    last_hold_reason: Option<&'static str>,
+    /// 两处 Hold 出口各自是否已打印过首次提示（下标见 `HOLD_NO_REF` / `HOLD_IK`）
+    hold_warned: [bool; 2],
     tick_prev: Option<Instant>,
     t_begin: Instant,
     max_dur: Duration,
@@ -213,7 +239,9 @@ impl<'a> FollowCore<'a> {
         // 后半项是"用延迟换平滑"的实际载体：`latency_const_ms=0` 时评估点落在
         // 最新样本右侧之外，三次多项式是**外推**（4 点/三次恰好插值，没有平滑能力），
         // 噪声被放大 3~8 倍；回退 2 帧后评估点回到窗口内部，才真正是"拟合"。
-        let refgen = RefGen::from_config(&cfg.vision.refgen)?;
+        // 帧间隔按 `camera.fps` 折算：拟合回退量 = 帧数 × 真实帧间隔，写死 30fps
+        // 会让 fps≠30 时的延迟补偿与 `FollowCore.latency` 一起偏。
+        let refgen = RefGen::from_config(&cfg.vision.refgen, cfg.vision.camera.fps)?;
         let latency =
             Duration::from_millis(cfg.vision.camera.latency_const_ms) + refgen.delay();
 
@@ -227,7 +255,9 @@ impl<'a> FollowCore<'a> {
             q_lpf: super::smooth::JointLpf::new(cfg.vision.follow.joint_lpf_hz),
             th: StopThresholds::default(),
             latency,
-            step_budget: 0.8
+            // 系数与执行端同源（`execution.servo_step_budget_ratio`）：两处各写 0.8 时
+            // 改一处漏一处，跟随的关节步长与轨迹执行会悄悄不同口径。
+            step_budget: cfg.execution.servo_step_budget_ratio
                 * crate::public::utils::min_joint_vel_bound()
                 * cfg.execution.global_scale
                 * SERVO_DT,
@@ -241,6 +271,10 @@ impl<'a> FollowCore<'a> {
             last_obs_t: None,
             obs_times: Vec::new(),
             cmd_mismatch_since: None,
+            hold_run: 0,
+            hold_total: 0,
+            last_hold_reason: None,
+            hold_warned: [false; 2],
             tick_prev: None,
             t_begin: Instant::now(),
             max_dur: Duration::from_secs(3600),
@@ -273,6 +307,40 @@ impl<'a> FollowCore<'a> {
         self.last_q
     }
 
+    /// 整轮跟随里"本帧不下发"的累计帧数（收尾日志用）。
+    pub fn hold_total(&self) -> usize {
+        self.hold_total
+    }
+
+    /// 进入一帧 Hold（本帧不下发），并把"连续 Hold"并入停车判据。
+    ///
+    /// 两处 Hold 出口（拟合不出参考、单帧 IK 失败）都走这里，`which` 是它们各自的
+    /// 首次提示下标：原因只在第一次进入时打印一次，8ms 一拍逐帧打印会把日志刷爆。
+    /// 连续帧数满 `HOLD_ABORT_FRAMES` 直接停车 —— 这时目标多半已经越界/被遮挡/不可达，
+    /// 继续 Hold 只是"界面在跟随、机械臂不动"，原先唯一的出口是 3600s 时长上限。
+    fn enter_hold(&mut self, reason: &'static str, which: usize) -> FrameOut {
+        self.hold_run += 1;
+        self.hold_total += 1;
+        self.last_hold_reason = Some(reason);
+        if !self.hold_warned[which] {
+            self.hold_warned[which] = true;
+            println!(
+                "[跟随] 本帧保持不下发（{}）；连续 {} 帧（约 {:.1}s）仍取不到目标就停车",
+                reason,
+                HOLD_ABORT_FRAMES,
+                HOLD_ABORT_FRAMES as f64 * SERVO_DT
+            );
+        }
+        if self.hold_run >= HOLD_ABORT_FRAMES {
+            println!(
+                "[跟随] 连续 {} 帧取不到可用目标（最近一次：{}），停车",
+                self.hold_run,
+                self.last_hold_reason.unwrap_or("未知")
+            );
+            return FrameOut::Stop(StopCause::HoldStuck);
+        }
+        FrameOut::Hold
+    }
 
     /// 推进一帧。`q_act` = 控制器**实测**关节角（rad）；`None` = 拿不到新鲜状态，
     /// 此时"指令差"这条停车判据不做判断（宁可不停，也不误停）。
@@ -322,7 +390,12 @@ impl<'a> FollowCore<'a> {
             Some((iso, _q)) => iso,
             None => match t_eval.and_then(|t| self.refgen.eval_at(t)) {
                 Some((iso, _)) => iso,
-                None => return FrameOut::Hold,
+                None => {
+                    return self.enter_hold(
+                        "拟合不出参考位姿（样本不足或时间跨度为零）",
+                        HOLD_NO_REF,
+                    )
+                }
             },
         };
 
@@ -343,8 +416,11 @@ impl<'a> FollowCore<'a> {
         t_b_f_target_m.translation.vector *= 0.001;
         let q_target = match solver.solve_ik(&t_b_f_target_m, &self.last_q) {
             Ok(q) => q,
-            // IK 失败：保持不动，但不立刻停（可能是单帧噪声）
-            Err(_) => return FrameOut::Hold,
+            // IK 失败：本帧保持不动，但不立刻停（可能是单帧噪声）；
+            // 连续失败由 `enter_hold` 计数，满阈值才停。
+            Err(_) => {
+                return self.enter_hold("单帧 IK 失败（目标超出可达范围）", HOLD_IK)
+            }
         };
         // 4.5) 关节目标一阶低通（因果 EMA）。
         //      PnP 的像素噪声经手眼 + 逐帧 IK 放大成关节抖动，直接下发就是伺服指令抖动
@@ -391,6 +467,13 @@ impl<'a> FollowCore<'a> {
             let fps = self.cfg.vision.camera.fps.max(1) as f64;
             (1.0 - self.obs_times.len() as f64 / fps).clamp(0.0, 1.0)
         };
+        // 工作空间两道阀判的是**当前目标到法兰**的距离（相机视距口径，mm），
+        // 不是"法兰到基座原点"的距离（后者是臂展，两者差一个量级）。
+        // 这里用上一帧指令法兰位姿 `t_b_f_cmd` 把本帧目标 `t_b_p` 换回法兰系：
+        // 得到的就是实时的 `T_f_p`，目标远离/贴近法兰时会跟着变。
+        // 不能用 `f_p_ref`——它只在进入跟随时锁一次，是个常量（目标跑了也不变）。
+        // 上面拟合已经成功，所以距离总是可取；`None` 只留给"没有目标"的情形。
+        let working_dist_mm = (self.t_b_f_cmd.inverse() * t_b_p).translation.vector.norm();
         let st = FollowState {
             now,
             last_obs: self.last_obs_t,
@@ -398,10 +481,7 @@ impl<'a> FollowCore<'a> {
             cmd_mismatch_rad: cmd_err,
             cmd_mismatch_ms,
             limit: rep,
-            // 工作空间两道阀判的是"目标到法兰"的距离（相机视距口径），不是"法兰到基座原点"
-            // 的距离：后者是臂展，两者差一个量级。`f_p_ref` 就是锁定时的 `T_f_p`，取它的
-            // 平移模长即目标在法兰系中的距离。
-            working_dist_mm: Some(self.f_p_ref.translation.vector.norm()),
+            working_dist_mm: Some(working_dist_mm),
             joint_margin_rad: Some(joint_margin(&q_cmd)),
         };
         if let Some(cause) = should_stop(&st, &self.th, &self.limits) {
@@ -409,6 +489,7 @@ impl<'a> FollowCore<'a> {
         }
 
         // 9) 接受这一帧
+        self.hold_run = 0;
         self.last_q = q_cmd;
         self.t_b_f_cmd = t_b_f_target;
         FrameOut::Command(FrameCmd {
@@ -492,11 +573,12 @@ fn exec_follow_servo(robot: &Arc<Mutex<JakaA5>>, rt: FollowRuntime<'_>) -> Resul
     }
     let stats = core.stats(stop, sent, 0);
     println!(
-        "[跟随] 结束：{} 帧 / {:.2}s，观测 {} 帧（缺 {} 帧），最大速度 {:.1}mm/s、{:.1}°/s{}",
+        "[跟随] 结束：{} 帧 / {:.2}s，观测 {} 帧（缺 {} 帧），保持未下发 {} 帧，最大速度 {:.1}mm/s、{:.1}°/s{}",
         stats.frames,
         stats.duration_s,
         stats.obs_consumed,
         stats.obs_missing,
+        core.hold_total(),
         stats.max_v_mm_s,
         stats.max_omega_deg_s,
         match &stats.stop {
@@ -640,7 +722,7 @@ fn exec_follow_cartesian(
         set_cmd(cmd.q_cmd);
         {
             let mut r = robot.lock_ok();
-            if let Err(e) = r.move_to_with_tol(pose_from_mm_deg(&pose6), tol) {
+            if let Err(e) = r.move_to_with_tol(pose_jaka_from_mm_deg(&pose6), tol) {
                 println!(
                     "[跟随-方案2] 下发失败（tol={:.2}mm，第 {} 点）：{:?}",
                     tol, sent, e
@@ -660,11 +742,12 @@ fn exec_follow_cartesian(
     // （None 只可能来自将来新加的 break，按用户中止记，与旧行为一致）。
     let stats = core.stats(stop.or(Some(StopCause::UserAbort)), sent, skipped_still);
     println!(
-        "[跟随-方案2] 结束：{} 帧 / {:.2}s，观测 {} 帧（缺 {} 帧），下发 {} 点（目标静止跳过 {} 帧），最大速度 {:.1}mm/s、{:.1}°/s{}",
+        "[跟随-方案2] 结束：{} 帧 / {:.2}s，观测 {} 帧（缺 {} 帧），保持未下发 {} 帧，下发 {} 点（目标静止跳过 {} 帧），最大速度 {:.1}mm/s、{:.1}°/s{}",
         stats.frames,
         stats.duration_s,
         stats.obs_consumed,
         stats.obs_missing,
+        core.hold_total(),
         stats.sent,
         stats.skipped_still,
         stats.max_v_mm_s,
@@ -767,4 +850,3 @@ mod tests {
         assert!(err_str(&a, &b).contains("1.00mm"));
     }
 }
-

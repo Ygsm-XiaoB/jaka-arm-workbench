@@ -8,11 +8,13 @@
 //! - **米只活在两类地方**：①外部数据源（Orbbec 点云、STL 顶点、JAKA 驱动的 `Vector3`）；
 //!   ②几何/运动内核（`FkSolver`、`KinematicsSolver`、`generate_trajectory`、`Surface` 的
 //!   `params`/求交/距离场、`ToolFrame` 内部）。内核进出一律各换算一次，**不跨越模块边界泄漏**。
-//! - mm → 米的出口只有：`public::utils::pose_from_mm_deg`（下发驱动）、
-//!   `ToolFrame::pose_from_mm_deg`（工具内核）、`KinematicsSolver::solve_ik` 的调用方（各乘 0.001）、
+//! - mm → 米的出口只有：`public::utils::pose_jaka_from_mm_deg`（下发驱动）、
+//!   `ToolFrame::tool_pose_from_mm_deg`（工具内核）、`KinematicsSolver::solve_ik` 的调用方（各乘 0.001）、
 //!   `Surface`/`fit_patch` 的点云入口。
+//! - mm/deg ↔ `Iso` 的唯一换算在本文： [`iso_from_mm_deg`] / [`iso_to_mm_deg`]
+//!   （轨迹文件、配置、日志都用这套口径）。
 //! - 米 → mm 的出口只有：`iso_from_fk`（视觉链路）、`public::utils::fk_mm_deg`（记录写入）、
-//!   `analysis::{cartesian,io}`（出图前统一）、`ToolFrame::pose_to_mm_deg`（工具模块）。
+//!   `analysis::{cartesian,io}`（出图前统一）、`ToolFrame::tool_pose_to_mm_deg`（工具模块）。
 //!   新增出口请先在这里登记，别再写"唯一做这件事的地方"这类会过期的注释。
 //! - 姿态一律四元数 `[qx, qy, qz, qw]`（**x,y,z,w 顺序**，与 nalgebra 的
 //!   `Quaternion::new(w,i,j,k)` 参数顺序相反），落盘/读盘都走 [`pose7_to_iso`] / [`iso_to_pose7`]。
@@ -112,6 +114,36 @@ pub fn iso_to_pose7(iso: &Iso) -> [f64; 7] {
 /// 只用位置 + 四元数拼一个 `Isometry3`（mm）。
 pub fn iso_from_parts(t: [f64; 3], q: na::UnitQuaternion<f64>) -> Iso {
     Iso::from_parts(na::Translation3::from(na::Vector3::new(t[0], t[1], t[2])), q)
+}
+
+/// `[X,Y,Z(mm), RX,RY,RZ(deg)]`（轨迹文件 / 配置 / 日志口径）→ `Iso`（**平移 mm**）。
+///
+/// 全项目"mm + 度"进 `Iso` 的唯一换算：欧拉角按 XYZ 顺序（与驱动的
+/// `libjaka::Pose::Euler` 同序，只是这里不经过驱动类型，见
+/// `public::utils::pose_jaka_from_mm_deg`）。
+pub fn iso_from_mm_deg(v: [f64; 6]) -> Iso {
+    iso_from_parts(
+        [v[0], v[1], v[2]],
+        na::UnitQuaternion::from_euler_angles(
+            v[3].to_radians(),
+            v[4].to_radians(),
+            v[5].to_radians(),
+        ),
+    )
+}
+
+/// `Iso`（**平移 mm**）→ `[X,Y,Z(mm), RX,RY,RZ(deg)]`。
+pub fn iso_to_mm_deg(iso: &Iso) -> [f64; 6] {
+    let (roll, pitch, yaw) = iso.rotation.euler_angles();
+    let t = iso.translation.vector;
+    [
+        t.x,
+        t.y,
+        t.z,
+        roll.to_degrees(),
+        pitch.to_degrees(),
+        yaw.to_degrees(),
+    ]
 }
 
 /// 从 JAKA 驱动给的（`Vector3` **米**，四元数）转成 mm 口径的 `Isometry3`。

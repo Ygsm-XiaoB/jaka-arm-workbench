@@ -1,4 +1,4 @@
-//! `q_cmd` 共享通道（记录线程据此写跟踪误差）与方案 3 跳帧统计。
+//! `q_cmd` 共享通道（记录线程据此写跟踪误差）与方案 3 落后统计。
 //!
 //! 不变量：下发动件在各 `exec_*` 函数里、记录线程拿不到，因此"最后一条下发指令"存在一个
 //! 进程级槽里传递；`q_cmd` 写入失败只能影响 `q_cmd`（停留上一帧），绝不能影响实际关节角。
@@ -39,15 +39,18 @@ pub(crate) fn cmd_sink() -> &'static Arc<Mutex<Option<[f64; 6]>>> {
     CMD_SINK.get_or_init(|| Arc::new(Mutex::new(None)))
 }
 
-/// 方案 3 的跳帧统计，供记录线程写进记录文件。
-/// 内容为 `(skipped_points, total_points)`；其他方案不设置（保持 `None`）。
+/// 方案 3 的落后统计，供记录线程写进记录文件。
+///
+/// 内容为 `(skipped_points, total_points)`：`skipped_points` 是**因落后未逐点下发的点数
+/// （按帧累计）**，不是"跳帧次数"——`servo_max_catchup_points` 默认 1 时一帧最多推进一个点，
+/// 按"一次跨过几个点"计会恒为 0，看不出任何滞后。其他方案不设置（保持 `None`）。
 pub(crate) static SKIP_STATS: OnceLock<Arc<Mutex<Option<(usize, usize)>>>> = OnceLock::new();
 
 pub(crate) fn skip_stats() -> &'static Arc<Mutex<Option<(usize, usize)>>> {
     SKIP_STATS.get_or_init(|| Arc::new(Mutex::new(None)))
 }
 
-/// 每次执行前清场：跳帧统计归零 + 开环标记复位。
+/// 每次执行前清场：落后统计归零 + 开环标记复位。
 /// 注意：`SERVO_OPEN_LOOP` 是原子量，不依赖 `skip_stats` 的锁是否成功。
 pub fn reset_exec_state() {
     if let Ok(mut guard) = skip_stats().lock() {
@@ -58,7 +61,7 @@ pub fn reset_exec_state() {
     CMD_SKIP_COUNT.store(0, Ordering::Relaxed);
 }
 
-/// 记录某次执行的跳帧统计（`skipped` 为因落后被跳过的点数，`total` 为总点数）。
+/// 记录某次执行的落后统计（`skipped` 为因落后未逐点下发的点数累计，`total` 为总点数）。
 pub(crate) fn set_skip_stats(skipped: usize, total: usize) {
     if let Ok(mut guard) = skip_stats().lock() {
         *guard = Some((skipped, total));

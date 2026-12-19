@@ -3,9 +3,14 @@
 //! 红线（改动前先想清楚）：
 //! - **伺服帧只发不收**：帧首只 poll 一次控制器推送的 `state.meas.q`（零 TCP 成本），
 //!   每帧只下发本帧对应的那**一个**点 `joints_only[sent]`，不在帧内等回执；
-//!   退出后由 `servo_session` 统一 drain，再由 [`poll_until_arrived`] 闭环确认到位。
+//!   退出后由 `servo_session` 统一 drain，再由 `poll_until_arrived` 闭环确认到位。
 //! - 时间轴可暂停但不可倒退：滞后超阈值时冻结 `now`（见 `LAG_RELEASE_RATIO`），
 //!   目标序列始终连续；一帧直接跳到最新点会让 `servo_j` 目标阶跃，实机上就是一顿一顿。
+//!
+//! 结构（[`exec_servo_traj`] 只做编排，三段各一个私有函数）：
+//! 1. [`servo_self_check`]：起点偏差与逐帧步长自检，**进入伺服会话之前**完成；
+//! 2. [`run_servo_session`]：进入会话并逐帧下发（闭包状态放在 [`ServoRunCtx`] 里）；
+//! 3. [`servo_finish`]：逐帧诊断落盘、滞后冻结摘要、`q_cmd` 争用与落后统计。
 
 use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
@@ -17,9 +22,9 @@ use robot_behavior::behavior::*;
 use robot_behavior::{ControlWith, RobotException};
 
 use super::super::cmd_channel::{cmd_skip_count, set_cmd, set_skip_stats};
-use super::super::robot_io::{LockExt, poll_until_arrived, read_robot_state};
-use super::super::servo_diag::report_servo_diag;
+use super::super::robot_io::{LockExt, finish_and_wait, read_robot_state};
 use super::super::servo_diag::ServoFrameDiag;
+use super::super::servo_diag::report_servo_diag;
 use super::super::statics::SERVO_OPEN_LOOP;
 use crate::config::{ExecutionConfig, SERVO_DT};
 
@@ -73,7 +78,84 @@ pub(crate) fn apply_servo_filter(robot: &Arc<Mutex<JakaA5>>, cfg: &ExecutionConf
     }
 }
 
-/// 【方案3】：底层伺服透传（8ms 一帧，按轨迹时间戳调度，落后时限幅追赶）
+/// 自检通过后交给调度阶段的量。
+struct ServoPlan {
+    /// 轨迹点数
+    total: usize,
+    /// 末点时间（秒，段内相对时间）
+    t_last: f64,
+    /// 逐帧步长预算（rad），只用于打印
+    budget: f64,
+}
+
+/// 伺服会话的逐帧状态：闭包捕获它并就地累加，会话结束后由 [`servo_finish`] 读取。
+///
+/// 这些量原来散在 `exec_servo_traj` 的 20 多个局部变量里，闭包与收尾代码交错在同一作用域；
+/// 收进结构体后，"哪些量要跨闭包边界"一目了然。
+struct ServoRunCtx {
+    /// 轨迹点数（收尾统计用作分母）
+    total: usize,
+    /// 末点时间（收尾统计用）
+    t_last: f64,
+    /// 已经下发到的最新索引
+    sent: usize,
+    /// **因落后未逐点下发的点数（按帧累计）**：每帧累计 `desired - 本次实际下发到的点`。
+    ///
+    /// 不能按"一帧跨过几个点"统计：`servo_max_catchup_points` 默认 1 时一帧最多推进一个点，
+    /// 那个口径恒为 0，整条统计链（记录文件字段、告警、诊断 CSV）都是死路径。
+    late_frames: usize,
+    /// 时间基准（首次进入闭包时懒初始化，与"实际开始下发"对齐）
+    t_ref: Option<Instant>,
+    /// 逐帧诊断（闭包内只 push，不做任何 IO）
+    diag: Vec<ServoFrameDiag>,
+    /// 上一帧进入闭包的时刻（算帧间隔）
+    prev_tick: Option<Instant>,
+    /// 累计冻结秒数：从墙钟里扣掉，使时间轴"暂停"
+    freeze_offset: f64,
+    /// 冻结帧数
+    frozen_frames: usize,
+    /// 当前连续冻结帧数 / 历史最长连续冻结帧数
+    frozen_run: usize,
+    frozen_run_max: usize,
+    /// 连续冻结超限（判定卡阻/失步）
+    freeze_aborted: bool,
+    /// 连续超过阈值的帧数（去抖用，见 `LAG_TRIGGER_FRAMES`）
+    lag_hits: usize,
+    /// 冻结原因统计：按"触发那一帧的主导原因"归类，只累加不打印
+    frozen_by_lag: usize,
+    frozen_by_ack: usize,
+    /// 首次进入冻结的位置与原因（会话结束后随摘要打印一次）
+    first_freeze_info: Option<String>,
+    /// 段末稳定保持的帧计数（到达终点后重复下发终点的帧数）
+    end_hold: usize,
+}
+
+impl ServoRunCtx {
+    fn new(total: usize, t_last: f64) -> Self {
+        Self {
+            total,
+            t_last,
+            sent: 0,
+            late_frames: 0,
+            t_ref: None,
+            diag: Vec::with_capacity(total.min(200_000) + 16),
+            prev_tick: None,
+            freeze_offset: 0.0,
+            frozen_frames: 0,
+            frozen_run: 0,
+            frozen_run_max: 0,
+            freeze_aborted: false,
+            lag_hits: 0,
+            frozen_by_lag: 0,
+            frozen_by_ack: 0,
+            first_freeze_info: None,
+            end_hold: 0,
+        }
+    }
+}
+
+/// 方案 3 的入口：自检 → 伺服会话 → 收尾统计与到位确认。
+///
 /// 用 `control_with_flow`（观察者机制）替代 `servo_stream`：
 /// `servo_stream` 内部是 libjaka 的纯循环，拿不到 `crate::public::utils::abort_requested()`，
 /// 点下发期间按 Ctrl+C 完全无效，只能等整条轨迹或排空超时。
@@ -93,7 +175,71 @@ pub fn exec_servo_traj(
     // 逐帧诊断 CSV 的落地目录（取自 config.paths.realtime_record_dir）
     record_dir: &str,
 ) -> anyhow::Result<()> {
-    if joints_only.is_empty() { return Err(RobotException::CommandException("传入的轨迹点为空！".to_string()).into()); }
+    // ---- 第一阶段：自检（此时还没有进入伺服会话）----
+    let plan = servo_self_check(robot, joints_only, times, cfg, &sample_sink)?;
+    println!(
+        "[伺服透传模式] 正在按时间戳调度下发轨迹（共 {} 个点，总时长 {:.3}s，步长预算 {:.5} rad）...",
+        plan.total, plan.t_last, plan.budget
+    );
+
+    // ---- 第二阶段：会话与闭包 ----
+    let mut ctx = ServoRunCtx::new(plan.total, plan.t_last);
+    let result = run_servo_session(robot, joints_only, times, cfg, &mut ctx);
+
+    // ---- 第三阶段：收尾统计（诊断落盘 / 冻结摘要 / 落后统计）----
+    servo_finish(&ctx, cfg, record_dir)?;
+
+    match result {
+        Ok(()) => {
+            // 开环执行：退出伺服后再记一个终点样本
+            if let Ok(q) = read_robot_state(robot) {
+                if let Ok(mut g) = sample_sink.lock() {
+                    g.push((Instant::now(), q));
+                }
+            }
+            // 方案 3 每点都实打实下发，没到位即为异常 → strict=true。
+            finish_and_wait(
+                robot,
+                *joints_only.last().unwrap(),
+                cfg,
+                true,
+                "[伺服透传模式]",
+            )?;
+            Ok(())
+        }
+        Err(e) => {
+            // 打印真实帧号、该帧在时间轴上的时刻、以及已下发的目标点数，
+            // 否则失败时看不出断点，只能靠 servo_diag 的行数反推。
+            match ctx.diag.last() {
+                Some(d) => println!(
+                    "[伺服透传模式] 伺服透传在第 {} 帧被打断（t={:.3}ms，已下发 {}/{} 点）！底层错误原因: {:?}",
+                    d.frame, d.t_ms, d.sent, ctx.total, e
+                ),
+                None => println!(
+                    "[伺服透传模式] 伺服透传在首帧之前就被打断（共 {} 点）！底层错误原因: {:?}",
+                    ctx.total, e
+                ),
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 第一阶段：进入伺服会话之前的自检。
+///
+/// 顺序与原来一致：空轨迹/时间戳长度 → 挂滤波 → 起点偏差 → 起点样本 → 逐帧步长预算。
+/// `SERVO_OPEN_LOOP` 不在这里置位：本函数任何一条 `ensure!` 失败都意味着**没有进入伺服会话**，
+/// 记录线程不该把这次执行标成"跑过开环伺服"（该标记在会话首帧才置位，见 [`run_servo_session`]）。
+fn servo_self_check(
+    robot: &Arc<Mutex<JakaA5>>,
+    joints_only: &[[f64; 6]],
+    times: &[f64],
+    cfg: &ExecutionConfig,
+    sample_sink: &Arc<Mutex<Vec<(Instant, [f64; 6])>>>,
+) -> anyhow::Result<ServoPlan> {
+    if joints_only.is_empty() {
+        return Err(RobotException::CommandException("传入的轨迹点为空！".to_string()).into());
+    }
     anyhow::ensure!(
         times.len() == joints_only.len(),
         "[伺服透传模式] 时间戳数量 {} 与轨迹点数 {} 不一致，拒绝执行",
@@ -106,12 +252,8 @@ pub fn exec_servo_traj(
     apply_servo_filter(robot, cfg);
 
     // 执行前自检：起点偏差（替代 servo_stream 里的首帧校验）
-    SERVO_OPEN_LOOP.store(true, Ordering::SeqCst);
     let now = read_robot_state(robot)?;
-    let mut worst_start = 0.0_f64;
-    for k in 0..6 {
-        worst_start = worst_start.max((joints_only[0][k] - now[k]).abs());
-    }
+    let worst_start = crate::public::utils::max_joint_diff(&joints_only[0], &now);
     anyhow::ensure!(
         worst_start <= cfg.servo_tracking_window,
         "[伺服透传模式] 起点与当前实际位置相差 {:.3} rad（阈值 {:.3}），请先运动到起点",
@@ -129,9 +271,7 @@ pub fn exec_servo_traj(
     let budget = cfg.servo_step_budget_ratio * min_vel * cfg.global_scale * SERVO_DT;
     let mut worst_step = 0.0_f64;
     for pair in joints_only.windows(2) {
-        for k in 0..6 {
-            worst_step = worst_step.max((pair[1][k] - pair[0][k]).abs());
-        }
+        worst_step = worst_step.max(crate::public::utils::max_joint_diff(&pair[0], &pair[1]));
     }
     anyhow::ensure!(
         worst_step <= budget * 1.05,
@@ -142,51 +282,34 @@ pub fn exec_servo_traj(
         cfg.global_scale
     );
 
-    println!(
-        "[伺服透传模式] 正在按时间戳调度下发轨迹（共 {} 个点，总时长 {:.3}s，步长预算 {:.5} rad）...",
-        joints_only.len(),
-        times[times.len() - 1],
-        budget
-    );
-
-    // 时间戳调度 + 限幅追赶：
-    // 用轨迹文件里的绝对时间 `t` 调度：
-    //   - 到点（t[k] <= 已用时）才把目标推进到第 k 点；
-    //   - 落后时**每帧最多前进 `servo_max_catchup_points` 个点**，
-    //     而不是一帧直接跳到最新点——后者会让 `servo_j` 的目标出现阶跃，
-    //     控制器加速追上去，下一帧又停住，实机上就是"一顿一顿"的抖动；
-    //   - 还没到下一个点的时刻就重复下发当前点（servo_j 幂等），保持位置。
     let total = joints_only.len();
-    let t_last = times[total - 1];
-    let mut sent = 0usize;      // 已经下发到的最新索引
-    let mut skipped = 0usize;   // 因落后而跳过的点数
+    Ok(ServoPlan {
+        total,
+        t_last: times[total - 1],
+        budget,
+    })
+}
+
+/// 第二阶段：进入伺服会话，逐帧按时间戳调度下发。
+///
+/// 时间戳调度 + 限幅追赶：
+/// 用轨迹文件里的绝对时间 `t` 调度：
+///   - 到点（t[k] <= 已用时）才把目标推进到第 k 点；
+///   - 落后时**每帧最多前进 `servo_max_catchup_points` 个点**，
+///     而不是一帧直接跳到最新点——后者会让 `servo_j` 的目标出现阶跃，
+///     控制器加速追上去，下一帧又停住，实机上就是"一顿一顿"的抖动；
+///   - 还没到下一个点的时刻就重复下发当前点（servo_j 幂等），保持位置。
+fn run_servo_session(
+    robot: &Arc<Mutex<JakaA5>>,
+    joints_only: &[[f64; 6]],
+    times: &[f64],
+    cfg: &ExecutionConfig,
+    ctx: &mut ServoRunCtx,
+) -> anyhow::Result<()> {
+    let total = ctx.total;
+    let t_last = ctx.t_last;
     // 指令落后实机时，指令最多跳帧前进的点数（可配）
     let catchup = cfg.servo_max_catchup_points.max(1);
-    // 时间基准为首次进入闭包时懒初始化；与"实际开始下发"对齐，首帧因此不是确定性的跳帧来源。
-    let mut t_ref: Option<Instant> = None;
-    // 逐帧诊断：闭包内只 push 到预分配 Vec，不做任何 IO；
-    // 整条轨迹结束后统一打印摘要 + 写出一个 `servo_diag_<时间戳>.csv`（见 `report_servo_diag`）。
-    // 这样既能把"首帧跳 / 中途 RTT 抖动 / 系统调度"分开看，又不会把日志变成抖动源。
-    let mut diag: Vec<ServoFrameDiag> = Vec::with_capacity(total.min(200_000) + 16);
-    let mut prev_tick: Option<Instant> = None;
-    // 滞后冻结（允许执行时间延长）的三个状态：
-    // - `freeze_offset`：累计冻结秒数，从墙钟里扣掉，使时间轴"暂停"；
-    // - `frozen_*`：冻结帧数统计（终段打印）；
-    // - `freeze_aborted`：连续冻结超限 → 判定卡阻/失步，由外层统一报错。
-    let mut freeze_offset = 0.0_f64;
-    let mut frozen_frames = 0usize;
-    let mut frozen_run = 0usize;
-    let mut frozen_run_max = 0usize;
-    let mut freeze_aborted = false;
-    // 连续超过阈值的帧数（去抖用，见 `LAG_TRIGGER_FRAMES`）
-    let mut lag_hits = 0usize;
-    // 冻结原因统计：按"触发那一帧的主导原因"归类，只累加不打印（回路内不做 IO）
-    let mut frozen_by_lag = 0usize;
-    let mut frozen_by_ack = 0usize;
-    // 首次进入冻结的位置与原因（会话结束后随摘要打印一次）
-    let mut first_freeze_info: Option<String> = None;
-    // 段末稳定保持的帧计数（到达终点后重复下发终点的帧数）
-    let mut end_hold = 0usize;
     let result = {
         let mut guard = robot.lock_ok();
         <JakaA5 as ControlWith<JointPositionControl<6>>>::control_with_flow(
@@ -198,7 +321,15 @@ pub fn exec_servo_traj(
                 }
                 // 首帧才开始计时（此时 servo_move 握手已经完成）
                 let tick_now = Instant::now();
-                let started = *t_ref.get_or_insert(tick_now);
+                // "开环伺服"标记只在**首帧真的进入回调**时置位：自检失败、会话握手失败、
+                // 首帧就被中止都不会留下"跑过开环伺服"的假标记（记录线程据此写
+                // `servo_open_loop`）。置位后保留到本次执行结束，由 `reset_exec_state`
+                // 在下一次执行前复位——记录文件是**整次执行**的产物，中途清掉会让
+                // "这次跑过方案 3"这条信息丢失。
+                if ctx.t_ref.is_none() {
+                    SERVO_OPEN_LOOP.store(true, Ordering::SeqCst);
+                }
+                let started = *ctx.t_ref.get_or_insert(tick_now);
                 let now_raw = started.elapsed().as_secs_f64();
                 // 滞后冻结：`state.meas.q` 是 10000 推送的最新实际关节角
                 // （libjaka 每帧填，零 TCP 成本）。实际落后当前目标超过阈值时**暂停推进时间轴**，
@@ -209,7 +340,7 @@ pub fn exec_servo_traj(
                 // 冻结后目标序列始终连续，代价是整段耗时变长。
                 let lag_rad = match state.meas.q {
                     Some(q_act) => (0..6)
-                        .map(|k| (joints_only[sent][k] - q_act[k]).abs())
+                        .map(|k| (joints_only[ctx.sent][k] - q_act[k]).abs())
                         .fold(0.0_f64, f64::max),
                     // 状态推送断流（超过 `servo_state_fresh_ms` 没有新包）→ 实际位置未知。
                     // 已经开始下发（`sent > 0`）时按"无限滞后"处理：冻结时间轴、重复下发当前点，
@@ -217,7 +348,7 @@ pub fn exec_servo_traj(
                     // 控制器按关节位置偏差判碰撞（0x983092）会先于 PC 侧冻结动作。
                     // 起步阶段（`sent == 0`）不判断，避免没有推送通道时永远不开始。
                     None => {
-                        if sent > 0 {
+                        if ctx.sent > 0 {
                             f64::INFINITY
                         } else {
                             0.0
@@ -232,87 +363,93 @@ pub fn exec_servo_traj(
                 let ack_backlog = libjaka::servo_ack_backlog();
                 let ack_over = ack_backlog > cfg.servo_ack_backlog_limit;
                 // 带滞回 + 去抖：进入要连续 `LAG_TRIGGER_FRAMES` 帧超阈值，退出要回落到 0.7 倍。
-                let over = if frozen_run > 0 {
+                let over = if ctx.frozen_run > 0 {
                     // 已冻结：只要还超"解除线"就继续保持，避免阈值附近逐帧开关
                     lag_rad > cfg.servo_lag_limit_rad * LAG_RELEASE_RATIO || ack_over
                 } else {
                     if lag_rad > cfg.servo_lag_limit_rad || ack_over {
-                        lag_hits += 1;
+                        ctx.lag_hits += 1;
                     } else {
-                        lag_hits = 0;
+                        ctx.lag_hits = 0;
                     }
-                    lag_hits >= LAG_TRIGGER_FRAMES
+                    ctx.lag_hits >= LAG_TRIGGER_FRAMES
                 };
                 if over {
                     // 原因归类：ACK 积压优先（它比"用陈旧角度算出的 lag"更可信）
                     if ack_over {
-                        frozen_by_ack += 1;
+                        ctx.frozen_by_ack += 1;
                     } else {
-                        frozen_by_lag += 1;
+                        ctx.frozen_by_lag += 1;
                     }
-                    if first_freeze_info.is_none() {
+                    if ctx.first_freeze_info.is_none() {
                         let why = if ack_over {
-                            format!("ACK 积压 {} 帧（阈值 {}）", ack_backlog, cfg.servo_ack_backlog_limit)
+                            format!(
+                                "ACK 积压 {} 帧（阈值 {}）",
+                                ack_backlog, cfg.servo_ack_backlog_limit
+                            )
                         } else if lag_rad.is_finite() {
-                            format!("滞后 {:.1}°（阈值 {:.1}°）", lag_rad.to_degrees(), cfg.servo_lag_limit_rad.to_degrees())
+                            format!(
+                                "滞后 {:.1}°（阈值 {:.1}°）",
+                                lag_rad.to_degrees(),
+                                cfg.servo_lag_limit_rad.to_degrees()
+                            )
                         } else {
                             "推送断流（实际位置未知）".to_string()
                         };
-                        first_freeze_info = Some(format!(
+                        ctx.first_freeze_info = Some(format!(
                             "第 {} 帧（段内 {:.3}s）：{}",
-                            diag.len(),
+                            ctx.diag.len(),
                             now_raw * 1000.0,
                             why
                         ));
                     }
-                    freeze_offset += period.as_secs_f64();
-                    frozen_frames += 1;
-                    frozen_run += 1;
-                    frozen_run_max = frozen_run_max.max(frozen_run);
-                    if frozen_run > cfg.servo_lag_freeze_max_frames {
+                    ctx.freeze_offset += period.as_secs_f64();
+                    ctx.frozen_frames += 1;
+                    ctx.frozen_run += 1;
+                    ctx.frozen_run_max = ctx.frozen_run_max.max(ctx.frozen_run);
+                    if ctx.frozen_run > cfg.servo_lag_freeze_max_frames {
                         // 连续冻结太久：机械臂可能被挡住、或控制器已失步 → 交给外层报错
-                        freeze_aborted = true;
+                        ctx.freeze_aborted = true;
                         return ControlFlow::Break(());
                     }
                 } else {
-                    frozen_run = 0;
+                    ctx.frozen_run = 0;
                 }
                 // 冻结期间 `now` 不增长 → `desired` 不动 → `target == sent` → 重复下发当前点
-                let now = (now_raw - freeze_offset).max(0.0);
-                let frame_idx = diag.len() as u64;
-                let dt_ms = prev_tick
+                let now = (now_raw - ctx.freeze_offset).max(0.0);
+                let frame_idx = ctx.diag.len() as u64;
+                let dt_ms = ctx
+                    .prev_tick
                     .map(|p| tick_now.duration_since(p).as_secs_f64() * 1000.0)
                     .unwrap_or(0.0);
-                prev_tick = Some(tick_now);
+                ctx.prev_tick = Some(tick_now);
                 // 时间轴对应的目标点（可能远超 sent）
-                let mut desired = sent;
+                let mut desired = ctx.sent;
                 while desired + 1 < total && times[desired + 1] <= now {
                     desired += 1;
                 }
                 // 限幅：每帧最多前进 catchup 点，落后时平滑追赶而不是阶跃
-                let target = desired.min(sent + catchup);
-                let mut skipped_this_frame = 0usize;
-                if target > sent {
-                    // 一次跨过多个点就是"跳帧"（正常推进 1 个点不算）
-                    if target - sent > 1 {
-                        skipped_this_frame = target - sent - 1;
-                        skipped += skipped_this_frame;
-                    }
-                    sent = target;
+                let target = desired.min(ctx.sent + catchup);
+                // 本帧"时间轴要求的点"减去"本帧实际下发到的点"= 因落后未逐点下发的点数。
+                // 这个口径在 catchup=1（默认）时也会增长，才看得出真实滞后。
+                let late_this_frame = desired - target;
+                ctx.late_frames += late_this_frame;
+                if target > ctx.sent {
+                    ctx.sent = target;
                 }
                 // 只缓冲，不打印
-                diag.push(ServoFrameDiag {
+                ctx.diag.push(ServoFrameDiag {
                     frame: frame_idx,
                     t_ms: now * 1000.0,
                     dt_ms,
                     desired,
-                    sent,
-                    skipped: skipped_this_frame,
+                    sent: ctx.sent,
+                    skipped: late_this_frame,
                 });
-                let q = joints_only[sent];
+                let q = joints_only[ctx.sent];
                 set_cmd(q); // 记录 q_cmd
                 // 到达最后一个点且时间已到 → 本周期先下发终点，再进入"稳定保持"
-                let at_end = sent == total - 1 && now >= t_last;
+                let at_end = ctx.sent == total - 1 && now >= t_last;
                 // 段末稳定保持：到达终点后**继续重复下发终点** `servo_end_hold_frames`
                 // 帧（默认 25 帧 = 0.2s）再退出伺服。
                 //
@@ -320,8 +457,8 @@ pub fn exec_servo_traj(
                 // 若立刻退伺服，控制器会从"伺服位置保持"切到普通位置保持，叠加段间 2s 停顿，
                 // 段末就表现为抖动/异响。保持 0.2s（默认 25 帧）把切换点推到振动衰减之后。
                 let finished = if at_end {
-                    end_hold += 1;
-                    end_hold > cfg.servo_end_hold_frames
+                    ctx.end_hold += 1;
+                    ctx.end_hold > cfg.servo_end_hold_frames
                 } else {
                     false
                 };
@@ -329,26 +466,34 @@ pub fn exec_servo_traj(
             },
         )
     };
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 第三阶段：收尾统计。顺序与原实现一致（诊断摘要 → 冻结摘要 → 卡阻判定 → 争用 → 落后）。
+fn servo_finish(ctx: &ServoRunCtx, cfg: &ExecutionConfig, record_dir: &str) -> anyhow::Result<()> {
     // 伺服会话已结束：一次性打印逐帧摘要并落盘诊断 CSV
-    report_servo_diag(&diag, total, t_last, record_dir);
+    report_servo_diag(&ctx.diag, ctx.total, ctx.t_last, record_dir);
     // 滞后冻结统计：只在真的冻结过时打印，说明"这轮变慢了多少"
-    if frozen_frames > 0 {
+    if ctx.frozen_frames > 0 {
         println!(
             "[伺服透传模式] 滞后冻结：累计 {} 帧（{:.3}s，最长连续 {} 帧）；\
              计划 {:.3}s，实际执行约 {:.3}s（阈值 {:.3} rad）",
-            frozen_frames,
-            freeze_offset,
-            frozen_run_max,
-            t_last,
-            t_last + freeze_offset,
+            ctx.frozen_frames,
+            ctx.freeze_offset,
+            ctx.frozen_run_max,
+            ctx.t_last,
+            ctx.t_last + ctx.freeze_offset,
             cfg.servo_lag_limit_rad
         );
         println!(
             "               触发原因：滞后超阈值 {} 帧 / ACK 积压 {} 帧（积压阈值 {} 帧）{}",
-            frozen_by_lag,
-            frozen_by_ack,
+            ctx.frozen_by_lag,
+            ctx.frozen_by_ack,
             cfg.servo_ack_backlog_limit,
-            first_freeze_info
+            ctx.first_freeze_info
                 .as_deref()
                 .map(|s| format!("；首次冻结在 {s}"))
                 .unwrap_or_default()
@@ -356,7 +501,7 @@ pub fn exec_servo_traj(
     }
     // 连续冻结超限：机械臂没能跟上目标（卡阻/控制器失步），
     // 主动失败，不再往下走 `poll_until_arrived`（那会把真实原因掩盖成"到位超时"）。
-    if freeze_aborted {
+    if ctx.freeze_aborted {
         return Err(RobotException::CommandException(format!(
             "伺服滞后冻结连续超过 {} 帧（{:.2}s，阈值 {:.3} rad）：机械臂没能跟上目标，判定为卡阻或控制器失步",
             cfg.servo_lag_freeze_max_frames,
@@ -372,63 +517,34 @@ pub fn exec_servo_traj(
         println!(
             "[伺服透传模式] q_cmd 因争用被跳过 {} 帧（共 {} 帧，{:.2}%）；q 记录与轨迹执行不受影响",
             cmd_skips,
-            diag.len(),
-            100.0 * cmd_skips as f64 / (diag.len().max(1)) as f64
+            ctx.diag.len(),
+            100.0 * cmd_skips as f64 / (ctx.diag.len().max(1)) as f64
         );
     } else {
         println!("[伺服透传模式] q_cmd 零争用（set_cmd 的 try_lock 从未跳过）");
     }
-    // 跳帧统计：统计交给记录线程写进记录文件；>20% 单独警告
-    set_skip_stats(skipped, total);
-    if skipped > 0 {
-        let ratio = skipped as f64 / total as f64;
+    // 落后统计：交给记录线程写进记录文件；>20% 单独警告。
+    // 口径是"因落后未逐点下发的点数（按帧累计）"，不是"跳帧次数"——
+    // `servo_max_catchup_points` 默认 1 时后者恒为 0。
+    set_skip_stats(ctx.late_frames, ctx.total);
+    if ctx.late_frames > 0 {
+        let ratio = ctx.late_frames as f64 / ctx.total as f64;
         if ratio > 0.2 {
             println!(
-                "[伺服透传模式] 警告：跳帧比例 {:.1}%（{} / {} 点），实际路径会明显切角；请降低 global_scale、加大抽稀间距（rdp_cartesian_eps_mm）或降低段速，或排查 TCP 周期",
+                "[伺服透传模式] 警告：落后点数占总点数 {:.1}%（{} / {}），实际路径会明显切角；请降低 global_scale、加大抽稀间距（rdp_cartesian_eps_mm）或降低段速，或排查 TCP 周期",
                 ratio * 100.0,
-                skipped,
-                total
+                ctx.late_frames,
+                ctx.total
             );
         } else {
             println!(
-                "[伺服透传模式] 因落后而跳过了 {} 个点（共 {}，{:.1}%），总时长仍按 {:.3}s 执行",
-                skipped,
-                total,
+                "[伺服透传模式] 因落后未逐点下发的点数累计 {}（共 {} 点，{:.1}%），总时长仍按 {:.3}s 执行",
+                ctx.late_frames,
+                ctx.total,
                 ratio * 100.0,
-                t_last
+                ctx.t_last
             );
         }
     }
-
-    match result {
-        Ok(()) => {
-            // 开环执行：退出伺服后再记一个终点样本
-            if let Ok(q) = read_robot_state(robot) {
-                if let Ok(mut g) = sample_sink.lock() {
-                    g.push((Instant::now(), q));
-                }
-            }
-            println!("[伺服透传模式] 等待控制器执行完剩余轨迹...");
-            let final_target = *joints_only.last().unwrap();
-            poll_until_arrived(robot, &final_target, cfg, true)?;
-
-            println!("[伺服透传模式] 轨迹执行完毕。");
-            Ok(())
-        }
-        Err(e) => {
-            // 打印真实帧号、该帧在时间轴上的时刻、以及已下发的目标点数，
-            // 否则失败时看不出断点，只能靠 servo_diag 的行数反推。
-            match diag.last() {
-                Some(d) => println!(
-                    "[伺服透传模式] 伺服透传在第 {} 帧被打断（t={:.3}ms，已下发 {}/{} 点）！底层错误原因: {:?}",
-                    d.frame, d.t_ms, d.sent, total, e
-                ),
-                None => println!(
-                    "[伺服透传模式] 伺服透传在首帧之前就被打断（共 {} 点）！底层错误原因: {:?}",
-                    total, e
-                ),
-            }
-            return Err(e.into());
-        }
-    }
+    Ok(())
 }

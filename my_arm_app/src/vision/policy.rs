@@ -12,6 +12,10 @@
 //! 4. 目标超限持续 > 300ms
 //! 5. 越出工作空间 / 小于最小工作距
 //! 6. 关节接近限位
+//!
+//! 另有一条不在这六条里、由 `FollowCore::step` 自己数的：**连续 Hold 卡死**
+//! （`StopCause::HoldStuck`）—— 目标一直拟合不出参考或解不出 IK 时，机械臂不动而
+//! 界面仍显示跟随中，上面六条一条都不会响。
 
 use std::time::{Duration, Instant};
 use nalgebra as na;
@@ -194,6 +198,8 @@ impl MotionMonitor {
 pub enum StopCause {
     VisionLost,
     FrameDrop,
+    /// 连续多帧都算不出可用目标（拟合无参考 / IK 失败），机械臂一直保持不动
+    HoldStuck,
     CmdMismatch,
     Overspeed,
     Workspace,
@@ -209,6 +215,7 @@ impl StopCause {
         match self {
             StopCause::VisionLost => "视觉中断",
             StopCause::FrameDrop => "丢帧过多",
+            StopCause::HoldStuck => "连续无可用目标（保持不动的帧数超限）",
             StopCause::CmdMismatch => "指令与实测差超限",
             StopCause::Overspeed => "速度/加速度越限",
             StopCause::Workspace => "越出工作空间",
@@ -233,7 +240,7 @@ pub struct FollowState {
     pub cmd_mismatch_ms: u64,
     /// 限幅报告
     pub limit: LimitReport,
-    /// 目标到法兰的工作距离（mm，`None` = 未知）
+    /// **实时**目标到法兰的工作距离（mm，`None` = 未知）。阈值为 0 表示不启用该阀。
     pub working_dist_mm: Option<f64>,
     /// 关节到限位的最小裕度（rad，`None` = 未知）
     pub joint_margin_rad: Option<f64>,
@@ -292,7 +299,8 @@ pub fn should_stop(
     if st.limit.level == LimitLevel::Over && st.limit.over_ms >= th.over_ms {
         return Some(StopCause::Overspeed);
     }
-    // 5. 工作空间
+    // 5. 工作空间：`dist_min_mm` / `dist_max_mm` 为 0 表示该阀不启用（默认配置就是 0，
+    //    即"不检查"）；距离是**实时**目标到法兰的距离（见 `FollowState::working_dist_mm`）。
     if let Some(d) = st.working_dist_mm {
         if limits.dist_min_mm > 0.0 && d < limits.dist_min_mm {
             return Some(StopCause::Workspace);

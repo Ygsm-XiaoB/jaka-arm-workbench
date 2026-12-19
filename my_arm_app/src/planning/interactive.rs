@@ -287,7 +287,6 @@ pub fn run(_cfg: &crate::config::AppConfig) -> anyhow::Result<()> {
             &mut solver,
             &fcfg,
             part.merged,
-            false,
             TimeLaw::JointArc { v_cap: None },
         )?;
         segments.push(seg);
@@ -436,7 +435,7 @@ pub fn plan_joint(
 
     let end_joint = if use_cartesian {
         let start_tool = tool.to_tool(&crate::public::geom::IsoM(*start_pose));
-        let start_tool_mm_deg = crate::tool::ToolFrame::pose_to_mm_deg(&start_tool);
+        let start_tool_mm_deg = crate::tool::ToolFrame::tool_pose_to_mm_deg(&start_tool);
         println!(
             "位姿输入口径：{}",
             if tool.is_identity() {
@@ -456,7 +455,7 @@ pub fn plan_joint(
             Eof::Fallback,
         )?;
         let target_pose_mm_deg = [xyz[0], xyz[1], xyz[2], rpy[0], rpy[1], rpy[2]];
-        let target_tool = crate::tool::ToolFrame::pose_from_mm_deg(target_pose_mm_deg);
+        let target_tool = crate::tool::ToolFrame::tool_pose_from_mm_deg(target_pose_mm_deg);
         let target_flange = tool.to_flange(&target_tool);
         println!(
             "目标位姿（{}）: X={:.3} Y={:.3} Z={:.3}mm, R={:.3}° P={:.3}° Y={:.3}°",
@@ -965,15 +964,12 @@ impl<'a> FinalizeCfg<'a> {
 /// `seam_spans` 接缝在 `raw` 中的下标区间、`seam_records` 对应的接缝记录、
 /// `fcfg` 定稿用的配置快照。
 ///
-/// 处理顺序：RDP 抽稀（出 `keys`）→ 时间律（[`TimeLaw`]；`skip_resample=true` 时保留调用方
-/// 给的等时间参数化）→ 非拼接产物做低通滤波并把首末点回填成原始点
+/// 处理顺序：RDP 抽稀（出 `keys`）→ 时间律（[`TimeLaw`] 的全局速度重采样）
+/// → 非拼接产物做低通滤波并把首末点回填成原始点
 /// → 速度 / 加速度 / 单步预算校验 → 设计曲线偏差统计 → 段级 automode
 /// → 接缝下标按点数比例换算成 `points` 帧号。任一步校验失败即 `Err`（拒绝写出）。
 /// `skip_filter=true` 是**拼接产物专用**：
 /// 接缝已经用关节空间圆角处理过，再叠一次滑动平均会二次削角、把接缝磨得比设计的更平。
-/// `skip_resample=true` 是**自己已经定了时间律的段专用**（工序的进给段）：
-/// 进给速度由工序文件的 `feed_v_mm_s` 决定、是匀速，交给限位 S 曲线重采样会把它整段提速，
-/// 所以这类段只做抽稀/滤波/校验/automode，不重定时。
 #[allow(clippy::too_many_arguments)]
 pub fn finalize(
     raw: &[[f64; 6]],
@@ -987,7 +983,6 @@ pub fn finalize(
     solver: &mut KinematicsSolver,
     fcfg: &FinalizeCfg,
     skip_filter: bool,
-    skip_resample: bool,
     // 本段的时间律：`JointArc` = 关节弧长 S 曲线（过渡段）；`CartArc` = 末端等速（工艺段）
     law: TimeLaw,
 ) -> anyhow::Result<SegmentOut> {
@@ -1006,29 +1001,20 @@ pub fn finalize(
     )?;
 
     // 段时长口径：`points` 一帧一个 `dt`，共 `len` 帧，所以时长 = `len × dt`
-    // （与 `points[last].t + dt` 一致，`skip_resample` 两种分支必须同口径）。
-    let (mut final_traj, duration) = if skip_resample {
-        println!(
-            "[匀速段] 保留调用方的等时间参数化（{} 点，{:.3}s），不做全局速度重采样",
-            raw.len(),
-            raw.len() as f64 * fcfg.dt
-        );
-        (raw.to_vec(), raw.len() as f64 * fcfg.dt)
-    } else {
-        global_velocity_smooth_resample(
-            solver,
-            fcfg.tool,
-            raw,
-            law,
-            fcfg.dt,
-            fcfg.scale,
-            fcfg.step_budget,
-            fcfg.jerk_bound,
-            fcfg.cart_v_limit_mm_s,
-            fcfg.cart_a_mm_s2,
-            fcfg.cart_j_mm_s3,
-        )
-    };
+    // （与 `points[last].t + dt` 一致）。
+    let (mut final_traj, duration) = global_velocity_smooth_resample(
+        solver,
+        fcfg.tool,
+        raw,
+        law,
+        fcfg.dt,
+        fcfg.scale,
+        fcfg.step_budget,
+        fcfg.jerk_bound,
+        fcfg.cart_v_limit_mm_s,
+        fcfg.cart_a_mm_s2,
+        fcfg.cart_j_mm_s3,
+    );
 
     if skip_filter {
         println!("[拼接产物] 跳过低通滤波（接缝已做关节空间圆角，避免二次削角）");

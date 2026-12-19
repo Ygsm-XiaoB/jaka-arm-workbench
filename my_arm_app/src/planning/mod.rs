@@ -62,7 +62,7 @@ pub use kinematics::KinematicsSolver;
 pub use op::run_op;
 pub use segment::{execute_segments, ExecCtx, SegmentPlan, SeamPolicy};
 pub use limits::{
-    SafetyReport, calculate_step_budget, check_joint_limits_and_singularity, check_step_accel,
+    SafetyReport, calculate_step_budget, check_step_accel,
     check_step_velocity, inspect_joint_limits_and_singularity, pose_curve_error,
     report_step_accel,
 };

@@ -25,8 +25,14 @@ use super::{Iso, iso_from_trans_rotvec, iso_to_trans_rotvec};
 pub struct RefGen {
     /// 参与拟合的样本数（含两端），至少 4
     window: usize,
-    /// 评估点相对最新样本回退的时间（用延迟换平滑）
-    delay: std::time::Duration,
+    /// 评估点相对最新样本回退的**帧数**（用延迟换平滑）
+    delay_frames: usize,
+    /// 相机实际帧间隔（由 `camera.fps` 折算）。
+    ///
+    /// 回退量必须是"帧数 × 真实帧间隔"：写死 33ms（=30fps）时，`fps` 配成 60 会让回退
+    /// 只有一半、评估点落到窗口右端变成外推；配成 15 则回退过头，评估点跑到旧样本上。
+    /// `FollowCore.latency` 直接由 `delay()` 叠加，所以这里错了整条延迟补偿都错。
+    frame_dt: std::time::Duration,
     hist: VecDeque<(Instant, Iso)>,
 }
 
@@ -39,25 +45,30 @@ pub struct FitQuality {
 }
 
 impl RefGen {
-    pub fn new(window: usize, delay_frames: usize, frame_interval_ms: u64) -> Self {
+    pub fn new(window: usize, delay_frames: usize, frame_dt: std::time::Duration) -> Self {
         let window = window.clamp(4, 8);
         Self {
             window,
-            delay: std::time::Duration::from_millis(
-                (delay_frames as u64).saturating_mul(frame_interval_ms.max(1)),
-            ),
+            delay_frames,
+            frame_dt,
             hist: VecDeque::with_capacity(window + 1),
         }
     }
 
-    /// 由 `vision.refgen` 配置构造。`fit_order` 目前只支持 3（三次）。
-    pub fn from_config(cfg: &crate::config::VisionRefgenConfig) -> anyhow::Result<Self> {
+    /// 由 `vision.refgen` 配置 + 相机帧率构造。`fit_order` 目前只支持 3（三次）。
+    ///
+    /// `fps` 来自 `vision.camera.fps`：回退量按真实帧间隔折算，不再假设 30fps。
+    pub fn from_config(
+        cfg: &crate::config::VisionRefgenConfig,
+        fps: u32,
+    ) -> anyhow::Result<Self> {
         ensure!(
             cfg.poly_order == 3,
             "vision.refgen.poly_order 只支持 3（当前 {}）",
             cfg.poly_order
         );
-        Ok(Self::new(cfg.fit_window, cfg.fit_delay_frames, 33))
+        let frame_dt = std::time::Duration::from_secs_f64(1.0 / (fps.max(1) as f64));
+        Ok(Self::new(cfg.fit_window, cfg.fit_delay_frames, frame_dt))
     }
 
     /// 评估点相对最新样本的回退量（"用延迟换平滑"）。
@@ -65,7 +76,9 @@ impl RefGen {
     /// `FollowCore` 把它叠加在 `camera.latency_const_ms` 上作为 `t_target` 的回退：
     /// 常数延迟把评估点从"窗口外推"移回"窗口内插"，抖动就不会被三次多项式外推放大。
     pub fn delay(&self) -> std::time::Duration {
-        self.delay
+        // `Duration * u32`：`fit_delay_frames` 实际只有个位数，饱和处理只是防御
+        let frames = self.delay_frames.min(u32::MAX as usize) as u32;
+        self.frame_dt.saturating_mul(frames)
     }
 
     pub fn push(&mut self, t: Instant, iso: Iso) {        // 时间必须单调：视觉线程可能因为重连回退，回退的样本直接丢
@@ -83,7 +96,7 @@ impl RefGen {
     /// 当前应该在什么时候求值（最新样本时刻 − delay）。
     pub fn eval_time(&self) -> Option<Instant> {
         let (t_last, _) = self.hist.back()?;
-        t_last.checked_sub(self.delay)
+        t_last.checked_sub(self.delay())
     }
 
     pub fn len(&self) -> usize {
@@ -217,7 +230,7 @@ mod tests {
 
     #[test]
     fn fit_follows_linear_motion() {
-        let mut g = RefGen::new(4, 2, 33);
+        let mut g = RefGen::new(4, 2, Duration::from_millis(33));
         let t0 = Instant::now();
         for k in 0..6 {
             // 每帧 33ms，横向 50mm/s

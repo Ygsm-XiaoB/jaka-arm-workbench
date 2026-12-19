@@ -341,6 +341,8 @@ pub fn run_op(cfg: &crate::config::AppConfig) -> Result<()> {
 
 /// 展开上下文（借用打包）。
 struct ExpandCtx<'a> {
+    /// 工序文件（逐 op 查 `points[]`、取 `defaults` 都从这里来）
+    file: &'a ProcessFile,
     /// 基准面 `p` 系 → 基座（米）
     t_b_p: na::Isometry3<f64>,
     surface: &'a Surface,
@@ -349,10 +351,25 @@ struct ExpandCtx<'a> {
     defaults: &'a TargetDefaults,
     budget: f64,
     step_m: f64,
+    /// 工序终点（`home` 与末尾自动回位都回这里）
+    q_start: [f64; 6],
     gate: GateCfg,
 }
 
+/// 展开过程中的可变状态：段序列、当前关节角、上一段是不是抬起段。
+///
+/// 与 [`ExpandCtx`] 分开的理由：这些量**逐 op 变化**，`ctx` 是整条工序都不变的环境，
+/// 拆开后每个 `expand_<op>` 只需要 `(&mut ExpandCtx, &mut ExpandState, step, tag)`。
+struct ExpandState {
+    plans: Vec<SegmentPlan>,
+    q_prev: [f64; 6],
+    last_was_lift: bool,
+}
+
 /// 把 `steps[]` 展开成待执行的段序列。
+///
+/// 这里只保留循环、`match` 分派与公共前置（字段校验、`home` 必须是最后一步、末尾自动回位）；
+/// 每种 op 展开成哪几段在各自的 `expand_<op>` 里。
 ///
 /// 首段与末段默认 `joint`（初始到位 / 回位），中间全部 `free_pose`（笛卡尔）。
 /// `t_b_p` 是**基准面 `p` 系 → 基座**：点位几何与面法向都在 `p` 系，只在这里乘一次。
@@ -369,6 +386,7 @@ fn expand(
     gate: &GateCfg,
 ) -> Result<Vec<SegmentPlan>> {
     let mut ctx = ExpandCtx {
+        file,
         t_b_p: *t_b_p,
         surface,
         tool,
@@ -376,12 +394,15 @@ fn expand(
         defaults: &file.defaults,
         budget,
         step_m,
+        q_start,
         gate: gate.clone(),
     };
-    let mut q_prev = q_start;
-    let mut plans: Vec<SegmentPlan> = Vec::new();
-    // 上一段是不是"抬起段"：是的话下一段过渡可以拼接到它末尾
-    let mut last_was_lift = false;
+    let mut st = ExpandState {
+        plans: Vec::new(),
+        q_prev: q_start,
+        // 上一段是不是"抬起段"：是的话下一段过渡可以拼接到它末尾
+        last_was_lift: false,
+    };
     // 已经结束过（home 之后不再自动追加回位）
     let mut ended = false;
 
@@ -401,511 +422,15 @@ fn expand(
         validate_step_fields(step)?;
         let tag = format!("op {}（{}）", idx + 1, step.op);
         match step.op.as_str() {
-            "approach" => {
-                let p = lookup_point(file, step.point.as_deref())?;
-                let depth = step.depth_mm.unwrap_or(0.0);
-                ensure!(depth >= 0.0, "{tag}：depth_mm={depth} 不能为负（压入量请给正数）");
-                let approach_mm = step.approach_mm.unwrap_or(ctx.defaults.approach_mm);
-                let feed_v = step
-                    .feed_v_mm_s
-                    .unwrap_or(ctx.defaults.feed_v_mm_s)
-                    .max(1e-6);
-                let lift = step.lift_mm.unwrap_or(ctx.defaults.lift_mm).max(0.0);
-                let (p_work, n_p, rot_p) = point_geometry(p, ctx.surface)?;
-                // 进给方向：默认沿 −n（工作面法向向内）
-                let feed_dir = dir_from_opt(step.feed_dir, -n_p, &tag)?;
-                ensure!(
-                    feed_dir.dot(&n_p) < -0.999,
-                    "{tag}：feed_dir 与法向不共线（夹角 {:.1}°）。当前只支持沿法向进给\
-                     （斜进给需要额外的刀轴投影，未实现）",
-                    feed_dir.dot(&n_p).clamp(-1.0, 1.0).acos().to_degrees()
-                );
-                let approach_dir = dir_from_opt(step.approach_dir, -feed_dir, &tag)?;
-                let p_above = p_work + approach_dir * (approach_mm / 1000.0);
-                // 射线 ∩ 深度面：(p_above + s·feed_dir − p_work)·n = −depth
-                let denom = feed_dir.dot(&n_p);
-                let s = (-(depth / 1000.0) - (p_above - p_work).dot(&n_p)) / denom;
-                ensure!(
-                    s > 1e-6,
-                    "{tag}：进给射线与深度面没有正向交点（depth={depth}mm，approach={approach_mm}mm）"
-                );
-                let p_fed = p_above + feed_dir * s;
-                println!(
-                    "{tag}：u={:.1} v={:.1} 面高={:.2}mm n=[{:.2},{:.2},{:.2}] depth={:.2}mm 行程={:.2}mm",
-                    p.u_mm,
-                    p.v_mm,
-                    p_work.z * 1000.0,
-                    n_p.x,
-                    n_p.y,
-                    n_p.z,
-                    depth,
-                    s * 1000.0
-                );
-
-                // ① 过渡到上方（首段 joint，其余笛卡尔直线 + 安全门）
-                let above_pose = ctx.flange_pose(p_above, rot_p);
-                let dwell_above = step.dwell_above_s.unwrap_or(ctx.defaults.settle_s);
-                let mut plan = ctx.transit_plan(q_prev, above_pose, &format!("{tag} 过渡到上方"))?;
-                plan.link = if last_was_lift && !plans.is_empty() {
-                    super::interactive::Link::Merge
-                } else {
-                    super::interactive::Link::Separate
-                };
-                plan.wait = Some(dwell_above);
-                q_prev = last_q(&plan)?;
-                plans.push(plan);
-                last_was_lift = false;
-
-                // ② 进给（笛卡尔等速）
-                let fed_pose = ctx.flange_pose(p_fed, rot_p);
-                let poses = straight_poses(&above_pose, &fed_pose, ctx.step_m);
-                let raw = ctx.ik(&poses, q_prev, &format!("{tag} 进给"))?;
-                let dwell_feed = step.dwell_feed_s.unwrap_or(ctx.defaults.settle_s);
-                q_prev = *raw.last().unwrap();
-                plans.push(SegmentPlan {
-                    raw,
-                    design: Some(poses),
-                    modes: vec!["free_pose".to_string()],
-                    time_law: TimeLaw::CartArc { v_mm_s: feed_v },
-                    link: super::interactive::Link::Separate,
-                    wait: Some(dwell_feed),
-                    label: format!("{tag} 进给（{feed_v:.1} mm/s，depth {depth:.2} mm）"),
-                });
-
-                // ③ 抬起（0 = 不抬）
-                if lift > 1e-9 {
-                    let up = p_fed + n_p * (lift / 1000.0);
-                    let up_pose = ctx.flange_pose(up, rot_p);
-                    let poses = straight_poses(&fed_pose, &up_pose, ctx.step_m);
-                    let raw = ctx.ik(&poses, q_prev, &format!("{tag} 抬起"))?;
-                    q_prev = *raw.last().unwrap();
-                    plans.push(SegmentPlan {
-                        raw,
-                        design: Some(poses),
-                        modes: vec!["free_pose".to_string()],
-                        time_law: TimeLaw::JointArc { v_cap: None },
-                        link: super::interactive::Link::Separate,
-                        wait: None,
-                        label: format!("{tag} 抬起 {lift:.1} mm"),
-                    });
-                    last_was_lift = true;
-                }
-            }
-            "sweep" => {
-                let p = lookup_point(file, step.point.as_deref())?;
-                let height = step.height_mm.unwrap_or(0.0);
-                let v = step.v_mm_s.unwrap_or(ctx.defaults.v_mm_s).max(1e-6);
-                let lift = step.lift_mm.unwrap_or(0.0).max(0.0);
-                let (p_work, n_p, rot_p) = point_geometry(p, ctx.surface)?;
-                let p_to = p_work + n_p * (height / 1000.0);
-                let to_pose = ctx.flange_pose(p_to, rot_p);
-                let n_b = ctx.to_b_dir(&n_p);
-
-                // 扫掠 = 在 `height_mm` 高度上沿工作面走过去：
-                //   ① 从当前位置沿法向竖直调整到 `height_mm`（起点已在该高度时省）
-                //   ② 在 `height_mm` 高度平移到本点（扫掠本体，等速）
-                //   ③ 抬起（`lift_mm > 0`）
-                //
-                // ①② 都是**纯直线、不走安全门**：扫掠是工艺动作，"按 height_mm 走"就是它的语义，
-                // 安全门把贴面路径改成"先抬到 clear 再落下"会直接违背这个语义。要防撞就给够
-                // `height_mm`，或先插 `retract` 抬刀。
-                let from = ctx.solver.solve_fk(&q_prev)?;
-                let h_start = ctx.gate.s_of(&from.translation.vector);
-                if (height - h_start).abs() > 1e-6 {
-                    let p_adj = from.translation.vector + n_b * ((height - h_start) / 1000.0);
-                    let adj_pose =
-                        na::Isometry3::from_parts(na::Translation3::from(p_adj), from.rotation);
-                    let poses = straight_poses(&from, &adj_pose, ctx.step_m);
-                    let raw = ctx.ik(&poses, q_prev, &format!("{tag} 竖直调到 {height:.1} mm"))?;
-                    q_prev = *raw.last().unwrap();
-                    plans.push(SegmentPlan {
-                        raw,
-                        design: Some(poses),
-                        modes: vec!["free_pose".to_string()],
-                        time_law: TimeLaw::JointArc { v_cap: None },
-                        link: if last_was_lift && !plans.is_empty() {
-                            super::interactive::Link::Merge
-                        } else {
-                            super::interactive::Link::Separate
-                        },
-                        wait: None,
-                        label: format!("{tag} 竖直调整到 {height:.1} mm"),
-                    });
-                }
-
-                // ② 扫掠本体：**贴面等距路径**（始终停在 `height_mm` 高度上）
-                //
-                // 起点取"当前工具尖在面上的 `(u,v)`"，终点是本点的 `(u,v)`；逐点用面模型
-                // 求点与法向，所以曲面不会走弦、工具 +Z 始终跟着法向。平面时它与直线**逐位一致**
-                // （法向恒定、参数域直线就是直线）。
-                let base = ctx.solver.solve_fk(&q_prev)?;
-                let base_p = ctx
-                    .t_b_p
-                    .inverse_transform_point(&na::Point3::from(base.translation.vector))
-                    .coords;
-                let poses = match ctx.surface.nearest_uv(&base_p) {
-                    Some(a) if (a.0 - p.u_mm).abs() + (a.1 - p.v_mm).abs() > 1e-6 => {
-                        let seg = ctx.surface.path_with_normals(
-                            a,
-                            (p.u_mm, p.v_mm),
-                            height,
-                            ctx.step_m * 1000.0,
-                        )?;
-                        seg.iter()
-                            .map(|(pt, n)| {
-                                ctx.flange_pose(
-                                    *pt,
-                                    Surface::orientation(n, p.yaw_deg, p.axis_vec().as_ref()),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    }
-                    // 当前点不在任何面片域内（或已经在目标点）：退回直线，由安全门把关
-                    _ => straight_poses(&base, &to_pose, ctx.step_m),
-                };
-                let raw = ctx.ik(&poses, q_prev, &format!("{tag} 扫掠"))?;
-                q_prev = *raw.last().unwrap();
-                plans.push(SegmentPlan {
-                    raw,
-                    design: Some(poses),
-                    modes: vec!["free_pose".to_string()],
-                    time_law: TimeLaw::CartArc { v_mm_s: v },
-                    link: super::interactive::Link::Separate,
-                    wait: Some(step.dwell_end_s.unwrap_or(ctx.defaults.settle_s)),
-                    label: format!("{tag} 扫掠（贴面 {height:.1} mm，{v:.1} mm/s）"),
-                });
-                last_was_lift = false;
-                if lift > 1e-9 {
-                    let up_pose = ctx.flange_pose(p_to + n_p * (lift / 1000.0), rot_p);
-                    let poses = straight_poses(&to_pose, &up_pose, ctx.step_m);
-                    let raw = ctx.ik(&poses, q_prev, &format!("{tag} 抬起"))?;
-                    q_prev = *raw.last().unwrap();
-                    plans.push(SegmentPlan {
-                        raw,
-                        design: Some(poses),
-                        modes: vec!["free_pose".to_string()],
-                        time_law: TimeLaw::JointArc { v_cap: None },
-                        link: super::interactive::Link::Separate,
-                        wait: None,
-                        label: format!("{tag} 抬起 {lift:.1} mm"),
-                    });
-                    last_was_lift = true;
-                }
-            }
-            "retract" => {
-                let p = lookup_point(file, step.point.as_deref())?;
-                let height = step.height_mm.unwrap_or(ctx.defaults.lift_mm);
-                let (p_work, n_p, rot_p) = point_geometry(p, ctx.surface)?;
-                let to_pose = ctx.flange_pose(p_work + n_p * (height / 1000.0), rot_p);
-                let mut plan = ctx.transit_plan(q_prev, to_pose, &format!("{tag} 抬刀"))?;
-                plan.link = if last_was_lift && !plans.is_empty() {
-                    super::interactive::Link::Merge
-                } else {
-                    super::interactive::Link::Separate
-                };
-                q_prev = last_q(&plan)?;
-                plans.push(plan);
-                last_was_lift = true;
-            }
-            "arc" => {
-                let p = lookup_point(file, step.point.as_deref())?;
-                let radius = step
-                    .radius_mm
-                    .context(format!("{tag}：arc 需要 radius_mm"))?;
-                let angle = step.angle_deg.unwrap_or(360.0);
-                let v = step.v_mm_s.unwrap_or(ctx.defaults.v_mm_s).max(1e-6);
-                let lift = step.lift_mm.unwrap_or(0.0).max(0.0);
-                let (p_work, n_p, rot_p) = point_geometry(p, ctx.surface)?;
-                let r = radius.abs() / 1000.0;
-                ensure!(r > 1e-9, "{tag}：arc 的 radius_mm 不能为 0");
-                // 基座系：圆心 = 工作面点，轴 = 局部法向
-                let c_b = ctx.to_b(&p_work);
-                let n_b = ctx.to_b_dir(&n_p);
-                let rot_b = ctx.t_b_p.rotation * rot_p;
-                let (u_b, v_b) = plane_basis(&n_b)?;
-                let s_b = c_b + u_b * r;
-                // ① 过渡到圆上起点（否则段首帧与上一段末点有跳变）
-                let start_pose = ctx.flange_pose_b(s_b, rot_b);
-                ctx.push_transit(&mut plans, &mut q_prev, start_pose, &format!("{tag} 过渡到圆起点"))?;
-                // ② 圆周：三点定弧（起点 / 半程点 / 终点），端点严格落在圆上，
-                //    与手工模式共用同一条"方程 → 自适应弧长采样 → IK"管线
-                let th = angle.to_radians();
-                let mid_b = c_b + u_b * (r * (th * 0.5).cos()) + v_b * (r * (th * 0.5).sin());
-                let end_b = c_b + u_b * (r * th.cos()) + v_b * (r * th.sin());
-                let pos = super::trajectory_lib::arc3_fn(s_b, mid_b, end_b)?;
-                ctx.push_equation(
-                    &mut plans,
-                    &mut q_prev,
-                    pos,
-                    rot_b,
-                    v,
-                    Some(step.dwell_end_s.unwrap_or(ctx.defaults.settle_s)),
-                    format!("{tag} 圆周 R={radius:.1}mm {angle:.0}°"),
-                )?;
-                last_was_lift = false;
-                if lift > 1e-9 {
-                    let end_pose = *plans
-                        .last()
-                        .and_then(|p| p.design.as_ref())
-                        .and_then(|d| d.last())
-                        .context(format!("{tag}：圆周段没有设计位姿"))?;
-                    let up_pose = na::Isometry3::from_parts(
-                        na::Translation3::from(
-                            end_pose.translation.vector + n_b * (lift / 1000.0),
-                        ),
-                        end_pose.rotation,
-                    );
-                    let poses = straight_poses(&end_pose, &up_pose, ctx.step_m);
-                    let raw = ctx.ik(&poses, q_prev, &format!("{tag} 抬起"))?;
-                    q_prev = *raw.last().unwrap();
-                    plans.push(SegmentPlan {
-                        raw,
-                        design: Some(poses),
-                        modes: vec!["free_pose".to_string()],
-                        time_law: TimeLaw::JointArc { v_cap: None },
-                        link: super::interactive::Link::Separate,
-                        wait: None,
-                        label: format!("{tag} 抬起 {lift:.1} mm"),
-                    });
-                    last_was_lift = true;
-                }
-            }
-            "helix" => {
-                let p = lookup_point(file, step.point.as_deref())?;
-                let radius = step.radius_mm.context(format!("{tag}：helix 需要 radius_mm"))?;
-                let pitch = step.pitch_mm.context(format!("{tag}：helix 需要 pitch_mm"))?;
-                let turns = step.turns.unwrap_or(1.0);
-                let v = step.v_mm_s.unwrap_or(ctx.defaults.v_mm_s).max(1e-6);
-                let lift = step.lift_mm.unwrap_or(0.0).max(0.0);
-                let (p_work, n_p, rot_p) = point_geometry(p, ctx.surface)?;
-                let r = radius.abs() / 1000.0;
-                ensure!(r > 1e-9, "{tag}：helix 的 radius_mm 不能为 0");
-                ensure!(turns.abs() > 1e-9, "{tag}：helix 的 turns 不能为 0");
-                // 基座系：圆心 = 工作面点，轴 = 局部法向（螺旋沿法向钻进/退出）
-                let c_b = ctx.to_b(&p_work);
-                let n_b = ctx.to_b_dir(&n_p);
-                let rot_b = ctx.t_b_p.rotation * rot_p;
-                let (u_b, _v_b) = plane_basis(&n_b)?;
-                let s_b = c_b + u_b * r;
-                // ① 过渡到螺旋起点
-                let start_pose = ctx.flange_pose_b(s_b, rot_b);
-                ctx.push_transit(&mut plans, &mut q_prev, start_pose, &format!("{tag} 过渡到螺旋起点"))?;
-                // ② 螺旋：`helix_fn` 方程闭包 + 自适应弧长采样（与 arc/line 同一条管线）
-                let pos = super::trajectory_lib::helix_fn(
-                    s_b,
-                    n_b,
-                    c_b - s_b,
-                    r,
-                    pitch / 1000.0,
-                    turns,
-                )?;
-                ctx.push_equation(
-                    &mut plans,
-                    &mut q_prev,
-                    pos,
-                    rot_b,
-                    v,
-                    Some(step.dwell_end_s.unwrap_or(ctx.defaults.settle_s)),
-                    format!(
-                        "{tag} 螺旋 R={radius:.1} pitch={pitch:.1} turns={turns:.2}（轴向 {:.1}mm）",
-                        pitch * turns
-                    ),
-                )?;
-                last_was_lift = false;
-                if lift > 1e-9 {
-                    let end_pose = *plans
-                        .last()
-                        .and_then(|p| p.design.as_ref())
-                        .and_then(|d| d.last())
-                        .context(format!("{tag}：螺旋段没有设计位姿"))?;
-                    let up_pose = na::Isometry3::from_parts(
-                        na::Translation3::from(
-                            end_pose.translation.vector + n_b * (lift / 1000.0),
-                        ),
-                        end_pose.rotation,
-                    );
-                    let poses = straight_poses(&end_pose, &up_pose, ctx.step_m);
-                    let raw = ctx.ik(&poses, q_prev, &format!("{tag} 抬起"))?;
-                    q_prev = *raw.last().unwrap();
-                    plans.push(SegmentPlan {
-                        raw,
-                        design: Some(poses),
-                        modes: vec!["free_pose".to_string()],
-                        time_law: TimeLaw::JointArc { v_cap: None },
-                        link: super::interactive::Link::Separate,
-                        wait: None,
-                        label: format!("{tag} 抬起 {lift:.1} mm"),
-                    });
-                    last_was_lift = true;
-                }
-            }
-            "raster" | "contour" => {
-                // 连续路径：把点列连成**一段**（换向不停），用笛卡尔等速走完。
-                //
-                // - `contour`：折线按 `fillet_mm` 做圆角（切向连续，换向处有平滑过渡）；
-                // - `raster`：保持尖角（栅格填充的换向本来就是尖的，靠 `finalize` 的滤波抹平）。
-                //
-                // ⚠ 段内只有一条 S 曲线：**换向处不减速**。速度要给得保守（栅格喷涂/涂胶通常
-                // ≤30mm/s），要精确控制换向速度得等"段内速度剖面"（附录 I §13）。
-                let v = step.v_mm_s.unwrap_or(ctx.defaults.v_mm_s).max(1e-6);
-                let height = step.height_mm.unwrap_or(ctx.defaults.lift_mm);
-                let lift = step.lift_mm.unwrap_or(0.0).max(0.0);
-                let fillet = step.fillet_mm.unwrap_or(5.0).max(0.2);
-
-                // 参数域点列，三种来源（优先级从高到低）：
-                // ① `region`：给一个矩形区域 + `pitch_mm`，由面自动排栅格（曲面专用，不必列点）；
-                // ② `points: [id, ...]`：按给定顺序连；给了 `pitch_mm` 的 `raster` 会自动排栅格；
-                // ③ 都不给：`raster` 用整张点位表自动排，其它 op 报错（顺序不能猜）。
-                let uvs: Vec<(f64, f64)> = if let Some(region) = step.region {
-                    let pitch = step.pitch_mm.unwrap_or(5.0).abs().max(0.1);
-                    region_uv(region, pitch)?
-                } else {
-                    let ordered: Vec<&PointRecord> = match (step.points.as_ref(), step.pitch_mm) {
-                        (ids, Some(pitch)) if step.op == "raster" => {
-                            let subset: Vec<&PointRecord> = match ids {
-                                Some(ids) => ids
-                                    .iter()
-                                    .map(|id| lookup_point(file, Some(id.as_str())))
-                                    .collect::<Result<_>>()?,
-                                None => file.points.iter().collect(),
-                            };
-                            ensure!(subset.len() >= 2, "{tag}：自动排栅格至少要两个点");
-                            auto_raster_order(&subset, pitch)
-                        }
-                        (Some(ids), _) => {
-                            ensure!(ids.len() >= 2, "{tag}：`{}` 至少要两个点", step.op);
-                            ids.iter()
-                                .map(|id| lookup_point(file, Some(id.as_str())))
-                                .collect::<Result<_>>()?
-                        }
-                        (None, _) => bail!(
-                            "{tag}：`{}` 需要 `points: [id, ...]` 或 `region: [u0,u1,v0,v1]`；\
-                             `raster` 也可以只给 `pitch_mm`（用整张点位表自动排栅格）",
-                            step.op
-                        ),
-                    };
-                    ordered.iter().map(|p| (p.u_mm, p.v_mm)).collect()
-                };
-                ensure!(uvs.len() >= 2, "{tag}：面内路径至少两个点");
-
-                // 参数域点列 → 面上点列：逐点按面模型求点与法向，再沿法向抬 `height_mm`
-                // （曲面上"同一高度"就是"同一法向偏置"，不是同一个 z）。
-                let mut pts: Vec<na::Vector3<f64>> = Vec::with_capacity(uvs.len());
-                let mut rot_first = na::UnitQuaternion::identity();
-                for (k, &(u, v)) in uvs.iter().enumerate() {
-                    let hit = ctx.surface.point_at(u, v)?;
-                    if k == 0 {
-                        rot_first = Surface::orientation(&hit.normal, 0.0, None);
-                    }
-                    pts.push(hit.point + hit.normal * (height / 1000.0));
-                }
-                // 复合路径：contour 用真圆弧圆角（C1 连续），raster 保持尖角（fillet = 0）。
-                // `path_fn` 按总弧长参数化并返回段边界 t，交给采样器把顶点强制采进去——
-                // 否则折角落在两个采样点之间时会被弦切掉最多 step/2。
-                let fillet_m = if step.op == "contour" {
-                    fillet / 1000.0
-                } else {
-                    0.0
-                };
-                let (pf, keys) = super::trajectory_lib::path_fn(&pts, fillet_m)?;
-
-                // 从当前位置过渡到首个路径点（基座系，走安全门）
-                let first_flange = ctx.flange_pose(pts[0], rot_first);
-                let from = ctx.solver.solve_fk(&q_prev)?;
-                let mut poses = ctx.gated_path(from, first_flange, &format!("{tag} 起点过渡"));
-
-                // 路径本体：先在 `w` 系按弧长采样（顶点强制），再逐点转法兰。
-                // `orient = tangent` 时逐点按路径切向重算姿态（工具 X 沿切向）；
-                // 其余情况姿态恒为首点姿态（与旧行为一致，平面上就是"一个姿态走完"）。
-                let step_mm = (ctx.step_m * 1000.0).max(0.05);
-                let p_poses = super::generate_trajectory_keyed(
-                    step_mm,
-                    16,
-                    5000,
-                    pf,
-                    |_, _| rot_first,
-                    &keys,
-                );
-                let track = step.orient.as_deref() == Some("tangent");
-                let track_rots: Option<Vec<na::UnitQuaternion<f64>>> = if track {
-                    Some(track_rotations(&p_poses, ctx.surface))
-                } else {
-                    None
-                };
-                for (i, pp) in p_poses.iter().enumerate() {
-                    let rot = match &track_rots {
-                        Some(r) => r[i],
-                        None => rot_first,
-                    };
-                    let fl = ctx.flange_pose(pp.translation.vector, rot);
-                    let dup = poses
-                        .last()
-                        .map(|q| (q.translation.vector - fl.translation.vector).norm() <= 1e-9)
-                        .unwrap_or(false);
-                    if !dup {
-                        poses.push(fl);
-                    }
-                }
-                let raw = ctx.ik(&poses, q_prev, &format!("{tag} {}", step.op))?;
-                q_prev = *raw.last().unwrap();
-                let last_pose = *poses.last().unwrap();
-                plans.push(SegmentPlan {
-                    raw,
-                    design: Some(poses),
-                    modes: vec!["free_pose".to_string()],
-                    time_law: TimeLaw::CartArc { v_mm_s: v },
-                    link: super::interactive::Link::Separate,
-                    wait: Some(step.dwell_end_s.unwrap_or(ctx.defaults.settle_s)),
-                    label: format!(
-                        "{tag} {} {} 点（{}，{v:.1} mm/s）",
-                        step.op,
-                        uvs.len(),
-                        match (step.op.as_str(), step.pitch_mm, step.region.is_some()) {
-                            ("raster", Some(p), _) => format!("自动排栅格 pitch {p:.1}mm"),
-                            ("raster", None, true) => "面区域栅格".to_string(),
-                            ("contour", _, _) => format!("圆角 {fillet:.1}mm"),
-                            _ => "尖角".to_string(),
-                        }
-                    ),
-                });
-                last_was_lift = false;
-                if lift > 1e-9 {
-                    let up_pose = na::Isometry3::from_parts(
-                        na::Translation3::from(
-                            last_pose.translation.vector
-                                + ctx.t_b_p.rotation * na::Vector3::z() * (lift / 1000.0),
-                        ),
-                        last_pose.rotation,
-                    );
-                    let seg = straight_poses(&last_pose, &up_pose, ctx.step_m);
-                    let raw = ctx.ik(&seg, q_prev, &format!("{tag} 抬起"))?;
-                    q_prev = *raw.last().unwrap();
-                    plans.push(SegmentPlan {
-                        raw,
-                        design: Some(seg),
-                        modes: vec!["free_pose".to_string()],
-                        time_law: TimeLaw::JointArc { v_cap: None },
-                        link: super::interactive::Link::Separate,
-                        wait: None,
-                        label: format!("{tag} 抬起 {lift:.1} mm"),
-                    });
-                    last_was_lift = true;
-                }
-            }
+            "approach" => expand_approach(&mut ctx, &mut st, step, &tag)?,
+            "sweep" => expand_sweep(&mut ctx, &mut st, step, &tag)?,
+            "retract" => expand_retract(&mut ctx, &mut st, step, &tag)?,
+            "arc" => expand_arc(&mut ctx, &mut st, step, &tag)?,
+            "helix" => expand_helix(&mut ctx, &mut st, step, &tag)?,
+            "raster" | "contour" => expand_raster_contour(&mut ctx, &mut st, step, &tag)?,
             "home" => {
-                let raw = joint_line(&q_prev, &q_start, ctx.budget);
-                q_prev = q_start;
-                plans.push(SegmentPlan {
-                    raw,
-                    design: None,
-                    modes: vec!["joint".to_string()],
-                    time_law: TimeLaw::JointArc { v_cap: None },
-                    link: super::interactive::Link::Separate,
-                    wait: None,
-                    label: format!("{tag} 回位"),
-                });
+                expand_home(&ctx, &mut st, &tag)?;
                 ended = true;
-                last_was_lift = false;
             }
             other => bail!("{tag}：不支持的 op `{other}`"),
         }
@@ -916,9 +441,9 @@ fn expand(
 
     // 没有 home 时自动回起点（与旧行为一致：工序末尾总回 current_state.current）
     if !ended {
-        let raw = joint_line(&q_prev, &q_start, ctx.budget);
+        let raw = joint_line(&st.q_prev, &ctx.q_start, ctx.budget);
         ensure!(raw.len() >= 2, "返回起点的轨迹点太少");
-        plans.push(SegmentPlan {
+        st.plans.push(SegmentPlan {
             raw,
             design: None,
             modes: vec!["joint".to_string()],
@@ -928,7 +453,632 @@ fn expand(
             label: "自动回起点（关节空间 PTP）".to_string(),
         });
     }
-    Ok(plans)
+    Ok(st.plans)
+}
+
+/// `home`：关节空间 PTP 回 `q_start`（工序的收尾动作）。
+///
+/// 展开到它就结束整条工序（`expand` 里置 `ended` 并 `break`），末尾的自动回位不再追加。
+fn expand_home(ctx: &ExpandCtx<'_>, st: &mut ExpandState, tag: &str) -> Result<()> {
+    let raw = joint_line(&st.q_prev, &ctx.q_start, ctx.budget);
+    st.q_prev = ctx.q_start;
+    st.plans.push(SegmentPlan {
+        raw,
+        design: None,
+        modes: vec!["joint".to_string()],
+        time_law: TimeLaw::JointArc { v_cap: None },
+        link: super::interactive::Link::Separate,
+        wait: None,
+        label: format!("{tag} 回位"),
+    });
+    st.last_was_lift = false;
+    Ok(())
+}
+
+/// `approach`：① 过渡到上方（首段 joint，其余笛卡尔直线 + 安全门）② 沿法向进给到
+/// `depth_mm`（笛卡尔等速）③ 抬起 `lift_mm`（0 = 不抬）。
+fn expand_approach(
+    ctx: &mut ExpandCtx<'_>,
+    st: &mut ExpandState,
+    step: &StepRecord,
+    tag: &str,
+) -> Result<()> {
+    let p = lookup_point(ctx.file, step.point.as_deref())?;
+    let depth = step.depth_mm.unwrap_or(0.0);
+    ensure!(depth >= 0.0, "{tag}：depth_mm={depth} 不能为负（压入量请给正数）");
+    let approach_mm = step.approach_mm.unwrap_or(ctx.defaults.approach_mm);
+    let feed_v = step
+        .feed_v_mm_s
+        .unwrap_or(ctx.defaults.feed_v_mm_s)
+        .max(1e-6);
+    let lift = step.lift_mm.unwrap_or(ctx.defaults.lift_mm).max(0.0);
+    let (p_work, n_p, rot_p) = point_geometry(p, ctx.surface)?;
+    // 进给方向：默认沿 −n（工作面法向向内）
+    let feed_dir = dir_from_opt(step.feed_dir, -n_p, tag)?;
+    ensure!(
+        feed_dir.dot(&n_p) < -0.999,
+        "{tag}：feed_dir 与法向不共线（夹角 {:.1}°）。当前只支持沿法向进给\
+         （斜进给需要额外的刀轴投影，未实现）",
+        feed_dir.dot(&n_p).clamp(-1.0, 1.0).acos().to_degrees()
+    );
+    let approach_dir = dir_from_opt(step.approach_dir, -feed_dir, tag)?;
+    let p_above = p_work + approach_dir * (approach_mm / 1000.0);
+    // 射线 ∩ 深度面：(p_above + s·feed_dir − p_work)·n = −depth
+    let denom = feed_dir.dot(&n_p);
+    let s = (-(depth / 1000.0) - (p_above - p_work).dot(&n_p)) / denom;
+    ensure!(
+        s > 1e-6,
+        "{tag}：进给射线与深度面没有正向交点（depth={depth}mm，approach={approach_mm}mm）"
+    );
+    let p_fed = p_above + feed_dir * s;
+    println!(
+        "{tag}：u={:.1} v={:.1} 面高={:.2}mm n=[{:.2},{:.2},{:.2}] depth={:.2}mm 行程={:.2}mm",
+        p.u_mm,
+        p.v_mm,
+        p_work.z * 1000.0,
+        n_p.x,
+        n_p.y,
+        n_p.z,
+        depth,
+        s * 1000.0
+    );
+
+    // ① 过渡到上方（首段 joint，其余笛卡尔直线 + 安全门）
+    let above_pose = ctx.flange_pose(p_above, rot_p);
+    let dwell_above = step.dwell_above_s.unwrap_or(ctx.defaults.settle_s);
+    let mut plan = ctx.transit_plan(st.q_prev, above_pose, &format!("{tag} 过渡到上方"))?;
+    plan.link = if st.last_was_lift && !st.plans.is_empty() {
+        super::interactive::Link::Merge
+    } else {
+        super::interactive::Link::Separate
+    };
+    plan.wait = Some(dwell_above);
+    st.q_prev = last_q(&plan)?;
+    st.plans.push(plan);
+    st.last_was_lift = false;
+
+    // ② 进给（笛卡尔等速）
+    let fed_pose = ctx.flange_pose(p_fed, rot_p);
+    let poses = straight_poses(&above_pose, &fed_pose, ctx.step_m);
+    let raw = ctx.ik(&poses, st.q_prev, &format!("{tag} 进给"))?;
+    let dwell_feed = step.dwell_feed_s.unwrap_or(ctx.defaults.settle_s);
+    st.q_prev = *raw.last().unwrap();
+    st.plans.push(SegmentPlan {
+        raw,
+        design: Some(poses),
+        modes: vec!["free_pose".to_string()],
+        time_law: TimeLaw::CartArc { v_mm_s: feed_v },
+        link: super::interactive::Link::Separate,
+        wait: Some(dwell_feed),
+        label: format!("{tag} 进给（{feed_v:.1} mm/s，depth {depth:.2} mm）"),
+    });
+
+    // ③ 抬起（0 = 不抬）
+    if lift > 1e-9 {
+        let up = p_fed + n_p * (lift / 1000.0);
+        let up_pose = ctx.flange_pose(up, rot_p);
+        let poses = straight_poses(&fed_pose, &up_pose, ctx.step_m);
+        let raw = ctx.ik(&poses, st.q_prev, &format!("{tag} 抬起"))?;
+        st.q_prev = *raw.last().unwrap();
+        st.plans.push(SegmentPlan {
+            raw,
+            design: Some(poses),
+            modes: vec!["free_pose".to_string()],
+            time_law: TimeLaw::JointArc { v_cap: None },
+            link: super::interactive::Link::Separate,
+            wait: None,
+            label: format!("{tag} 抬起 {lift:.1} mm"),
+        });
+        st.last_was_lift = true;
+    }
+    Ok(())
+}
+
+/// `sweep`：① 沿法向竖直调整到 `height_mm` ② 在 `height_mm` 高度上平移到本点
+/// （扫掠本体，等速）③ 抬起 `lift_mm`（> 0 才抬）。
+///
+/// 扫掠 = 在 `height_mm` 高度上沿工作面走过去。①② 都是**纯直线、不走安全门**：
+/// 扫掠是工艺动作，"按 height_mm 走"就是它的语义，安全门把贴面路径改成"先抬到 clear
+/// 再落下"会直接违背这个语义。要防撞就给够 `height_mm`，或先插 `retract` 抬刀。
+fn expand_sweep(
+    ctx: &mut ExpandCtx<'_>,
+    st: &mut ExpandState,
+    step: &StepRecord,
+    tag: &str,
+) -> Result<()> {
+    let p = lookup_point(ctx.file, step.point.as_deref())?;
+    let height = step.height_mm.unwrap_or(0.0);
+    let v = step.v_mm_s.unwrap_or(ctx.defaults.v_mm_s).max(1e-6);
+    let lift = step.lift_mm.unwrap_or(0.0).max(0.0);
+    let (p_work, n_p, rot_p) = point_geometry(p, ctx.surface)?;
+    let p_to = p_work + n_p * (height / 1000.0);
+    let to_pose = ctx.flange_pose(p_to, rot_p);
+    let n_b = ctx.to_b_dir(&n_p);
+
+    // ① 从当前位置沿法向竖直调整到 `height_mm`（起点已在该高度时省）
+    sweep_adjust_height(ctx, &mut *st, height, n_b, tag)?;
+
+    // ② 扫掠本体
+    let poses = sweep_body_poses(ctx, st.q_prev, p, height, &to_pose)?;
+    let raw = ctx.ik(&poses, st.q_prev, &format!("{tag} 扫掠"))?;
+    st.q_prev = *raw.last().unwrap();
+    st.plans.push(SegmentPlan {
+        raw,
+        design: Some(poses),
+        modes: vec!["free_pose".to_string()],
+        time_law: TimeLaw::CartArc { v_mm_s: v },
+        link: super::interactive::Link::Separate,
+        wait: Some(step.dwell_end_s.unwrap_or(ctx.defaults.settle_s)),
+        label: format!("{tag} 扫掠（贴面 {height:.1} mm，{v:.1} mm/s）"),
+    });
+    st.last_was_lift = false;
+
+    // ③ 抬起
+    if lift > 1e-9 {
+        let up_pose = ctx.flange_pose(p_to + n_p * (lift / 1000.0), rot_p);
+        let poses = straight_poses(&to_pose, &up_pose, ctx.step_m);
+        let raw = ctx.ik(&poses, st.q_prev, &format!("{tag} 抬起"))?;
+        st.q_prev = *raw.last().unwrap();
+        st.plans.push(SegmentPlan {
+            raw,
+            design: Some(poses),
+            modes: vec!["free_pose".to_string()],
+            time_law: TimeLaw::JointArc { v_cap: None },
+            link: super::interactive::Link::Separate,
+            wait: None,
+            label: format!("{tag} 抬起 {lift:.1} mm"),
+        });
+        st.last_was_lift = true;
+    }
+    Ok(())
+}
+
+/// `sweep` 的①：把工具沿法向竖直调整到 `height_mm`（与当前高度差 < 1e-6mm 时省掉）。
+fn sweep_adjust_height(
+    ctx: &mut ExpandCtx<'_>,
+    st: &mut ExpandState,
+    height: f64,
+    n_b: na::Vector3<f64>,
+    tag: &str,
+) -> Result<()> {
+    let from = ctx.solver.solve_fk(&st.q_prev)?;
+    let h_start = ctx.gate.s_of(&from.translation.vector);
+    if (height - h_start).abs() > 1e-6 {
+        let p_adj = from.translation.vector + n_b * ((height - h_start) / 1000.0);
+        let adj_pose = na::Isometry3::from_parts(na::Translation3::from(p_adj), from.rotation);
+        let poses = straight_poses(&from, &adj_pose, ctx.step_m);
+        let raw = ctx.ik(&poses, st.q_prev, &format!("{tag} 竖直调到 {height:.1} mm"))?;
+        let merge = st.last_was_lift && !st.plans.is_empty();
+        st.q_prev = *raw.last().unwrap();
+        st.plans.push(SegmentPlan {
+            raw,
+            design: Some(poses),
+            modes: vec!["free_pose".to_string()],
+            time_law: TimeLaw::JointArc { v_cap: None },
+            link: if merge {
+                super::interactive::Link::Merge
+            } else {
+                super::interactive::Link::Separate
+            },
+            wait: None,
+            label: format!("{tag} 竖直调整到 {height:.1} mm"),
+        });
+    }
+    Ok(())
+}
+
+/// `sweep` 的②：扫掠本体的位姿序列——**贴面等距路径**（始终停在 `height_mm` 高度上）。
+///
+/// 起点取"当前工具尖在面上的 `(u,v)`"，终点是本点的 `(u,v)`；逐点用面模型求点与法向，
+/// 所以曲面不会走弦、工具 +Z 始终跟着法向。平面时它与直线**逐位一致**
+/// （法向恒定、参数域直线就是直线）。
+fn sweep_body_poses(
+    ctx: &mut ExpandCtx<'_>,
+    q_prev: [f64; 6],
+    p: &PointRecord,
+    height: f64,
+    to_pose: &na::Isometry3<f64>,
+) -> Result<Vec<na::Isometry3<f64>>> {
+    let base = ctx.solver.solve_fk(&q_prev)?;
+    let base_p = ctx
+        .t_b_p
+        .inverse_transform_point(&na::Point3::from(base.translation.vector))
+        .coords;
+    Ok(match ctx.surface.nearest_uv(&base_p) {
+        Some(a) if (a.0 - p.u_mm).abs() + (a.1 - p.v_mm).abs() > 1e-6 => {
+            let seg = ctx
+                .surface
+                .path_with_normals(a, (p.u_mm, p.v_mm), height, ctx.step_m * 1000.0)?;
+            seg.iter()
+                .map(|(pt, n)| {
+                    ctx.flange_pose(
+                        *pt,
+                        Surface::orientation(n, p.yaw_deg, p.axis_vec().as_ref()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+        // 当前点不在任何面片域内（或已经在目标点）：退回直线，由安全门把关
+        _ => straight_poses(&base, to_pose, ctx.step_m),
+    })
+}
+
+/// `retract`：抬到指定高度（`height_mm`，缺省用 `defaults.lift_mm`）。
+///
+/// 接上一段是抬起段时拼接（`Link::Merge`），否则独立成段。
+fn expand_retract(
+    ctx: &mut ExpandCtx<'_>,
+    st: &mut ExpandState,
+    step: &StepRecord,
+    tag: &str,
+) -> Result<()> {
+    let p = lookup_point(ctx.file, step.point.as_deref())?;
+    let height = step.height_mm.unwrap_or(ctx.defaults.lift_mm);
+    let (p_work, n_p, rot_p) = point_geometry(p, ctx.surface)?;
+    let to_pose = ctx.flange_pose(p_work + n_p * (height / 1000.0), rot_p);
+    let mut plan = ctx.transit_plan(st.q_prev, to_pose, &format!("{tag} 抬刀"))?;
+    plan.link = if st.last_was_lift && !st.plans.is_empty() {
+        super::interactive::Link::Merge
+    } else {
+        super::interactive::Link::Separate
+    };
+    st.q_prev = last_q(&plan)?;
+    st.plans.push(plan);
+    st.last_was_lift = true;
+    Ok(())
+}
+
+/// `arc`：① 过渡到圆上起点 ② 圆周 ③ 抬起 `lift_mm`。
+///
+/// 圆在基座系的"工作面平面"内：圆心 = 工作面点、轴 = 点位局部法向，
+/// 起点取平面基 `u` 方向上距离 `radius_mm` 的点。
+///
+/// `angle_deg` 缺省 **360°**（整圆）：整圈没有三个独立点可定弧，由 `arc_fn` 的闭式参数
+/// （径向 + 切向 + 半径 + 角度）生成；非整圈仍用 `arc3_fn` 三点定弧。
+fn expand_arc(
+    ctx: &mut ExpandCtx<'_>,
+    st: &mut ExpandState,
+    step: &StepRecord,
+    tag: &str,
+) -> Result<()> {
+    let p = lookup_point(ctx.file, step.point.as_deref())?;
+    let radius = step
+        .radius_mm
+        .context(format!("{tag}：arc 需要 radius_mm"))?;
+    let angle = step.angle_deg.unwrap_or(360.0);
+    let v = step.v_mm_s.unwrap_or(ctx.defaults.v_mm_s).max(1e-6);
+    let lift = step.lift_mm.unwrap_or(0.0).max(0.0);
+    let (p_work, n_p, rot_p) = point_geometry(p, ctx.surface)?;
+    let r = radius.abs() / 1000.0;
+    ensure!(r > 1e-9, "{tag}：arc 的 radius_mm 不能为 0");
+    // 基座系：圆心 = 工作面点，轴 = 局部法向
+    let c_b = ctx.to_b(&p_work);
+    let n_b = ctx.to_b_dir(&n_p);
+    let rot_b = ctx.t_b_p.rotation * rot_p;
+    let (u_b, v_b) = plane_basis(&n_b)?;
+    let s_b = c_b + u_b * r;
+    // ① 过渡到圆上起点（否则段首帧与上一段末点有跳变）
+    let start_pose = ctx.flange_pose_b(s_b, rot_b);
+    ctx.push_transit(
+        &mut st.plans,
+        &mut st.q_prev,
+        start_pose,
+        &format!("{tag} 过渡到圆起点"),
+    )?;
+    // ② 圆周：整圈（|angle| 是 360° 的整数倍）走闭式方程，其余走三点定弧。
+    //    `arc3_fn` 由起点 / 半程点 / 终点三点定圆，整圈时终点与起点重合（`end_b == s_b`），
+    //    `cross(ab, ac)` 恒为 0、叉积归一化取不到圆弧平面，只会报"三点近共线"——
+    //    整圈本来也没有三个独立点，形状该由"起点 + 径向 + 切向 + 半径 + 角度"描述。
+    //    两条路都接同一条"方程 → 自适应弧长采样 → IK"管线（`push_equation`）。
+    let th = angle.to_radians();
+    ensure!(th.abs() > 1e-9, "{tag}：arc 的 angle_deg 不能为 0");
+    let pos = if th.rem_euclid(std::f64::consts::TAU) < 1e-9 {
+        // `radial` = 起点指向圆心；`tangent` = 起点前进方向（θ 增大方向，负角由 th 自动反向）
+        super::trajectory_lib::arc_fn(s_b, c_b - s_b, v_b, r, th)?
+    } else {
+        let mid_b = c_b + u_b * (r * (th * 0.5).cos()) + v_b * (r * (th * 0.5).sin());
+        let end_b = c_b + u_b * (r * th.cos()) + v_b * (r * th.sin());
+        super::trajectory_lib::arc3_fn(s_b, mid_b, end_b)?
+    };
+    ctx.push_equation(
+        &mut st.plans,
+        &mut st.q_prev,
+        pos,
+        rot_b,
+        v,
+        Some(step.dwell_end_s.unwrap_or(ctx.defaults.settle_s)),
+        format!("{tag} 圆周 R={radius:.1}mm {angle:.0}°"),
+    )?;
+    st.last_was_lift = false;
+    if lift > 1e-9 {
+        let end_pose = *st
+            .plans
+            .last()
+            .and_then(|p| p.design.as_ref())
+            .and_then(|d| d.last())
+            .context(format!("{tag}：圆周段没有设计位姿"))?;
+        let up_pose = na::Isometry3::from_parts(
+            na::Translation3::from(end_pose.translation.vector + n_b * (lift / 1000.0)),
+            end_pose.rotation,
+        );
+        let poses = straight_poses(&end_pose, &up_pose, ctx.step_m);
+        let raw = ctx.ik(&poses, st.q_prev, &format!("{tag} 抬起"))?;
+        st.q_prev = *raw.last().unwrap();
+        st.plans.push(SegmentPlan {
+            raw,
+            design: Some(poses),
+            modes: vec!["free_pose".to_string()],
+            time_law: TimeLaw::JointArc { v_cap: None },
+            link: super::interactive::Link::Separate,
+            wait: None,
+            label: format!("{tag} 抬起 {lift:.1} mm"),
+        });
+        st.last_was_lift = true;
+    }
+    Ok(())
+}
+
+/// `helix`：① 过渡到螺旋起点 ② 螺旋（`helix_fn` 方程 + 自适应采样）③ 抬起 `lift_mm`。
+///
+/// 圆心 = 工作面点、轴 = 局部法向：螺旋沿法向钻进 / 退出，每圈沿轴走 `pitch_mm`。
+fn expand_helix(
+    ctx: &mut ExpandCtx<'_>,
+    st: &mut ExpandState,
+    step: &StepRecord,
+    tag: &str,
+) -> Result<()> {
+    let p = lookup_point(ctx.file, step.point.as_deref())?;
+    let radius = step.radius_mm.context(format!("{tag}：helix 需要 radius_mm"))?;
+    let pitch = step.pitch_mm.context(format!("{tag}：helix 需要 pitch_mm"))?;
+    let turns = step.turns.unwrap_or(1.0);
+    let v = step.v_mm_s.unwrap_or(ctx.defaults.v_mm_s).max(1e-6);
+    let lift = step.lift_mm.unwrap_or(0.0).max(0.0);
+    let (p_work, n_p, rot_p) = point_geometry(p, ctx.surface)?;
+    let r = radius.abs() / 1000.0;
+    ensure!(r > 1e-9, "{tag}：helix 的 radius_mm 不能为 0");
+    ensure!(turns.abs() > 1e-9, "{tag}：helix 的 turns 不能为 0");
+    // 基座系：圆心 = 工作面点，轴 = 局部法向（螺旋沿法向钻进/退出）
+    let c_b = ctx.to_b(&p_work);
+    let n_b = ctx.to_b_dir(&n_p);
+    let rot_b = ctx.t_b_p.rotation * rot_p;
+    let (u_b, _v_b) = plane_basis(&n_b)?;
+    let s_b = c_b + u_b * r;
+    // ① 过渡到螺旋起点
+    let start_pose = ctx.flange_pose_b(s_b, rot_b);
+    ctx.push_transit(
+        &mut st.plans,
+        &mut st.q_prev,
+        start_pose,
+        &format!("{tag} 过渡到螺旋起点"),
+    )?;
+    // ② 螺旋：`helix_fn` 方程闭包 + 自适应弧长采样（与 arc/line 同一条管线）
+    let pos = super::trajectory_lib::helix_fn(
+        s_b,
+        n_b,
+        c_b - s_b,
+        r,
+        pitch / 1000.0,
+        turns,
+    )?;
+    ctx.push_equation(
+        &mut st.plans,
+        &mut st.q_prev,
+        pos,
+        rot_b,
+        v,
+        Some(step.dwell_end_s.unwrap_or(ctx.defaults.settle_s)),
+        format!(
+            "{tag} 螺旋 R={radius:.1} pitch={pitch:.1} turns={turns:.2}（轴向 {:.1}mm）",
+            pitch * turns
+        ),
+    )?;
+    st.last_was_lift = false;
+    if lift > 1e-9 {
+        let end_pose = *st
+            .plans
+            .last()
+            .and_then(|p| p.design.as_ref())
+            .and_then(|d| d.last())
+            .context(format!("{tag}：螺旋段没有设计位姿"))?;
+        let up_pose = na::Isometry3::from_parts(
+            na::Translation3::from(end_pose.translation.vector + n_b * (lift / 1000.0)),
+            end_pose.rotation,
+        );
+        let poses = straight_poses(&end_pose, &up_pose, ctx.step_m);
+        let raw = ctx.ik(&poses, st.q_prev, &format!("{tag} 抬起"))?;
+        st.q_prev = *raw.last().unwrap();
+        st.plans.push(SegmentPlan {
+            raw,
+            design: Some(poses),
+            modes: vec!["free_pose".to_string()],
+            time_law: TimeLaw::JointArc { v_cap: None },
+            link: super::interactive::Link::Separate,
+            wait: None,
+            label: format!("{tag} 抬起 {lift:.1} mm"),
+        });
+        st.last_was_lift = true;
+    }
+    Ok(())
+}
+
+/// `raster` / `contour`：连续路径——把点列连成**一段**（换向不停），用笛卡尔等速走完，
+/// 末尾按 `lift_mm` 抬起。
+///
+/// - `contour`：折线按 `fillet_mm` 做圆角（切向连续，换向处有平滑过渡）；
+/// - `raster`：保持尖角（栅格填充的换向本来就是尖的，靠 `finalize` 的滤波抹平）。
+///
+/// ⚠ 段内只有一条 S 曲线：**换向处不减速**。速度要给得保守（栅格喷涂/涂胶通常
+/// ≤30mm/s），要精确控制换向速度得等"段内速度剖面"（附录 I §13）。
+fn expand_raster_contour(
+    ctx: &mut ExpandCtx<'_>,
+    st: &mut ExpandState,
+    step: &StepRecord,
+    tag: &str,
+) -> Result<()> {
+    let v = step.v_mm_s.unwrap_or(ctx.defaults.v_mm_s).max(1e-6);
+    let height = step.height_mm.unwrap_or(ctx.defaults.lift_mm);
+    let lift = step.lift_mm.unwrap_or(0.0).max(0.0);
+    let fillet = step.fillet_mm.unwrap_or(5.0).max(0.2);
+
+    let uvs = raster_uvs(ctx, step, tag)?;
+    ensure!(uvs.len() >= 2, "{tag}：面内路径至少两个点");
+
+    let poses = raster_poses(ctx, st.q_prev, step, &uvs, height, fillet, tag)?;
+    let raw = ctx.ik(&poses, st.q_prev, &format!("{tag} {}", step.op))?;
+    st.q_prev = *raw.last().unwrap();
+    let last_pose = *poses.last().unwrap();
+    st.plans.push(SegmentPlan {
+        raw,
+        design: Some(poses),
+        modes: vec!["free_pose".to_string()],
+        time_law: TimeLaw::CartArc { v_mm_s: v },
+        link: super::interactive::Link::Separate,
+        wait: Some(step.dwell_end_s.unwrap_or(ctx.defaults.settle_s)),
+        label: format!(
+            "{tag} {} {} 点（{}，{v:.1} mm/s）",
+            step.op,
+            uvs.len(),
+            match (step.op.as_str(), step.pitch_mm, step.region.is_some()) {
+                ("raster", Some(p), _) => format!("自动排栅格 pitch {p:.1}mm"),
+                ("raster", None, true) => "面区域栅格".to_string(),
+                ("contour", _, _) => format!("圆角 {fillet:.1}mm"),
+                _ => "尖角".to_string(),
+            }
+        ),
+    });
+    st.last_was_lift = false;
+
+    if lift > 1e-9 {
+        let up_pose = na::Isometry3::from_parts(
+            na::Translation3::from(
+                last_pose.translation.vector
+                    + ctx.t_b_p.rotation * na::Vector3::z() * (lift / 1000.0),
+            ),
+            last_pose.rotation,
+        );
+        let seg = straight_poses(&last_pose, &up_pose, ctx.step_m);
+        let raw = ctx.ik(&seg, st.q_prev, &format!("{tag} 抬起"))?;
+        st.q_prev = *raw.last().unwrap();
+        st.plans.push(SegmentPlan {
+            raw,
+            design: Some(seg),
+            modes: vec!["free_pose".to_string()],
+            time_law: TimeLaw::JointArc { v_cap: None },
+            link: super::interactive::Link::Separate,
+            wait: None,
+            label: format!("{tag} 抬起 {lift:.1} mm"),
+        });
+        st.last_was_lift = true;
+    }
+    Ok(())
+}
+
+/// `raster` / `contour` 的参数域点列，三种来源（优先级从高到低）：
+/// ① `region`：给一个矩形区域 + `pitch_mm`，由面自动排栅格（曲面专用，不必列点）；
+/// ② `points: [id, ...]`：按给定顺序连；给了 `pitch_mm` 的 `raster` 会自动排栅格；
+/// ③ 都不给：`raster` 用整张点位表自动排，其它 op 报错（顺序不能猜）。
+fn raster_uvs(ctx: &ExpandCtx<'_>, step: &StepRecord, tag: &str) -> Result<Vec<(f64, f64)>> {
+    Ok(if let Some(region) = step.region {
+        let pitch = step.pitch_mm.unwrap_or(5.0).abs().max(0.1);
+        region_uv(region, pitch)?
+    } else {
+        let ordered: Vec<&PointRecord> = match (step.points.as_ref(), step.pitch_mm) {
+            (ids, Some(pitch)) if step.op == "raster" => {
+                let subset: Vec<&PointRecord> = match ids {
+                    Some(ids) => ids
+                        .iter()
+                        .map(|id| lookup_point(ctx.file, Some(id.as_str())))
+                        .collect::<Result<_>>()?,
+                    None => ctx.file.points.iter().collect(),
+                };
+                ensure!(subset.len() >= 2, "{tag}：自动排栅格至少要两个点");
+                auto_raster_order(&subset, pitch)
+            }
+            (Some(ids), _) => {
+                ensure!(ids.len() >= 2, "{tag}：`{}` 至少要两个点", step.op);
+                ids.iter()
+                    .map(|id| lookup_point(ctx.file, Some(id.as_str())))
+                    .collect::<Result<_>>()?
+            }
+            (None, _) => bail!(
+                "{tag}：`{}` 需要 `points: [id, ...]` 或 `region: [u0,u1,v0,v1]`；\
+                 `raster` 也可以只给 `pitch_mm`（用整张点位表自动排栅格）",
+                step.op
+            ),
+        };
+        ordered.iter().map(|p| (p.u_mm, p.v_mm)).collect()
+    })
+}
+
+/// `raster` / `contour` 的位姿序列：从当前位置过渡到首个路径点（走安全门），再接路径本体。
+fn raster_poses(
+    ctx: &mut ExpandCtx<'_>,
+    q_prev: [f64; 6],
+    step: &StepRecord,
+    uvs: &[(f64, f64)],
+    height: f64,
+    fillet: f64,
+    tag: &str,
+) -> Result<Vec<na::Isometry3<f64>>> {
+    // 参数域点列 → 面上点列：逐点按面模型求点与法向，再沿法向抬 `height_mm`
+    // （曲面上"同一高度"就是"同一法向偏置"，不是同一个 z）。
+    let mut pts: Vec<na::Vector3<f64>> = Vec::with_capacity(uvs.len());
+    let mut rot_first = na::UnitQuaternion::identity();
+    for (k, &(u, v)) in uvs.iter().enumerate() {
+        let hit = ctx.surface.point_at(u, v)?;
+        if k == 0 {
+            rot_first = Surface::orientation(&hit.normal, 0.0, None);
+        }
+        pts.push(hit.point + hit.normal * (height / 1000.0));
+    }
+    // 复合路径：contour 用真圆弧圆角（C1 连续），raster 保持尖角（fillet = 0）。
+    // `path_fn` 按总弧长参数化并返回段边界 t，交给采样器把顶点强制采进去——
+    // 否则折角落在两个采样点之间时会被弦切掉最多 step/2。
+    let fillet_m = if step.op == "contour" {
+        fillet / 1000.0
+    } else {
+        0.0
+    };
+    let (pf, keys) = super::trajectory_lib::path_fn(&pts, fillet_m)?;
+
+    // 从当前位置过渡到首个路径点（基座系，走安全门）
+    let first_flange = ctx.flange_pose(pts[0], rot_first);
+    let from = ctx.solver.solve_fk(&q_prev)?;
+    let mut poses = ctx.gated_path(from, first_flange, &format!("{tag} 起点过渡"));
+
+    // 路径本体：先在 `w` 系按弧长采样（顶点强制），再逐点转法兰。
+    // `orient = tangent` 时逐点按路径切向重算姿态（工具 X 沿切向）；
+    // 其余情况姿态恒为首点姿态（与旧行为一致，平面上就是"一个姿态走完"）。
+    let step_mm = (ctx.step_m * 1000.0).max(0.05);
+    let p_poses = super::generate_trajectory_keyed(
+        step_mm,
+        16,
+        5000,
+        pf,
+        |_, _| rot_first,
+        &keys,
+    );
+    let track = step.orient.as_deref() == Some("tangent");
+    let track_rots: Option<Vec<na::UnitQuaternion<f64>>> = if track {
+        Some(track_rotations(&p_poses, ctx.surface))
+    } else {
+        None
+    };
+    for (i, pp) in p_poses.iter().enumerate() {
+        let rot = match &track_rots {
+            Some(r) => r[i],
+            None => rot_first,
+        };
+        let fl = ctx.flange_pose(pp.translation.vector, rot);
+        let dup = poses
+            .last()
+            .map(|q| (q.translation.vector - fl.translation.vector).norm() <= 1e-9)
+            .unwrap_or(false);
+        if !dup {
+            poses.push(fl);
+        }
+    }
+    Ok(poses)
 }
 
 impl<'a> ExpandCtx<'a> {
@@ -1357,7 +1507,7 @@ fn validate_step_fields(step: &StepRecord) -> Result<()> {
             allowed.join(", ")
         );
     }
-    // `orient` 只有 `tangent` 真正接线（`expand` 里 `track = orient == "tangent"`）。
+    // `orient` 只有 `tangent` 真正接线（`raster_poses` 里 `track = orient == "tangent"`）。
     // 别让它静默落空：写 `yaw` / `axis` / `fixed` 会被当成"没写"、姿态仍取点自带的 `yaw_deg`，
     // 现场只会看到"照文档写了却不生效"。`axis` / `tool_axis_source` 是预留字段（见 `work.rs`），
     // 这里的白名单仍放行它们，但取值范围只认一个。

@@ -204,11 +204,6 @@ impl ResidSummary {
 }
 
 impl FitStat {
-    /// 单片拟合是否可用于生成轨迹：残差与可辨识性都要过门。
-    pub fn usable(&self) -> bool {
-        self.fitted && self.rms_mm <= 0.5 && self.max_mm <= 1.5 && self.cond <= 1e3
-    }
-
     /// 把 [`ResidSummary`] 的统计字段搬到本结构里（其余字段不动）。
     pub fn with_summary(mut self, s: ResidSummary) -> Self {
         self.rms_mm = s.rms_mm;
@@ -284,6 +279,11 @@ pub struct Datum {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlaneStats {
+    /// 建面时的**重解帧数**（多视位/多帧重解这个面用了多少帧）。
+    ///
+    /// 没有帧概念的来源一律写 `0`：CAD（STL/`.nurbs.json`）、示教/探针点、平板件、
+    /// 单片二次面、全局 NURBS、分块面都不知道"用了几帧"。**不要**拿点数、控制点数或
+    /// 常数 `1` 填它——这个字段的语义是帧数，点数的位置是 `patches[].fit.n`。
     pub frames: usize,
     pub spread_mm: f64,
     pub spread_deg: f64,
@@ -1766,9 +1766,13 @@ pub fn fit_patch(
     }
 
     // ---- 代数初值：SVD 最小右奇异向量 ----
+    // 9 点是**分片**拟合的门：非平面（二次面）一片要 10 个参数，9 点才刚够定出代数初值。
+    // 整面入口（`surface_scan::from_points`）的 3 点门是"单片二次面"的下限，两者不是一回事；
+    // 平面分支（上面的 PCA）也只要 3 点。
     ensure!(
         local.len() >= 9,
-        "非平面面片至少需要 9 个点（当前 {}）：请多示教/多采样，或改用平面",
+        "非平面面片至少需要 9 个点（当前 {}）：这里按分片拟合，每片至少 9 点；\
+         单片二次面只要 3 点（整面入口），平面分支也只要 3 点。请多示教/多采样，或改用平面",
         local.len()
     );
     let mut m = na::DMatrix::<f64>::zeros(local.len(), PARAM_LEN);

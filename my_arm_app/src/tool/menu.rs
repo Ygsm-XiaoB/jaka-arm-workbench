@@ -223,7 +223,6 @@ fn capture(robot: &Arc<Mutex<JakaA5>>) -> anyhow::Result<CalibSample> {
     let q = read_robot_state(robot)?;
     let pose = calc_cartesian_for_jaka(&q).context("FK 计算法兰位姿失败（URDF 是否可用？）")?;
     Ok(CalibSample {
-        joint_deg: q.map(|v| v.to_degrees()),
         flange_mm_deg: pose,
     })
 }

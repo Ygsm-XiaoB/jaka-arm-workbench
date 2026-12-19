@@ -46,14 +46,18 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
-    /// 过程快照（18 阶段）落盘。默认关；只在前端排查「从哪一步开始崩」时打开。
+    /// 过程快照（18 阶段）落盘。默认**开**，与现场 `config.json` 同档。
+    ///
+    /// 关掉时所有入口立刻返回：不建目录、不写文件，`3.2` 的终端输出与结果逐字不变。
+    /// 现场数据量大、不想每跑一次建面都留一份 trace 时再关。兜底值跟着现场走：
+    /// 否则一次读盘失败就会静默把排查用的快照全停掉，看的人还以为是"这一步没问题"。
     pub trace_enable: bool,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            trace_enable: false,
+            trace_enable: true,
         }
     }
 }
@@ -212,7 +216,10 @@ pub struct VisionHoleConfig {
     pub threshold: u8,
     pub min_area_px: usize,
     pub max_area_px: usize,
-    /// 圆度 4πA/P² 下限（1.0 = 完美圆）
+    /// **当前未接线（改了不生效）**：圆度 4πA/P² 下限（1.0 = 完美圆）。
+    ///
+    /// 手写检测器的圆度门槛硬编码在 `vision/feature_detect.rs::classify`（`roundness > 0.82`
+    /// 才算孔）；这个字段没有任何读取点（`validate()` 也没校验它），保留只为不动现场配置。
     pub min_roundness: f64,
     /// 连拍帧数（多帧平均 + 极差过滤）
     pub frames: usize,
@@ -397,6 +404,11 @@ impl VisionTargetConfig {
 
 /// 紧固件（螺钉 / 螺母 / 螺柱）障碍建模参数（`config.json` 的 `vision.screw`）。
 ///
+/// **`table_path` 与那四个派生量当前未接线（改了不生效）**：`vision/screw_table.rs` 只被
+/// 它自己的单测驱动，生产链没有调用点。字段留着是为了不动现场已有配置。
+/// 掩膜那三项（`mask_enable` / `mask_min_radius_mm` / `mask_dilate_mm`）**是接线的**，
+/// `3.2` 建面时整块挖掉检出的小块（`vision/surface_scan.rs`）。
+///
 /// 三个派生量各管一件事，别合并：
 /// - `mask_inflate_mm`：**深度掩膜**半径相对头径的外扩，要盖住边缘飞点与无效区
 /// - `radius_scale`：**安全门**用的障碍半径倍数，保守外扩
@@ -404,15 +416,20 @@ impl VisionTargetConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VisionScrewConfig {
-    /// 紧固件尺寸表路径（绝对路径最稳：双击 exe 时 cwd 是 `target/release/examples`）
+    /// **当前未接线（改了不生效）**：紧固件尺寸表路径（绝对路径最稳：双击 exe 时 cwd 是
+    /// `target/release/examples`）。
+    ///
+    /// `vision/screw_table.rs` 只被它自己的单测调用，生产链（`3.2` 建面、执行端安全门）
+    /// 没有调用点，所以这张表和下面四个派生量都不参与任何判据。
     pub table_path: String,
-    /// 掩膜外扩（mm）
+    /// **当前未接线（改了不生效）**：掩膜外扩（mm）。`vision/screw_table.rs` 里有个同名同义的
+    /// 字段，但那是它自己的 `ScrewCfg`，本字段没有任何代码转进去。
     pub mask_inflate_mm: f64,
-    /// 障碍半径倍数（相对头径的一半）
+    /// **当前未接线（改了不生效）**：障碍半径倍数（相对头径的一半）
     pub radius_scale: f64,
-    /// 障碍高度加性余量（mm）
+    /// **当前未接线（改了不生效）**：障碍高度加性余量（mm）
     pub height_margin_mm: f64,
-    /// 螺柱缺省凸起 = 该倍数 × 同规格螺母高度
+    /// **当前未接线（改了不生效）**：螺柱缺省凸起 = 该倍数 × 同规格螺母高度
     pub stud_nut_factor: f64,
     /// `3.2` 建面用 **RGB 特征掩膜**：同一批帧里检出的小块（螺钉头/孔的轮廓）整块挖掉，
     /// 不让它们把工作面顶起来。`false` = 不做掩膜（按裸点云建面，等价于掩膜之前的旧行为）
@@ -452,7 +469,7 @@ pub struct VisionCameraConfig {
 /// 深度流开关与"用深度修正板位姿倾斜"的参数。
 ///
 /// **总开关 `enable`**：`false` = 不请求深度流、`Frame.depth` 恒为 `None`，算法与"只用彩色"
-/// 完全一致；`true` = 请求深度流（D2C 硬件对齐，1280×800 与彩色 1:1）并在
+/// 完全一致；`true` = 请求深度流（D2C 硬件对齐，对齐后与彩色 1280×800 1:1）并在
 /// [`crate::vision::average_observation`] 里用深度平面修正 `T_ci_p` 的倾斜。
 ///
 /// **只修倾斜、不动面内**：板 PnP 的退化方向是倾斜与距离（重投影看不出来），孔位对倾斜
@@ -466,7 +483,7 @@ pub struct CameraDepthConfig {
     /// 改 `false` 才真正关流（省带宽、关 IR 投射器，但灰度可能因失去红外补光变暗）。
     pub stream: bool,
 
-    /// **向 SDK 请求的深度流宽度**（像素）。默认 `1280`。
+    /// **向 SDK 请求的深度流宽度**（像素）。默认 `848`（与现场 `config.json` 同档）。
     ///
     /// 这个值**不是**最终帧宽度：开了 D2C 硬件对齐后，帧会被重投影成彩色分辨率
     /// （`vision.camera.width`），实际宽高由 `take_depth` 动态读取。所以它只影响
@@ -475,12 +492,16 @@ pub struct CameraDepthConfig {
     /// （640 视口 12.34 mm/px、1280 视口 6.17 mm/px）。
     ///
     /// `Gemini 305` 的深度流官方支持 `1280×800 / 1280×720 / 848×530 / 848×480 / 640×480`
-    /// 五档（见产品规格书 4.4 节的表）。默认取最高的 1280×800。
-    /// **上线前务必 A/B**：同一场景两种配置各采 40 帧，比空场（`e11_empty_field.m`）
+    /// 五档（见产品规格书 4.4 节的表）。**默认取 848×530，不要改回 1280×800**：
+    /// 这台相机上「彩色 1280×800 MJPG + 深度请求 1280×800 + 硬件 D2C」直接开不起来
+    /// （`ob_pipeline_start_with_config` 报 `Current stream profile is not support
+    /// hardware d2c process`，见 `examples/_depth_combo.rs` 的组合实测）；848×530 这一档
+    /// 能开、能对齐，深度帧再被 D2C 重投影成彩色分辨率。
+    /// **改动前务必 A/B**：同一场景两种配置各采 40 帧，比空场（`e11_empty_field.m`）
     /// 的 rms 与块均值，别只看图上清不清楚。
     pub stream_width: u32,
 
-    /// 深度流请求高度。默认 `800`。见 [`Self::stream_width`]。
+    /// 深度流请求高度。默认 `530`。见 [`Self::stream_width`]。
     pub stream_height: u32,
     /// 是否**应用**深度：`false` 时哪怕流开着也一次都不进深度分支
     pub enable: bool,
@@ -504,9 +525,12 @@ pub struct CameraDepthConfig {
     pub ring_dirs: usize,
     /// 环形有效深度点下限（少于它就不判定）
     pub min_ring_points: usize,
-    /// 孔心在 p 系的 `z` 允许偏差（mm）；超了说明孔不在工作面上（台阶/凹陷/凸起）
+    /// **当前未接线（改了不生效）**：孔心在 p 系的 `z` 允许偏差（mm）；超了说明孔不在
+    /// 工作面上（台阶/凹陷/凸起）。它和下面那条倾斜容差都没有读取点，只在 `validate()`
+    /// 里要求为正——当留档用，未参与判据。
     pub hole_z_tol_mm: f64,
-    /// 孔周围局部法向与工作面法向的夹角允许值（°）；超了说明孔在斜面/倒角上
+    /// **当前未接线（改了不生效）**：孔周围局部法向与工作面法向的夹角允许值（°）；
+    /// 超了说明孔在斜面/倒角上。同样只留档，未参与判据。
     pub hole_tilt_tol_deg: f64,
     /// `3.2` 相机深度建面的**时域降噪段数** `n`：把取到的帧按观测时间切成 `n` 段。
     ///
@@ -604,12 +628,14 @@ pub struct CameraDepthConfig {
     /// 惩罚的是控制网的二阶差分 `c[i−1] − 2c[i] + c[i+1]`，也就是曲率——它只抑制
     /// "不该有的起伏"，对整体平移与倾斜严格无偏。
     ///
-    /// **当前默认 `0.0`（关闭）**：Hilbert 输出顺序 + P2-13 精炼修复后做过 λ×cap 扫描
-    /// （离线，24770 点，Hilbert 序）：λ=0 最优（rms 1.5810 / 主体 1.4913 / 离群 3.15%），
-    /// λ 增大 rms、主体、离群总体变差（λ=1：1.6360/1.5441/3.29%；λ=10：1.6911/1.5623/4.88%；
-    /// λ=15：1.7275/1.5801/5.66%）。历史上默认 10 是为小样本下控制网在数据点之间摆动
-    /// （旧数据曲面 rms 3.375/5.384→2.250/2.293mm）；本版本拟合链带 Hilbert 固定顺序 +
-    /// 残差剔除 + P2-13 精炼，默认改为 0。需要正则化时取 1 左右即可。
+    /// **当前默认 `3.0`**：按**绝对精度**口径选（200803 离线 A/B `_p0_ab` / `_lam_proxy`）——
+    /// λ=0 的 3D RMS 5.797 / z 2.910mm，λ=3 的 3.525 / 1.791mm，λ=10 的 3.034 / 1.824mm。
+    /// 内部 rms 反而 λ=0 最好（1.353 vs 1.429）：那是拟合残差，看不到外推与偏置，
+    /// **不能拿内部指标选 λ**。Hilbert 固定顺序 + 残差剔除 + 精炼后做的 λ×cap 扫描
+    /// （离线，24770 点）也印证同一件事：λ=0 内部最优、λ 越大 rms 与离群越差
+    /// （λ=1：1.6360/1.5441/3.29%；λ=10：1.6911/1.5623/4.88%；λ=15：1.7275/1.5801/5.66%）。
+    /// 历史上默认 10 是为小样本下控制网在数据点之间摆动（旧数据曲面 rms 3.375/5.384→2.250/2.293mm）；
+    /// 现在拟合链带 Hilbert 固定顺序 + 残差剔除 + 精炼，需要正则化时取 1~3 即可。
     /// 范围 0~100；50 以上会把马鞍面的真实曲率也削平（旧实测 50→3.095、100→3.245mm）。
     pub nurbs_curv_k: f64,
 
@@ -617,8 +643,8 @@ pub struct CameraDepthConfig {
     ///
     /// 自适应按初审面的主体残差 `σ_body` 缩放曲率惩罚系数，噪声大时往上抬；本值是这条抬升的
     /// 上界。**设 `1.0` 即"噪声大时不加强、只在干净数据上减弱"**；下限 0.15 由实现夹住。
-    /// 默认 `1.5`。仅当 `nurbs_curv_k > 0` 时起作用（当前默认 λ=0 下不生效；λ 扫描中
-    /// cap 1.0 与 1.5 的 rms 差 ≤0.012mm，属次要因素）。
+    /// 默认 `1.5`。仅当 `nurbs_curv_k > 0` 时起作用（λ=0 时曲率惩罚整个关掉，谈不到倍率；
+    /// λ 扫描中 cap 1.0 与 1.5 的 rms 差 ≤0.012mm，属次要因素）。
     pub curv_factor_cap: f64,
 
     /// 多视位融合前的**低可信点 σ̂ 门限**（mm）：`point_sigma_mm` 大于它的点不进融合。
@@ -674,9 +700,10 @@ pub struct CameraDepthConfig {
     /// **平面度阈值**（mm）：点云到最佳拟合平面的 RMS 低于它即判为平面件，改用
     /// [`Self::planar_curv_k`]。`0` = 关闭自动降 λ。
     ///
-    /// `1.5` 取在纸盒与泡沫块量级（z 跨度 3.3mm 的泡沫块平面度约 1~2mm）：
-    /// 纸盒 λ=0 body 0.598 / λ=3 body 0.727，泡沫块 λ=0 rms 0.731 / λ=3 0.759——两件都是
-    /// λ=0 更好，而鞍面（平面度几十毫米）必须 λ=3。
+    /// 默认 `3.0`，取在纸盒与泡沫块量级（纸盒实测平面度 2.67mm、z 跨度 3.3mm 的泡沫块
+    /// 约 1~2mm）：纸盒 λ=0 body 0.598 / λ=3 body 0.727，泡沫块 λ=0 rms 0.731 / λ=3 0.759——
+    /// 两件都是 λ=0 更好，而鞍面（平面度几十毫米）必须 λ=3。近平面件靠
+    /// [`Self::planar_curv_k`] 单独降 λ，所以阈值只要"能把平面件和鞍面分开"。
     pub planar_planarity_mm: f64,
 }
 
@@ -713,7 +740,8 @@ pub struct VisionLimitsConfig {
     pub omega_max_deg_s: f64,
     /// 角加速度上限（deg/s²）
     pub alpha_max_deg_s2: f64,
-    /// 目标运动曲率半径下限（mm）：太小意味着急转，PBVS 跟不上
+    /// **当前未接线（改了不生效）**：目标运动曲率半径下限（mm）——太小意味着急转，
+    /// PBVS 跟不上。它只随 `vision::policy::Limits` 一路传递，没有任何判据读它。
     pub min_radius_mm: f64,
     /// 末端可达工作距离（相机到目标，mm）；0 = 不检查
     pub working_dist_min_mm: f64,
@@ -727,12 +755,17 @@ pub struct VisionLimitsConfig {
     pub normal_angle_max_deg: f64,
 }
 
+/// 视野软限（"能不动就不动"的触发判据）。
+///
+/// **整段当前未接线（改了不生效）**：采集/录制链里没有 FOV 软限这一步，两个字段都没有
+/// 读取点（`validate()` 里也没有它们的判据检查，只剩解析）。字段留着是为了不动现场已有配置。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VisionFovConfig {
-    /// 标称工作距下的视野半宽（mm）；0 = 不启用 FOV 软限（录制时就只会"能不动就不动"）
+    /// **当前未接线（改了不生效）**：标称工作距下的视野半宽（mm）；
+    /// 0 = 不启用 FOV 软限（录制时就只会"能不动就不动"）
     pub half_width_mm_at_nominal: f64,
-    /// 上式对应的标称工作距（mm）
+    /// **当前未接线（改了不生效）**：上式对应的标称工作距（mm）
     pub nominal_dist_mm: f64,
 }
 
@@ -994,16 +1027,14 @@ impl Default for CameraDepthConfig {
             // 默认：流开着（与旧版一致），但**不应用**——输出逐位不变。
             // 现场要启用深度增强改 `enable=true`；要连流一起关（省带宽/关 IR）改 `stream=false`。
             stream: true,
-            // **1280×800**：Gemini 305 的 IR 传感器（左彩色模组）原生就是 1280×800，
-            // 请求 640×480 会让 SDK 降采样视差图，`δd` 折算到毫米翻倍（`δz = z²/(fB)·δd`，
-            // 640 视口 12.34 mm/px、1280 视口 6.17 mm/px，见 `OrbbecFrameSource::new` 注释）。
-            // 这是 2026-12-14 改的默认值，依据是官方规格书 4.4 节「深度流支持 1280×800」，
-            // 以及"同尺寸 D2C 对齐几乎无损"这一条。**代价**：帧率可能从 30 掉到 15，
-            // 采集 40 帧的时间翻倍。**上线前必须做一次 A/B**（空场两种配置各 40 帧比 rms），
-            // 如果实测没改善（说明瓶颈在别处：视差匹配的亚像素精度、或参考面本身不平），
-            // 把这两行改回 640/480 即可。
-            stream_width: 1280,
-            stream_height: 800,
+            // **848×530**：与现场配置同档。这台相机上请求 1280×800 开不起 D2C 深度流
+            // （SDK 报 `Current stream profile is not support hardware d2c process`，
+            // 深度流一起崩就只剩单目链路），848×530 是官方支持的五档之一、现场能稳定出图，
+            // 深度帧仍会被 D2C 硬件对齐重投影成彩色分辨率（`vision.camera.width/height`）。
+            // 视差精度口径见 `CameraDepthConfig::stream_width` 的文档（`δz = z²/(fB)·δd`）。
+            // 真要换档位先按那里写的方式做 A/B（空场两种配置各 40 帧比 rms），别只看图清不清楚。
+            stream_width: 848,
+            stream_height: 530,
             enable: false,
             apply_pose: true,
             // 板最多 11×8=88 个角点，扣掉边缘/反光丢的深度，60 是"够拟合又不至于永远不过"的值。
@@ -1347,7 +1378,8 @@ pub struct ExecutionConfig {
 
     // 分段执行的起点偏差策略：第 2 段起的段首点必须与当前实际位置接近。
     pub segment_start_tolerance: f64,     // 允许的偏差（rad）；超出后按下面的开关处理
-    pub segment_start_auto_correct: bool, // true = 自动运动补齐；false = 打印偏差并等终端确认
+    // true = 自动运动补齐；false = 偏差超阈值即停止（不再询问，忙期无法读终端）
+    pub segment_start_auto_correct: bool,
     /// `auto` 模式下某段没有可用 automode 时的缺省方案。
     /// 0 = 不回退（直接报错，要求手选）；1~3 = 回退到该方案（默认 3）。
     pub segment_auto_fallback: u8,
@@ -1589,7 +1621,7 @@ impl AppConfig {
         {
             warnings.push(format!(
                 "planning.joint_jerk_bound={} 不在 (0, 1e5] 内（rad/s³，基准值，运行时再乘 global_scale）：\
-                 S 曲线的抖动/退化都由它决定，先按 250 量级给值",
+                 S 曲线的抖动/退化都由它决定，先按 100 量级给值",
                 p.joint_jerk_bound
             ));
         }
@@ -1736,7 +1768,8 @@ impl AppConfig {
                     || !(v.camera.depth.hole_tilt_tol_deg > 0.0)
                 {
                     warnings.push(format!(
-                        "vision.camera.depth 孔判据必须为正：hole_z_tol_mm={} / hole_tilt_tol_deg={}",
+                        "vision.camera.depth 孔判据必须为正（仅留档，未参与判据）：\
+                         hole_z_tol_mm={} / hole_tilt_tol_deg={}",
                         v.camera.depth.hole_z_tol_mm, v.camera.depth.hole_tilt_tol_deg
                     ));
                 }
@@ -1767,7 +1800,7 @@ impl AppConfig {
         }
         if !(0.0..=100.0).contains(&v.camera.depth.nurbs_curv_k) {
             warnings.push(format!(
-                "vision.camera.depth.nurbs_curv_k={} 不在 0~100：0 关闭曲率惩罚（当前默认，λ×cap 扫描最优），\
+                "vision.camera.depth.nurbs_curv_k={} 不在 0~100：0 关闭曲率惩罚（默认 3.0，按绝对精度口径取），\
                  50 以上会把马鞍面的真实曲率也削平",
                 v.camera.depth.nurbs_curv_k
             ));
@@ -1846,6 +1879,25 @@ impl AppConfig {
                 v.chase.trigger_frac, v.chase.target_frac
             ));
         }
+        // 未接线字段：校验照常跑，但改这些键**不会改变任何行为**。逐项说一句，
+        // 免得现场照着 `validate()` 的通过结果以为"已经生效"。
+        for key in [
+            "vision.fov.half_width_mm_at_nominal",
+            "vision.fov.nominal_dist_mm",
+            "vision.hole.min_roundness",
+            "vision.limits.min_radius_mm",
+            "vision.screw.table_path",
+            "vision.screw.mask_inflate_mm",
+            "vision.screw.radius_scale",
+            "vision.screw.height_margin_mm",
+            "vision.screw.stud_nut_factor",
+        ] {
+            warnings.push(format!("{key} 当前未生效：实现尚未读取该字段"));
+        }
+        warnings.push(
+            "vision.camera.depth.hole_z_tol_mm / hole_tilt_tol_deg 当前未生效：仅留档，未参与判据"
+                .to_string(),
+        );
         if let Some(p) = v.default_rel_pose {
             if quat_norm(&p[3..7]) < 0.99 || quat_norm(&p[3..7]) > 1.01 {
                 warnings.push(format!(
@@ -2118,7 +2170,7 @@ mod tests {
                 }
             }
         }
-        for section in ["planning", "execution", "analysis", "simulink", "tool", "vision"] {
+        for section in ["planning", "execution", "analysis", "simulink", "tool", "vision", "ui"] {
             walk(section, &doc[section], &def[section], &skip, &mut bad);
         }
         assert!(

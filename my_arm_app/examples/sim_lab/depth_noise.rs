@@ -341,6 +341,21 @@ pub struct NoiseModel {
     /// 桌面静态有效窗口 x∈[x_lo,x_hi]（闭区间，640 口径）；实机空场有效区约 x 65..583、有效率 78.7%
     pub table_x_lo: i32,
     pub table_x_hi: i32,
+    /// 单帧**空间成片同码**概率（逐行/逐列把本像素码值改成邻居的码值）。
+    /// 实机空场 640×400 上相邻像素同码率 43~56%（p50 相邻差 0 码、p90 8 码的双峰分布），
+    /// 而"帧−自身时序中位"同码只有 15%、时间白 → 不是时间锁存，是深度引擎在低纹理/稳定区
+    /// 输出成片常值（EXP-62 未对齐项"同码率 44% vs 7.8%"）。
+    pub spatial_copy: f64,
+    /// 空场稀有飞点：每帧每像素的触发概率（实机空场飞点率 0.263%，纯高斯尾几乎为 0）
+    pub p_rare_fly: f64,
+    /// 稀有飞点幅值 std（mm，正负对称）
+    pub sigma_rare_mm: f64,
+    /// 与风险/σ **解耦**的飞点概率（每帧每像素）。实机工件区 σ-飞点相关 0.748，而仿真纯按风险
+    /// 发飞点会到 0.95（"σ 大 ⇔ 飞点多"绑死）；独立成分把这两者分开，同时把飞点率抬到实机的 52%。
+    pub p_indep: f64,
+    /// 工件场景的桌面噪声乘子：实机工件在场时桌面受阴影/反射，σ 比空场高约 20%（1.272 vs 1.058），
+    /// 仿真桌面沿用空场参数会偏低。仅对 kind=1（桌面）生效，空场档（Baseline）保持 1.0。
+    pub table_scale_in_obj: f64,
 }
 
 impl NoiseModel {
@@ -349,16 +364,21 @@ impl NoiseModel {
         let mut m = Self {
             mode,
             sigma_med_mm: 1.06,
-            sigma_log_sd: 0.23,
+            // 实机空场 σ 分布 P50/P90/P99 = 1.058/1.433/2.396 → 比值 1.35；log-sd 0.23 会给出 ~1.6
+            sigma_log_sd: 0.14,
             a1: 0.8126,
-            sx1: 2.887,
-            sy1: 2.572,
+            // 实机空间 ACF ρ(1)=0.94、1/e 相关长度 x6.4/y5.6px、谱 α≈3.5；
+            // 原 2.9/2.6px 给出 5.3/4.7px、α≈2.2（高频偏多）
+            sx1: 3.60,
+            sy1: 3.20,
             a2: 0.1384,
-            sx2: 9.978,
-            sy2: 6.159,
-            sys_std_mm: 2.9,
-            sys_sx_px: 55.0,
-            sys_sy_px: 42.0,
+            sx2: 12.0,
+            sy2: 7.40,
+            sys_std_mm: 2.1,
+            // 固定面形要"低频大起伏 + 相邻极平滑"：实机空场中位图 std 4.6mm、相邻差 P50 0.05mm
+            // （1 码）、P90 0.4mm。相关长度 55px 时相邻差 ~2.6 码，空间同码率会明显偏低。
+            sys_sx_px: 200.0,
+            sys_sy_px: 160.0,
             obj_core_scale: 1.0,
             p_min: 0.0,
             p_span: 0.0,
@@ -370,6 +390,11 @@ impl NoiseModel {
             miss_span: 0.0,
             table_x_lo: 68,
             table_x_hi: 571,
+            spatial_copy: 1.0,
+            p_rare_fly: 0.0,
+            sigma_rare_mm: 6.5,
+            p_indep: 0.0,
+            table_scale_in_obj: 1.0,
         };
         match mode {
             NoiseMode::Clean => {
@@ -377,7 +402,10 @@ impl NoiseModel {
                 m.sigma_log_sd = 0.0;
                 m.sys_std_mm = 0.0;
             }
-            NoiseMode::Baseline => {}
+            NoiseMode::Baseline => {
+                // 空场稀有飞点尾部：实机空场飞点率 0.263%（|z−中位|>5mm），高斯 1.06mm 的尾部贡献≈0
+                m.p_rare_fly = 0.0075;
+            }
             NoiseMode::Mild => {
                 m.obj_core_scale = 1.10;
                 m.p_min = 0.03;
@@ -388,6 +416,9 @@ impl NoiseModel {
                 m.regional_bias_mm = 0.25;
                 m.miss_min = 0.01;
                 m.miss_span = 0.06;
+                m.p_indep = 0.12;
+                m.table_scale_in_obj = 1.25;
+                m.p_rare_fly = 0.0075;
             }
             NoiseMode::SevereV2 => {
                 m.obj_core_scale = 1.25;
@@ -399,6 +430,8 @@ impl NoiseModel {
                 m.regional_bias_mm = 0.0;
                 m.miss_min = 0.025;
                 m.miss_span = 0.13;
+                m.p_indep = 0.12;
+                m.table_scale_in_obj = 1.25;
             }
             NoiseMode::SevereV3 => {
                 // 与 V2 同核噪声/缺测/帧级结构；连续亚层误差收窄（层跳变占 80%），
@@ -413,6 +446,8 @@ impl NoiseModel {
                 m.regional_bias_mm = 0.0;
                 m.miss_min = 0.025;
                 m.miss_span = 0.13;
+                m.p_indep = 0.12;
+                m.table_scale_in_obj = 1.25;
             }
             NoiseMode::Severe => {
                 m.obj_core_scale = 1.25;
@@ -426,6 +461,9 @@ impl NoiseModel {
                 m.regional_bias_mm = 0.8;
                 m.miss_min = 0.025;
                 m.miss_span = 0.13;
+                m.p_indep = 0.12;
+                m.table_scale_in_obj = 1.25;
+                m.p_rare_fly = 0.0075;
             }
         }
         m
@@ -529,7 +567,12 @@ impl NoiseEngine {
         let mut sigma = vec![0.0f32; LW * LH];
         for (i, s) in sigma.iter_mut().enumerate() {
             let z = sens[i] as f64;
-            *s = (model.sigma_med_mm * (model.sigma_log_sd * z).exp()) as f32;
+            let mut base = model.sigma_med_mm * (model.sigma_log_sd * z).exp();
+            // 工件场景的桌面受阴影/反射，σ 比空场高约 20%；空场档 table_scale_in_obj=1.0 不受影响
+            if render.kind[i] == 1 {
+                base *= model.table_scale_in_obj;
+            }
+            *s = base as f32;
         }
         let sys = if model.sys_std_mm > 0.0 {
             colored_field(&mut rng, model.sys_sx_px, model.sys_sy_px, true)
@@ -649,7 +692,7 @@ impl NoiseEngine {
         }
         // 颜色化分量每帧独立重抽（时间白）；空间核拟合实机
         let mut g1 = colored_field(&mut self.rng, m.sx1, m.sy1, true);
-        let mut g2 = colored_field(&mut self.rng, m.sx2, m.sy2, true);
+        let g2 = colored_field(&mut self.rng, m.sx2, m.sy2, true);
         let mut iid = vec![0.0f32; LW * LH];
         for v in &mut iid {
             *v = self.rng.normal() as f32;
@@ -733,7 +776,7 @@ impl NoiseEngine {
                         // V3 的层跳变是离散几何错配，不随帧级强度乘子缩放（那是相机信噪比起伏）；
                         // 连续亚层误差仍按 V2 处理。
                         let mut layer_shift = 0.0f64;
-                        let p_out = m.p_min + m.p_span * r.powf(m.p_pow);
+                        let p_out = (m.p_min + m.p_span * r.powf(m.p_pow) + m.p_indep * (1.0 - r) * self.rng.unit()).min(1.0);
                         if self.rng.unit() < p_out {
                             if is_v3 && self.rng.unit() < V3_LAYER_W {
                                 let u = field_cdf(layer_k[i] as f64);
@@ -760,7 +803,7 @@ impl NoiseEngine {
                         valid = false;
                     }
                     e = e * m.obj_core_scale + m.regional_bias_mm * (2.0 * r - 1.0);
-                    let p_out = m.p_min + m.p_span * r.powf(m.p_pow);
+                    let p_out = (m.p_min + m.p_span * r.powf(m.p_pow) + m.p_indep * (1.0 - r) * self.rng.unit()).min(1.0);
                     if self.rng.unit() < p_out {
                         let s_out = m.out_min_mm + m.out_span_mm * r;
                         e += self.rng.noise(s_out);
@@ -770,8 +813,25 @@ impl NoiseEngine {
             if !valid {
                 continue;
             }
+            // 空场稀有飞点尾部（实机飞点率 0.263%，高斯尾≈0）；只在更新帧加，
+            // 否则飞点会被"不更新"帧反复复制成持续坏点。
+            if k == 1 && m.p_rare_fly > 0.0 && self.rng.unit() < m.p_rare_fly {
+                e += self.rng.noise(m.sigma_rare_mm);
+            }
             let z = self.true_z[i] as f64 + e;
-            out[i] = (z * 10.0).round().clamp(1.0, 65534.0) as u16;
+            let code = (z * 10.0).round().clamp(1.0, 65534.0) as u16;
+            out[i] = code;
+            // 空间成片同码：2×2 块内取左上角（实机相邻同码 43~56% 的来源，x/y 对称）。
+            // 放在"逐帧独立噪声"之后做，不改每个像素的时间统计（σ/lag1 保持）。
+            if m.spatial_copy > 0.0 {
+                let (px, py) = (i % LW, i / LW);
+                if px % 2 == 1 && out[i - 1] != 0 && self.rng.unit() < m.spatial_copy {
+                    out[i] = out[i - 1];
+                }
+                if py % 2 == 1 && out[i - LW] != 0 && self.rng.unit() < m.spatial_copy {
+                    out[i] = out[i - LW];
+                }
+            }
         }
         self.frames_done += 1;
         out
@@ -853,8 +913,8 @@ pub fn r33noise(out: &Path) -> Result<String> {
     let mut o = String::new();
     o.push_str("### R33 · 实机标定的区域性不可信深度噪声模型\n\n");
     o.push_str("**标定输入**：`_analysis/R33_analyze_20261215_01/data/e1_real_noise.json`（40 帧，640×400 潜分辨率；1280×800 四相位 100% 同码）。\n\n");
-    o.push_str("| 档位 | σ_med_table(mm) | σ_log sd | a1 | sx1/sy1(px) | a2 | sx2/sy2(px) | w_white | sys(mm) | 工件核倍数 | p_out(r) | σ_out(r) mm | 区域偏置 mm | m_miss(r) |\n");
-    o.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    o.push_str("| 档位 | σ_med_table(mm) | σ_log sd | a1 | sx1/sy1(px) | a2 | sx2/sy2(px) | w_white | sys(mm) | 工件核倍数 | p_out(r) | σ_out(r) mm | 区域偏置 mm | m_miss(r) | 空间同码 p | 稀有飞点 p/σ |\n");
+    o.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     let mut frames_total = 0usize;
     let n_e1 = 40usize;
     let cases: [(&str, NoiseMode, bool); 7] = [
@@ -869,10 +929,11 @@ pub fn r33noise(out: &Path) -> Result<String> {
     for (idx, (name, mode, table_only)) in cases.iter().enumerate() {
         let model = NoiseModel::for_mode(*mode);
         o.push_str(&format!(
-            "| {name} | {:.2} | {:.2} | {:.4} | {:.3}/{:.3} | {:.4} | {:.3}/{:.3} | {:.4} | {:.2} | {:.2} | {:.3}+{:.3}·r^{:.2} | {:.1}+{:.1}·r | ±{:.2} | {:.2}+{:.2}·r |\n",
+            "| {name} | {:.2} | {:.2} | {:.4} | {:.3}/{:.3} | {:.4} | {:.3}/{:.3} | {:.4} | {:.2} | {:.2} | {:.3}+{:.3}·r^{:.2} | {:.1}+{:.1}·r | ±{:.2} | {:.2}+{:.2}·r | {:.2} | {:.4}/{:.0}mm |\n",
             model.sigma_med_mm, model.sigma_log_sd, model.a1, model.sx1, model.sy1, model.a2, model.sx2, model.sy2,
             (1.0 - model.a1 - model.a2).max(0.0), model.sys_std_mm, model.obj_core_scale, model.p_min, model.p_span, model.p_pow,
-            model.out_min_mm, model.out_span_mm, model.regional_bias_mm, model.miss_min, model.miss_span));
+            model.out_min_mm, model.out_span_mm, model.regional_bias_mm, model.miss_min, model.miss_span,
+            model.spatial_copy, model.p_rare_fly, model.sigma_rare_mm));
         let render = if *table_only { render_table_only() } else { render_saddle(&pose_of(ViewSpec::new(0.0, 0.0)), &intr) };
         let mut eng = NoiseEngine::new(model, &render, 0x5233_0000 + idx as u64 * 7919 + 17);
         let mut stack: Vec<Vec<u16>> = Vec::with_capacity(n_e1);
@@ -891,7 +952,10 @@ pub fn r33noise(out: &Path) -> Result<String> {
     let _ = dir;
     o.push_str(&format!("\n- 共生成 {frames_total} 帧 × 1280×800 uint16 原始码，位于 `{}`。\n", out.join("synth").display()));
     o.push_str("- 风险场：16px 控制网格上的独立均匀值双线性插值（空间成片），每个视位独立抽样；同视位所有帧共用（区域不可信持续存在）。\n");
-    o.push_str("- 每帧重抽颜色化高斯场与粗大误差（时间白）；固定系统面形逐视位固定。\n");
+    o.push_str("- 每帧重抽颜色化高斯场与粗大误差（时间白，lag1≈0）；固定系统面形逐视位固定。\n");
+    o.push_str("- **空间成片同码（2026-12-19 补）**：输出码按 2×2 块取左上角共享，复现实机 640×400 上相邻像素同码 43~56%（实机相邻差 p50=0 码、p90=8 码的双峰分布）。只改单帧空间相关，不改逐像素时间统计。\n");
+    o.push_str("- **空场稀有飞点（2026-12-19 补）**：Baseline 档每帧每桌面像素 p=0.0075、幅值 σ=6.5mm 的稀有飞点，匹配实机飞点率 0.263%~0.367%（纯高斯尾≈0）。\n");
+    o.push_str("- **固定面形与 σ 分布（2026-12-19 校）**：`sys` 相关长度 55/42px → 200/160px（实机中位图相邻差 p50=0.05、p90=0.40mm，原参数相邻差 ~2.6 码偏大）；`sigma_log_sd` 0.23 → 0.14（实机空场 σ P50/P90/P99 = 1.058/1.433/2.396，仿真 1.07/1.54/2.57）。\n");
     o.push_str(&format!("\n**SevereV2 实机残余结构扩展**（`empty_v2` / `workpiece_v2`）：\n- 工件重尾发射改为右偏两片正态 split-normal，右/左尺度比 k={V2_OUTLIER_SKEW_K}（方差保持 σ_out²）；风险正偏置 {V2_BIAS_POS_MM}·r^{V2_BIAS_POS_POW} mm（旧 ±0.8(2r−1) 对称偏置关闭）。\n- 逐帧公共强度 S_t=exp({V2_FRAME_SCALE_LOG_SD}·z−σ²/2)；逐帧公共偏置 N(0,{V2_FRAME_BIAS_SD_MM}² mm)、与强度 latent 相关 {V2_FRAME_BIAS_CORR}；仅作用于工件区噪声，帧间独立。\n- 工件缺测二状态短时持续：缺测后下一帧仍缺测概率 {V2_MISS_PERSIST}；由有效态进入概率按目标边际 m(r) 换算，逐帧有效率调制 exp({V2_FRAME_MISS_SENS}·z)。\n- 桌面热像素：约 {:.0}% 有效桌面像素为易失效像素（边界带权重 {V2_TABLE_HOT_EDGE_WEIGHT}），每帧激活概率 {V2_TABLE_HOT_Q0}×exp({V2_TABLE_FRAME_LOG_SD}·z_t)；失效幅值为两片正态混合（{:.0}% σ={V2_TABLE_HOT_NARROW_SIGMA_MM}mm + {:.0}% σ={V2_TABLE_HOT_WIDE_SIGMA_MM}mm，k={V2_TABLE_HOT_K}）。\n",100.0*V2_TABLE_HOT_FRACTION_TOTAL,100.0*(1.0-V2_TABLE_HOT_WIDE_WEIGHT),100.0*V2_TABLE_HOT_WIDE_WEIGHT));
     o.push_str("\n**SevereV3 视差层跳变扩展**（`empty_v3` / `workpiece_v3`）：在 V2 全部结构之上，工件区粗大误差事件中 ");
     o.push_str(&format!("{:.0}%", 100.0 * V3_LAYER_W));

@@ -633,7 +633,15 @@ pub fn run_auto_samples(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<(
         .clone()
         .context("内参未标定：请先做 2.1")?;
     let save_dir = crate::vision::evidence_dir(cfg, "plane_auto");
-    std::fs::create_dir_all(&save_dir).ok();
+    // 取证目录建不出来不该挡住标定（标定结果本身会落盘到校准目录），但不能静默：
+    // 现场复盘时"没有截图"必须能追到"目录建失败"而不是以为程序没拍。
+    if let Err(e) = std::fs::create_dir_all(&save_dir) {
+        println!(
+            "[平面标定] 警告：取证目录 {} 创建失败（{}），本次不保存自动采样的截图",
+            save_dir.display(),
+            e
+        );
+    }
 
     let src = camera::src_slot();
     // 曝光自适应：自动遍历要走 21 个位姿，开跑前先保证"当前位姿能检出板"。

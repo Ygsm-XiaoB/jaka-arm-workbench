@@ -342,6 +342,10 @@ pub fn detect_and_solve(
 ///
 /// **公式**：把灰度直方图按阈值 `t` 分成两类，令 `w0/w1` 为两类像素占比、`μ0/μ1` 为均值，
 /// 取使 `σ²(t) = w0·w1·(μ0 − μ1)²` 最大的 `t`。对光照均匀的棋盘格（黑白双峰）很稳。
+///
+/// 返回的 `t` 属于**暗类**：判暗必须写 `gray <= t`。写成 `gray < t` 会把整级 `gray == t`
+/// 的像素划给亮类——双峰干净图（如 `{20, 220}`）解出 `t=20` 时暗像素数为 0，
+/// 整帧判"黑格不足"。[`feature_detect`] 侧为同一问题显式 `+1`，两处口径必须一致。
 pub fn otsu_threshold(gray: &[u8]) -> u8 {
     let mut hist = [0usize; 256];
     for &p in gray {
@@ -401,7 +405,7 @@ fn label_dark_components(
     const MAX_COMPONENTS: usize = 20_000;
 
     for start in 0..n {
-        if visited[start] || gray[start] >= thresh {
+        if visited[start] || gray[start] > thresh {
             continue;
         }
         stack.clear();
@@ -428,28 +432,28 @@ fn label_dark_components(
             }
             if x > 0 {
                 let j = i - 1;
-                if !visited[j] && gray[j] < thresh {
+                if !visited[j] && gray[j] <= thresh {
                     visited[j] = true;
                     stack.push(j as u32);
                 }
             }
             if x + 1 < w {
                 let j = i + 1;
-                if !visited[j] && gray[j] < thresh {
+                if !visited[j] && gray[j] <= thresh {
                     visited[j] = true;
                     stack.push(j as u32);
                 }
             }
             if y > 0 {
                 let j = i - w;
-                if !visited[j] && gray[j] < thresh {
+                if !visited[j] && gray[j] <= thresh {
                     visited[j] = true;
                     stack.push(j as u32);
                 }
             }
             if y + 1 < h {
                 let j = i + w;
-                if !visited[j] && gray[j] < thresh {
+                if !visited[j] && gray[j] <= thresh {
                     visited[j] = true;
                     stack.push(j as u32);
                 }
@@ -1430,6 +1434,18 @@ mod tests {
         let t = otsu_threshold(&img);
         assert!(t >= 20 && t < 220, "阈值 {} 不落在两峰之间", t);
     }
+
+    /// 阈值 `t` 属于暗类：`label_dark_components` 必须把 `gray == t` 的像素算进暗域。
+    /// 双峰图 `{20,220}` 解出 `t=20`，若判暗写成 `gray < t` 则暗像素数为 0、整帧判失败。
+    #[test]
+    fn otsu_dark_includes_threshold_level() {
+        let mut img = vec![20u8; 100];
+        img.extend(vec![220u8; 100]);
+        let t = otsu_threshold(&img);
+        let comps = label_dark_components(&img, 10, 20, t, 1.0, 1.0e9);
+        assert_eq!(comps.len(), 1, "阈值 {} 下暗连通域数应为 1", t);
+    }
+
 
     #[test]
     fn hull_of_square() {

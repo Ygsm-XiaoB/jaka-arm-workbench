@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use libjaka::JakaA5;
 
-use super::robot_io::{LockExt, read_robot_state};
+use super::robot_io::{LockExt, push_joints_rad, read_robot_state};
 use crate::config::ExecutionConfig;
+use crate::public::utils::{SAMPLE_FRESH_MS, max_joint_diff};
 
 /// 队列背压等待：队列未满就放行，满了就等。
 ///
@@ -85,19 +86,16 @@ pub(crate) fn wait_until_queue_ready(
         }
         // UDP 分支：读关节状态，拿不到可用数据（推送过期/非有限数）则 None
         let current_q = match state_arc.read() {
-            Ok(state) => {
-                // 新鲜度只看 recv_at/is_fresh，不看数值：J1≈J2≈0 是合法姿态，
-                // 按"关节角全 0"判无效会把零位附近的真实推送当成坏包丢掉。
-                let fresh = state.is_fresh(Duration::from_millis(50)) && state.has_valid_joints();
-                if fresh {
+            Ok(state) => match push_joints_rad(&state, Duration::from_millis(SAMPLE_FRESH_MS)) {
+                Some(q_rad) => {
                     udp_fail_count = 0;
-                    let q_deg: [f64; 6] = state.joint_actual_position[..6].try_into().unwrap();
-                    Some(q_deg.map(|f| f.to_radians()))
-                } else {
+                    Some(q_rad)
+                }
+                None => {
                     udp_fail_count += 1;
                     None
                 }
-            }
+            },
             Err(_) => {
                 udp_fail_count += 1;
                 None
@@ -105,13 +103,7 @@ pub(crate) fn wait_until_queue_ready(
         };
 
         if let Some(current_q) = current_q {
-            let mut max_diff: f64 = 0.0;
-            for j in 0..6 {
-                let diff = (target[j] - current_q[j]).abs();
-                if diff > max_diff {
-                    max_diff = diff;
-                }
-            }
+            let max_diff = max_joint_diff(target, &current_q);
             // 最大关节差不超过放行窗口 → 空一小会儿后放行（让插补器吃满当前指令）
             if max_diff <= max_delta {
                 std::thread::sleep(Duration::from_millis(cfg.queue_pass_sleep_ms));
@@ -129,13 +121,7 @@ pub(crate) fn wait_until_queue_ready(
             }
             match read_robot_state(robot) {
                 Ok(q_tcp) => {
-                    let mut max_diff: f64 = 0.0;
-                    for j in 0..6 {
-                        let diff = (target[j] - q_tcp[j]).abs();
-                        if diff > max_diff {
-                            max_diff = diff;
-                        }
-                    }
+                    let max_diff = max_joint_diff(target, &q_tcp);
                     if max_diff <= max_delta {
                         std::thread::sleep(Duration::from_millis(cfg.queue_pass_sleep_ms));
                         return Ok(());

@@ -475,13 +475,40 @@ impl ProcessFile {
     }
 
     /// 写盘：**显式 UTF-8**（`serde_json` 不会转义中文）。
+    ///
+    /// 原子写：先写同目录的 `<path>.tmp`、`sync_all` 落盘，再 `rename` 覆盖正式文件。
+    /// 直接 `fs::write` 会先截断再写，写盘期间掉电/磁盘满/进程被杀会留下半截 JSON，
+    /// 而这个文件承载全部点位、工序、观测与障碍——丢一次就是整批标注不可恢复。
     pub fn save(&self, path: &str) -> Result<()> {
         if let Some(parent) = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("创建工序文件目录失败：{}", parent.display()))?;
         }
         let text = serde_json::to_string_pretty(self).context("序列化工序文件失败")?;
-        std::fs::write(path, text).with_context(|| format!("写出工序文件失败：{path}"))?;
+        let target = Path::new(path);
+        let tmp = target.with_extension(format!(
+            "{}tmp",
+            target
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!("{e}."))
+                .unwrap_or_default()
+        ));
+        {
+            let mut file = std::fs::File::create(&tmp)
+                .with_context(|| format!("创建临时文件失败：{}", tmp.display()))?;
+            std::io::Write::write_all(&mut file, text.as_bytes())
+                .with_context(|| format!("写入临时文件失败：{}", tmp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("落盘临时文件失败：{}", tmp.display()))?;
+        }
+        std::fs::rename(&tmp, target).with_context(|| {
+            format!(
+                "替换工序文件失败：{} → {}（临时文件保留，可手工恢复）",
+                tmp.display(),
+                target.display()
+            )
+        })?;
         Ok(())
     }
 

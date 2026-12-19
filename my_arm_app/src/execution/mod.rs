@@ -2,12 +2,12 @@
 //!
 //! 模块划分：
 //! - [`types`]：轨迹文件（schema 3）结构与加载
-//! - [`statics`] / [`cmd_channel`]：进程级共享量（FK 缓存、`q_cmd` 通道、跳帧统计）
+//! - [`statics`] / [`cmd_channel`]：进程级共享量（FK 缓存、`q_cmd` 通道、落后统计）
 //! - [`robot_io`]：容错加锁、关节角读取、状态保存、到位轮询
 //! - [`fk`]：关节角 → 末端位姿（含欧拉角连续性）
 //! - [`record`]：实机记录线程（schema=2 JSON）
 //! - [`backpressure`] / [`push_fields`] / [`servo_diag`]：队列背压、推送裁剪、逐帧诊断
-//! - [`schemes`]：五个执行方案各一文件
+//! - [`schemes`]：三个执行方案各一文件（1 PTP 直达 / 2 笛卡尔过渡 / 3 伺服透传）
 //!
 //! 仿真（场景 + 回放）不在本模块：见 [`crate::sim`]。
 //!

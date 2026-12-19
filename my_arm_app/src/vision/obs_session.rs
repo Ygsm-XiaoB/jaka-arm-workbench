@@ -289,7 +289,7 @@ impl DetectMode {
 /// 副作用：会临时占用相机源（结束后恢复预览）；落盘时把本批**合并**进 `points[]` 与
 /// `observations[]`（也可以选"替换"），落盘后先问要不要继续下一批，全部拍完才问生成轨迹。
 ///
-/// `mode = DryRun` 时**不落盘、不交互**，识别到筛查完就返回 `batch.obs`——
+/// `mode = DryRun` 时**不落盘、不交互**，识别到筛查完就返回 `DetectBatch::batch.obs`——
 /// 这条路径给 `3.2` 复用（同一套取帧/试板/投影/板区/归并/筛查，不再另写一份）。
 /// 本次识别使用的检测后端。
 ///
@@ -370,6 +370,56 @@ fn detect_frame(
     }
 }
 
+/// 一次识别会话的上下文：从"取帧"到"落盘"各阶段共用。
+///
+/// 阶段之间只传这一个结构（外加每批的 [`DetectBatch`]），不靠十几个参数在函数间搬运。
+struct DetectSession {
+    file: ProcessFile,
+    surface: Surface,
+    intr: crate::config::CameraIntrinsics,
+    /// 建面时落盘的 `p` 系位姿（`surface.t_b_p`）
+    t_b_p: Iso,
+    /// 本批的法兰位姿；手外相机 / 手眼未标定时为 `None`
+    t_b_f: Option<Iso>,
+    /// 相机 ← `p` 系（mm）：射线、深度判读、预览轴都用它
+    t_ci_p: Iso,
+    /// 相机源槽位：只在现场抓帧那一阶段被取走，抓完原样放回
+    src: Option<Box<dyn crate::vision::frame::FrameSource>>,
+    backend: DetectBackend,
+}
+
+/// 一批的中间量：逐帧检出、像素域检出、归并筛查后的落盘点位。
+struct DetectBatch {
+    /// 逐帧检出（已投影到面、已做深度判读，未归并）
+    rows: Vec<LandedObs>,
+    /// **像素域检出**（未投影，全部保留）。多视位融合时融合前还没有面：
+    /// 按旧面投影的结果会成片落在域外（现场日志里"因面域外丢弃 197 个"），
+    /// 所以融合后要用这份像素坐标配**新面**重新投影成工作点。
+    pixel_dets: Vec<FeatureObs>,
+    batch: Batch,
+    /// 深度判读失败原因计数（只在深度开关打开时统计）
+    depth_miss: std::collections::BTreeMap<crate::vision::depth::DepthMiss, usize>,
+}
+
+impl DetectBatch {
+    fn new(surface_id: &str) -> Self {
+        Self {
+            rows: Vec::new(),
+            pixel_dets: Vec::new(),
+            batch: Batch {
+                surface_id: surface_id.to_string(),
+                ..Default::default()
+            },
+            depth_miss: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// 3.3 / 3.2 的统一入口。只做编排：准备会话 → 取帧投影 → 筛查 → 落盘 → 收尾。
+///
+/// 各阶段见 [`open_session`] / [`declare_run`] / [`gather_and_project`] /
+/// [`finish_gather`] / [`screen_and_merge`] / [`adjust_and_prompt`] / [`write_back`] /
+/// [`continue_or_finish`]。提前返回一律是"本帧没检出 / 本批不落盘"这两种正常结局。
 pub fn run_detect(
     cfg: &AppConfig,
     // 机器人句柄**只在调用方没给相机位姿时**才用得上（见下面 `t_b_ci` 那一段）。
@@ -383,9 +433,57 @@ pub fn run_detect(
     pre_frames: Option<&[crate::vision::Frame]>,
     pre_t_b_ci: Option<Iso>,
 ) -> Result<(Vec<LandedObs>, Iso, Vec<FeatureObs>)> {
+    let mut session = open_session(cfg, robot, backend, pre_frames, pre_t_b_ci)?;
+    let (kcfg, want, cam_pos) = declare_run(cfg, &session, kinds, mode);
+    let mut batch = DetectBatch::new(&session.surface.surface_id);
+
+    gather_and_project(
+        cfg,
+        mode,
+        kinds,
+        &mut session,
+        &mut batch,
+        kcfg,
+        want,
+        cam_pos,
+        pre_frames,
+    )?;
+    if finish_gather(cfg, mode, &batch)? {
+        return Ok((Vec::new(), session.t_ci_p, batch.pixel_dets));
+    }
+    let Some(min_frames) = screen_and_merge(cfg, mode, &mut batch, want)? else {
+        return Ok((Vec::new(), session.t_ci_p, batch.pixel_dets));
+    };
+    // 只识别（`3.2` 粗/精定位）：筛查完就交结果，不写文件、不问"下一批"
+    if mode == DetectMode::DryRun {
+        return Ok((
+            std::mem::take(&mut batch.batch.obs),
+            session.t_ci_p,
+            batch.pixel_dets,
+        ));
+    }
+    let Some(calibrated) = adjust_and_prompt(cfg, &mut session, &mut batch, min_frames)? else {
+        println!("[识别] 本批不落盘：{} 未改动", cfg.paths.process_targets_json);
+        return Ok((Vec::new(), session.t_ci_p, batch.pixel_dets));
+    };
+    write_back(cfg, &mut session, &batch, calibrated)?;
+    continue_or_finish(cfg, robot, kinds, session.backend, &session.file)?;
+    Ok((Vec::new(), session.t_ci_p, batch.pixel_dets))
+}
+
+/// 打开会话：标定闸门、工序文件与面、内参、手眼、相机位姿、相机源、板绝对锚。
+///
+/// 板绝对锚在这里就生效（它要改的是 `T_b_ci`，必须在反投影**之前**落地）。
+fn open_session(
+    cfg: &AppConfig,
+    robot: Option<&std::sync::Arc<std::sync::Mutex<libjaka::JakaA5>>>,
+    backend: Option<DetectBackend>,
+    pre_frames: Option<&[crate::vision::Frame]>,
+    pre_t_b_ci: Option<Iso>,
+) -> Result<DetectSession> {
     let backend = backend.unwrap_or_else(|| DetectBackend::from_config(&cfg.vision.detect.backend));
     crate::vision::ensure_calibrated(cfg)?;
-    let mut file = crate::planning::work::load_for_update(cfg)?;
+    let file = crate::planning::work::load_for_update(cfg)?;
     let surface = file
         .plane
         .clone()
@@ -482,6 +580,25 @@ pub fn run_detect(
     // 相机 ← `p` 系（mm）：射线、深度判读、预览轴都用它
     let t_ci_p = t_b_ci_eff.inverse() * t_b_p;
 
+    Ok(DetectSession {
+        file,
+        surface,
+        intr,
+        t_b_p,
+        t_b_f,
+        t_ci_p,
+        src: src_opt,
+        backend,
+    })
+}
+
+/// 打印本次识别的标题与所用面，解析二值化/面积参数、连拍帧数与光心。
+fn declare_run(
+    cfg: &AppConfig,
+    s: &DetectSession,
+    kinds: &[FeatureKind],
+    mode: DetectMode,
+) -> (KindCfg, usize, na::Vector3<f64>) {
     let names: Vec<&str> = kinds.iter().map(|k| k.title()).collect();
     if mode == DetectMode::DryRun {
         // 3.2 建面前的预检。**各视位只把它当掩膜用**：挖掉螺钉/凸台/孔，让面拟合干净；
@@ -503,8 +620,8 @@ pub fn run_detect(
     }
     println!(
         "[识别] 使用面 surface_id={}（{} 片）；点会落在**同一张面**上",
-        if surface.surface_id.is_empty() { "（未建，按基准面）" } else { surface.surface_id.as_str() },
-        surface.patches.len()
+        if s.surface.surface_id.is_empty() { "（未建，按基准面）" } else { s.surface.surface_id.as_str() },
+        s.surface.patches.len()
     );
 
     // 二值化阈值与面积门槛走 `vision.hole`（现场就在 config.json 里调这两个）；
@@ -520,34 +637,41 @@ pub fn run_detect(
     // 光心在 `p` 系（米）：`t_ci_p` 是「`p` → 相机」，它的 `translation` 是 `t = −Rᵀ·eye`，
     // **不是光心**；光心是逆变换的平移（与 `project_to_surface` 同一口径，正对时两者恰好相等）。
     let cam_pos = {
-        let mut t = t_ci_p;
+        let mut t = s.t_ci_p;
         t.translation.vector *= 0.001;
         t.inverse().translation.vector
     };
-    let mut rows: Vec<LandedObs> = Vec::new();
-    // **像素域检出**（未投影，全部保留）。多视位融合时融合前还没有面：
-    // 按旧面投影的结果会成片落在域外（现场日志里"因面域外丢弃 197 个"），
-    // 所以融合后要用这份像素坐标配**新面**重新投影成工作点。
-    let mut pixel_dets: Vec<FeatureObs> = Vec::new();
+    (kcfg, want, cam_pos)
+}
+
+/// 现场抓帧（或用外部帧）→ 检测 → 投影到面，把逐帧检出攒进 `b`。
+///
+/// 结束时把取走的相机源**原样放回**槽位（见下面的长注释）。
+fn gather_and_project(
+    cfg: &AppConfig,
+    mode: DetectMode,
+    kinds: &[FeatureKind],
+    s: &mut DetectSession,
+    b: &mut DetectBatch,
+    kcfg: KindCfg,
+    want: usize,
+    cam_pos: na::Vector3<f64>,
+    pre_frames: Option<&[crate::vision::Frame]>,
+) -> Result<()> {
+    let backend = s.backend;
     // 深度判读：`(u,v)` 恒在 `p` 系，开关键制
     let report_depth = cfg.vision.camera.depth.enable && cfg.vision.camera.depth.apply_hole;
-    let mut depth_miss: std::collections::BTreeMap<crate::vision::depth::DepthMiss, usize> =
-        std::collections::BTreeMap::new();
-    let mut batch = Batch {
-        surface_id: surface.surface_id.clone(),
-        ..Default::default()
-    };
     // 取帧落盘：所有批次共用一个 `capture/` 目录，文件名带时间戳与全局编号
     // （见 `vision/capture.rs`）。失败只打印、不影响识别主流程。
     let mut capture_sink = if cfg.vision.capture.enable {
         match crate::vision::capture::Sink::new(cfg) {
-            Ok(s) => {
+            Ok(sink) => {
                 println!(
                     "[抓拍] 落盘目录 {}（本批编号自 {:04} 起）",
-                    s.dir().display(),
-                    s.next_index()
+                    sink.dir().display(),
+                    sink.next_index()
                 );
-                Some(s)
+                Some(sink)
             }
             Err(e) => {
                 println!("[抓拍] 落盘目录准备失败（{e:#}）：本批不落图");
@@ -558,7 +682,7 @@ pub fn run_detect(
         None
     };
     {
-        // 相机源已在上面取好（`src_opt`）：板锚要用它，识别取帧也用它。
+        // 相机源已在 `open_session` 里取好（`DetectSession::src`）：板锚要用它，识别取帧也用它。
         let mut frames_used = 0usize;
         for _ in 0..want {
             // 帧的来源：外部传入（`3.2` 的一次取帧）优先，否则现场抓
@@ -569,7 +693,7 @@ pub fn run_detect(
                     None => break,
                 }
             } else {
-                grabbed = match src_opt
+                grabbed = match s.src
                     .as_mut()
                     .expect("现场路径必须有相机源")
                     .grab()?
@@ -581,8 +705,8 @@ pub fn run_detect(
             };
             frames_used += 1;
             let det = detect_frame(cfg, frame, kinds, &kcfg, backend)?;
-            // 先留一份像素坐标：下面投影失败的检出不会进 `rows`，但融合后还要用
-            pixel_dets.extend(det.iter().cloned());
+            // 先留一份像素坐标：下面投影失败的检出不会进 `b.rows`，但融合后还要用
+            b.pixel_dets.extend(det.iter().cloned());
             // 旁挂侧车：原图 + 像素坐标/半径/类型（供训练与复盘；`observations[]` 只有毫米坐标）
             if let Some(sink) = capture_sink.as_mut() {
                 if frames_used <= cfg.vision.capture.max_frames {
@@ -595,19 +719,19 @@ pub fn run_detect(
                 let Some((u, v, p_p)) = project_to_surface(
                     d.u_px,
                     d.v_px,
-                    &intr,
-                    &t_ci_p,
-                    &surface,
+                    &s.intr,
+                    &s.t_ci_p,
+                    &s.surface,
                     // 识别阶段还不知道这个特征是不是螺钉头，一律按"点在面上"投影；
                     // 人工标注之后的精确重投影才带 `lift = h_eff`。
                     0.0,
                 )
                 else {
-                    batch.dropped += 1;
+                    b.batch.dropped += 1;
                     continue;
                 };
                 // 不在这里判板区：`project_to_surface` 走 `hit_ray`，域外（含板区那种落在面
-                // 定义域之外的）根本交不到面，已经被计入 `batch.dropped`。判据统一成"在不在
+                // 定义域之外的）根本交不到面，已经被计入 `b.batch.dropped`。判据统一成"在不在
                 // 工作面定义域内"，比按标定板占地画一个矩形更贴近真实语义。
                 // 深度判读（只对圆孔）：给 `observations[]` 留下真实面高与局部法向。
                 // **不改 (u,v)**——点位由面求交给（面点同源），深度只作诊断留档。
@@ -618,20 +742,20 @@ pub fn run_detect(
                         d.u_px,
                         d.v_px,
                         d.radius_px.unwrap_or(0.0),
-                        &intr,
-                        &t_ci_p,
+                        &s.intr,
+                        &s.t_ci_p,
                         &cfg.vision.camera.depth,
                     ) {
                         Ok(dd) => hole_depth = Some(dd),
-                        Err(m) => *depth_miss.entry(m).or_insert(0) += 1,
+                        Err(m) => *b.depth_miss.entry(m).or_insert(0) += 1,
                     }
                 }
                 // 像素半径 → 毫米：物方尺寸 ≈ r_px / fx × 相机到该点的距离（经典针孔近似）
                 let radius_mm = d
                     .radius_px
-                    .map(|r| r / intr.fx * ((p_p - cam_pos).norm() * 1000.0))
+                    .map(|r| r / s.intr.fx * ((p_p - cam_pos).norm() * 1000.0))
                     .unwrap_or(0.0);
-                rows.push(LandedObs {
+                b.rows.push(LandedObs {
                     kind: d.kind.clone(),
                     u_mm: u,
                     v_mm: v,
@@ -654,29 +778,39 @@ pub fn run_detect(
     }
     // 现场路径：把取走的源**原样放回槽位**，不要先置空再让 `ensure_preview_source` 重开。
     //
-    // `ensure_preview_source` 内部是先 `take_source` 再 `open_src`：此刻 `src_opt` 还活着、
+    // `ensure_preview_source` 内部是先 `take_source` 再 `open_src`：此刻 `s.src` 还活着、
     // 设备仍被它占着，重开必然失败，而那条路径是**静默**的（每条命令前都要调，不能刷屏）。
     // 结果槽位就这么空着，下一条命令 `take_source()` 拿到 `None`，报"相机没打开"——
     // 现场表现是"3.3 第一次能跑、之后每次都报相机没打开"。
     //
-    // 用外部帧（`3.2` 的一次取帧 / 离线仿真）时 `src_opt` 本就是 `None`，这里自然不动相机。
-    if let Some(s) = src_opt.take() {
-        crate::vision::camera::put_source(s);
+    // 用外部帧（`3.2` 的一次取帧 / 离线仿真）时 `s.src` 本就是 `None`，这里自然不动相机。
+    if let Some(src) = s.src.take() {
+        crate::vision::camera::put_source(src);
     }
-    if rows.is_empty() && mode == DetectMode::DryRun {
+    Ok(())
+}
+
+/// 采集收尾：一帧都没检出时按模式报错或交空结果，最后把"深度用上了多少"打出来。
+///
+/// 返回 `true` = 只识别模式且一帧都没检出，调用方直接交空结果。
+fn finish_gather(cfg: &AppConfig, mode: DetectMode, b: &DetectBatch) -> Result<bool> {
+    // 深度判读：`(u,v)` 恒在 `p` 系，开关键制
+    let report_depth = cfg.vision.camera.depth.enable && cfg.vision.camera.depth.apply_hole;
+    if b.rows.is_empty() && mode == DetectMode::DryRun {
         println!("[识别] 没有检出任何特征（只识别模式，返回空：3.2 会按裸点云建面）");
-        return Ok((Vec::new(), t_ci_p, pixel_dets));
+        return Ok(true);
     }
     ensure!(
-        !rows.is_empty(),
+        !b.rows.is_empty(),
         "没有检出合格特征：确认标记在工作面上、对比度够、尺寸在阈值内\
          （`vision.hole.threshold` / `KindCfg`）"
     );
     // 深度判读汇总：**一个都没用上**是最需要被看见的情况——否则"开关开着、结果和没开一样"。
     if report_depth {
-        let used = rows.iter().filter(|r| r.normal_ok).count();
-        let skipped: usize = depth_miss.values().sum();
-        let detail = depth_miss
+        let used = b.rows.iter().filter(|r| r.normal_ok).count();
+        let skipped: usize = b.depth_miss.values().sum();
+        let detail = b
+            .depth_miss
             .iter()
             .map(|(m, n)| format!("{} × {n}", m.why()))
             .collect::<Vec<_>>()
@@ -690,79 +824,105 @@ pub fn run_detect(
             _ => println!("[识别] 深度判读：{used} 个孔用上，另有 {skipped} 次跳过（{detail}）"),
         }
     }
+    Ok(false)
+}
 
-    batch.obs = merge_frames(&rows, 2.0);
+/// 归并（多帧 → 一个点）与三道筛查：质量分 / 帧数 / 半径。
+///
+/// 返回 `Some(min_frames)` = 继续落盘，`None` = 只识别模式且被筛空（调用方交空结果）。
+fn screen_and_merge(
+    cfg: &AppConfig,
+    mode: DetectMode,
+    b: &mut DetectBatch,
+    want: usize,
+) -> Result<Option<usize>> {
+    b.batch.obs = merge_frames(&b.rows, 2.0);
     // 质量下限（只对圆孔，与旧圆孔链路同口径）：归并取簇内最大质量后再卡一次，
     // 挡住"形状像圆但边缘不干净"的检出。其它类型不过这一道——十字/六边形的质量分天然偏低。
     if cfg.vision.hole.min_quality > 0.0 {
-        let before = batch.obs.len();
-        batch.obs.retain(|o| o.kind != "hole" || o.quality >= cfg.vision.hole.min_quality);
-        let removed = before - batch.obs.len();
+        let before = b.batch.obs.len();
+        b.batch
+            .obs
+            .retain(|o| o.kind != "hole" || o.quality >= cfg.vision.hole.min_quality);
+        let removed = before - b.batch.obs.len();
         if removed > 0 {
             println!(
                 "[识别] 剔除 {removed} 个质量分低于 {:.2} 的圆孔（`vision.hole.min_quality`）",
                 cfg.vision.hole.min_quality
             );
         }
-        if mode == DetectMode::DryRun && batch.obs.is_empty() {
+        if mode == DetectMode::DryRun && b.batch.obs.is_empty() {
             println!("[识别] 质量分把点全部剔除（只识别模式，返回空）");
-            return Ok((Vec::new(), t_ci_p, pixel_dets));
+            return Ok(None);
         }
         ensure!(
-            !batch.obs.is_empty(),
+            !b.batch.obs.is_empty(),
             "质量分把点全部剔除（`vision.hole.min_quality` 调低）"
         );
     }
     // 帧数筛查：只闪一两帧的多半是反光/阴影
     let min_frames = cfg.vision.hole.min_frames.max(1).min(want);
-    batch.obs.retain(|o| o.frames >= min_frames);
-    if mode == DetectMode::DryRun && batch.obs.is_empty() {
+    b.batch.obs.retain(|o| o.frames >= min_frames);
+    if mode == DetectMode::DryRun && b.batch.obs.is_empty() {
         println!("[识别] 所有检出都达不到最小帧数（只识别模式，返回空）");
-        return Ok((Vec::new(), t_ci_p, pixel_dets));
+        return Ok(None);
     }
-    ensure!(!batch.obs.is_empty(), "所有检出都达不到最小帧数（{min_frames}）");
+    ensure!(
+        !b.batch.obs.is_empty(),
+        "所有检出都达不到最小帧数（{min_frames}）"
+    );
     // 尺寸筛查（只对圆孔）：同一工作面上的孔应当接近，半径偏离**中位数**超
     // `vision.hole.radius_tol_ratio` 的多半是反光、倒角或两个孔粘在一起。
     // 基准取中位数而不是均值——均值会被离群点自己拉偏，越偏越剔不掉；孔少于 3 个时跳过。
     if cfg.vision.hole.radius_tol_ratio > 0.0 {
-        let mut radii: Vec<f64> = batch
+        let mut radii: Vec<f64> = b
+            .batch
             .obs
             .iter()
             .filter(|o| o.kind == "hole")
             .map(|o| o.radius_mm)
             .collect();
         if radii.len() >= 3 {
-            radii.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            radii.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
             let median = radii[radii.len() / 2];
             let tol = median * cfg.vision.hole.radius_tol_ratio;
-            let before = batch.obs.len();
-            batch.obs.retain(|o| o.kind != "hole" || (o.radius_mm - median).abs() <= tol);
-            let removed = before - batch.obs.len();
+            let before = b.batch.obs.len();
+            b.batch
+                .obs
+                .retain(|o| o.kind != "hole" || (o.radius_mm - median).abs() <= tol);
+            let removed = before - b.batch.obs.len();
             if removed > 0 {
                 println!(
                     "[识别] 剔除 {removed} 个半径偏离中位数的点（中位 {median:.2}mm、容差 ±{tol:.2}mm = ±{:.0}%）",
                     cfg.vision.hole.radius_tol_ratio * 100.0
                 );
             }
-            if mode == DetectMode::DryRun && batch.obs.is_empty() {
+            if mode == DetectMode::DryRun && b.batch.obs.is_empty() {
                 println!("[识别] 尺寸筛查把点全部剔除（只识别模式，返回空）");
-                return Ok((Vec::new(), t_ci_p, pixel_dets));
+                return Ok(None);
             }
             ensure!(
-                !batch.obs.is_empty(),
+                !b.batch.obs.is_empty(),
                 "尺寸筛查把点全部剔除（`vision.hole.radius_tol_ratio` 调大）"
             );
         }
     }
-    batch.printed();
+    b.batch.printed();
+    Ok(Some(min_frames))
+}
 
-    // 只识别（`3.2` 粗/精定位）：筛查完就交结果，不写文件、不问"下一批"
-    if mode == DetectMode::DryRun {
-        return Ok((std::mem::take(&mut batch.obs), t_ci_p, pixel_dets));
-    }
-
+/// 跨批面内校准 + 预览叠加 + 落盘前询问（合并 / 替换 / 不落盘）。
+///
+/// 返回 `None` = 本批不落盘（工序文件完全不动）；`Some(calibrated)` = 继续写回。
+fn adjust_and_prompt(
+    cfg: &AppConfig,
+    s: &mut DetectSession,
+    b: &mut DetectBatch,
+    min_frames: usize,
+) -> Result<Option<bool>> {
     // 跨批面内校准：`(u,v)` 恒在 `p` 系（`frame` 加载时已校验 = `t_b_p`），所以无条件可用。
-    let mut uv: Vec<crate::vision::calibrate::UvR> = batch
+    let mut uv: Vec<crate::vision::calibrate::UvR> = b
+        .batch
         .obs
         .iter()
         .map(|o| crate::vision::calibrate::UvR {
@@ -773,12 +933,12 @@ pub fn run_detect(
         .collect();
     let ctx = crate::vision::calibrate::Ctx {
         cfg,
-        file: &file,
-        t_b_p: &t_b_p,
-        t_b_f_now: t_b_f.as_ref(),
+        file: &s.file,
+        t_b_p: &s.t_b_p,
+        t_b_f_now: s.t_b_f.as_ref(),
     };
     let calibrated = crate::vision::calibrate::calibrate(&ctx, &mut uv);
-    for (o, q) in batch.obs.iter_mut().zip(uv.iter()) {
+    for (o, q) in b.batch.obs.iter_mut().zip(uv.iter()) {
         o.u_mm = q.u_mm;
         o.v_mm = q.v_mm;
     }
@@ -788,7 +948,8 @@ pub fn run_detect(
     // 不画基准面网格：点位落在面片上，网格会让人误以为点就在基准面那一层。
     if let Some(intr) = cfg.vision.camera.intrinsics.as_ref() {
         let mut ov = crate::vision::overlay::Overlay::new();
-        ov.circles = batch
+        ov.circles = b
+            .batch
             .obs
             .iter()
             .map(|o| crate::vision::overlay::Circle {
@@ -800,7 +961,7 @@ pub fn run_detect(
             })
             .collect();
         // 工作面在相机系里的位姿 = `t_ci_p`（相机 ← `p`）
-        ov.axes = crate::vision::overlay::axes_from(&t_ci_p, 30.0, intr);
+        ov.axes = crate::vision::overlay::axes_from(&s.t_ci_p, 30.0, intr);
         crate::vision::overlay::set(ov);
         println!("[预览] 点位已叠加到 http://127.0.0.1:8080（30 s 内有效，浏览器要先连着）");
     }
@@ -809,57 +970,63 @@ pub fn run_detect(
     // 或旧点位是误检留下的）/ 不落盘（本批质量差，文件完全不动）。
     // 替换会连 `steps[]` 一起清：它引用 `points[].id`，点位一换就悬空；
     // `observations[]` 与 `points[]` 同进同退。`surface` / `anchors` 一律不动。
-    let n_points = file.points.len();
-    let n_steps = file.steps.len();
+    let n_points = s.file.points.len();
+    let n_steps = s.file.steps.len();
     let mut replace = false;
     if n_points > 0 {
         println!("[识别] 工作点表里已有 {n_points} 个点位（{n_steps} 条工序）");
         let ans = crate::public::prompt::line(&format!(
             "  本批检出 {} 个：1 合并进现有点位（回车） / 2 清空现有点位与工序、只保留本批 / 0 本批不落盘 : ",
-            batch.obs.len()
+            b.batch.obs.len()
         ))
         .unwrap_or_default();
         match ans.trim() {
             "" | "1" => {}
             "2" => replace = true,
-            _ => {
-                println!("[识别] 本批不落盘：{} 未改动", cfg.paths.process_targets_json);
-                return Ok((Vec::new(), t_ci_p, pixel_dets));
-            }
+            _ => return Ok(None),
         }
     } else if !crate::public::prompt::confirm(
         &format!(
             "本批检出 {} 个点位（surface_id={}），是否落盘？",
-            batch.obs.len(),
-            if surface.surface_id.is_empty() { "（未建）" } else { surface.surface_id.as_str() }
+            b.batch.obs.len(),
+            if s.surface.surface_id.is_empty() { "（未建）" } else { s.surface.surface_id.as_str() }
         ),
         true,
         crate::public::prompt::Eof::Fallback,
     )
     .unwrap_or(true)
     {
-        println!("[识别] 本批不落盘：{} 未改动", cfg.paths.process_targets_json);
-        return Ok((Vec::new(), t_ci_p, pixel_dets));
+        return Ok(None);
     }
     if replace {
-        let n_obstacles = file.obstacles.len();
-        file.points.clear();
-        file.steps.clear();
-        file.holes.clear();
+        let n_obstacles = s.file.obstacles.len();
+        s.file.points.clear();
+        s.file.steps.clear();
+        s.file.holes.clear();
         // 紧固件障碍与 `points[]` 同生命周期：点一换，障碍的 `(u,v)` 就指向不存在的点。
         // 不清会让 `points[].obstacle` 与 `obstacles[].id` 只剩单边，加载时被
         // `check_obstacle_ids` 直接拒读（整个工序文件再也打不开）。
-        file.obstacles.clear();
+        s.file.obstacles.clear();
         println!(
             "[识别] 已清空原有 {n_points} 个点位、{n_steps} 条工序与 {n_obstacles} 个紧固件障碍\
              （surface 与 anchors 不动）"
         );
     }
+    Ok(Some(calibrated))
+}
 
-    let (added, updated) = promote_features(&mut file, &batch.obs, 2.0);
+/// 写回工序文件：点位与观测累计合并、批次记录、一次 `save_for`。
+fn write_back(
+    cfg: &AppConfig,
+    s: &mut DetectSession,
+    b: &DetectBatch,
+    calibrated: bool,
+) -> Result<()> {
+    let (added, updated) = promote_features(&mut s.file, &b.batch.obs, 2.0);
     // 圆孔同时进 `observations[]`：按 2mm + 半径一致性**累计合并**（与旧圆孔链路同口径），
     // 否则多批识别会让观测表里堆满同一物理孔的重复项。
-    let obs_records: Vec<crate::planning::work::HoleRecord> = batch
+    let obs_records: Vec<crate::planning::work::HoleRecord> = b
+        .batch
         .obs
         .iter()
         .filter(|o| o.kind == "hole")
@@ -875,16 +1042,16 @@ pub fn run_detect(
         })
         .collect();
     let (n_new, n_dup, max_dup_mm) = crate::vision::hole::merge_into_holes(
-        &mut file.holes,
+        &mut s.file.holes,
         &obs_records,
         cfg.vision.stitch.overlap_tol_mm,
         cfg.vision.stitch.radius_tol_ratio,
     );
     // 记录本批（点已按校准量映射到基准）供下一批做重叠匹配：
     // `frames = 0` 表示这是"点位批次"，不参与跨视位反解；超出 `max_batches` 丢最旧的。
-    if let Some(s) = file.plane.as_mut() {
+    if let Some(plane) = s.file.plane.as_mut() {
         let max_batches = cfg.vision.stitch.max_batches.max(1);
-        let t_b_p_now = s.t_b_p;
+        let t_b_p_now = plane.t_b_p;
         let created = crate::public::utils::fmt_local(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -893,8 +1060,8 @@ pub fn run_detect(
         );
         // 批次记录的 `t_b_f` 是"本批的法兰位姿"，手外相机没有这个量 → 跳过这条记录。
         // 少一条记录只影响 `G(T)` 级（相机不装在法兰上时本来就不适用），其余四级照常。
-        match t_b_f {
-            Some(tf) => s.batches.push(crate::planning::work::PlaneBatch {
+        match s.t_b_f {
+            Some(tf) => plane.batches.push(crate::planning::work::PlaneBatch {
                 batch_id: format!("b{}", crate::public::utils::now_stamp()),
                 t_b_p: t_b_p_now,
                 t_b_f: crate::vision::iso_to_pose7(&tf),
@@ -910,27 +1077,36 @@ pub fn run_detect(
                  `G(T)` 跨视位校准在相机不装在法兰上的场景本来也不适用"
             ),
         }
-        while s.batches.len() > max_batches {
-            s.batches.remove(0);
+        while plane.batches.len() > max_batches {
+            plane.batches.remove(0);
         }
     }
     if calibrated {
         println!("[校准] 点位已映射到建系基准，可与历史批直接比较（surface_id / plane_id 不变）");
     }
-    crate::planning::work::save_for(cfg, &file)?;
+    crate::planning::work::save_for(cfg, &s.file)?;
     println!(
         "[识别] 已写入 {}（点位新增 {added} / 更新 {updated}，共 {} 个；观测累计 {} 个——本批新增 {n_new}、合并 {n_dup}，最大跨批差 {max_dup_mm:.2}mm；surface_id={}）",
         cfg.paths.process_targets_json,
-        file.points.len(),
-        file.holes.len(),
-        if file.plane.as_ref().map(|s| s.surface_id.is_empty()).unwrap_or(true) {
+        s.file.points.len(),
+        s.file.holes.len(),
+        if s.file.plane.as_ref().map(|p| p.surface_id.is_empty()).unwrap_or(true) {
             "（未建）"
         } else {
-            file.plane.as_ref().map(|s| s.surface_id.as_str()).unwrap_or("")
+            s.file.plane.as_ref().map(|p| p.surface_id.as_str()).unwrap_or("")
         }
     );
+    Ok(())
+}
 
-    // 分批识别的出口：落盘只把本批并进表，工作面常要换视位看好几遍。
+/// 分批识别的出口：问"继续下一批"（回车 = 继续）与"立刻生成 work_traj.json"。
+fn continue_or_finish(
+    cfg: &AppConfig,
+    robot: Option<&std::sync::Arc<std::sync::Mutex<libjaka::JakaA5>>>,
+    kinds: &[FeatureKind],
+    backend: DetectBackend,
+    file: &ProcessFile,
+) -> Result<()> {
     // **回车 = 继续**（现场连看好几批更顺手）；EOF 必须落回"停止"——无 stdin 的批处理
     // 若按"继续"处理，会反复重拍、永远出不来。
     if crate::public::prompt::confirm(
@@ -944,7 +1120,7 @@ pub fn run_detect(
         // 重跑整个功能：重新取帧，点表在写盘那一步已经合并好。
         // 落盘模式下调用方不关心返回值，这里给空（`Land` 永远不会是 `DryRun`）。
         run_detect(cfg, robot, kinds, DetectMode::Land, Some(backend), None, None)?;
-        return Ok((Vec::new(), t_ci_p, pixel_dets));
+        return Ok(());
     }
 
     // 全部拍完才问生成——否则每拍一批就被追问一次，中途点错就按半张点表出了轨迹。
@@ -964,7 +1140,7 @@ pub fn run_detect(
             crate::planning::work::run(cfg)?;
         }
     }
-    Ok((Vec::new(), t_ci_p, pixel_dets))
+    Ok(())
 }
 
 /// 该 `(u,v)` 处"1 像素 ≈ 多少 mm"的距离估计：用**面上点到 `p` 系原点**的距离近似

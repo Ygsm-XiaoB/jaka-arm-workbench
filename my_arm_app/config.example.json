@@ -123,8 +123,8 @@
         "scan_step_jump_mm": 15.0,
         "scan_step_window_px": 10,
         "stream": true,
-        "stream_height": 800,
-        "stream_width": 1280,
+        "stream_height": 530,
+        "stream_width": 848,
         "temporal_segments": 3,
         "fuse_depth_window_frac": 0.15,
         "fuse_sigma_keep_frac": 0.4,
@@ -296,6 +296,6 @@
     }
   },
   "ui": {
-    "trace_enable": false
+    "trace_enable": true
   }
 }

@@ -296,8 +296,10 @@ impl TraceView {
         self.cloud_from = if self.cloud.is_some() { Some(st.name.clone()) } else { None };
     }
 
-    /// 用当前点云按后端 `from_points` 同一链路拟合（二次面 → 全局 NURBS / 双模型竞争），
+    /// 用当前点云按后端 `from_points` 链路拟合（二次面 → 全局 NURBS / 双模型竞争），
     /// 再按 `Surface::point_at` 在 p 系网格采样、经 `t_b_p` 变回 b 系（mm），作为金色点阵叠加。
+    /// 曲率惩罚 λ（`nurbs_curv_k`）与自适应倍率上限（`curv_factor_cap`）在拟合前按 `config.json`
+    /// 设一次，与生产入口 `depth_cloud_from_frames` 同一套参数。
     fn fit_surface_from_cloud(&mut self) -> anyhow::Result<usize> {
         let pts = self.cloud.clone().ok_or_else(|| anyhow::anyhow!("没有点云"))?;
         let dir = self
@@ -327,6 +329,16 @@ impl TraceView {
                 nalgebra::Vector3::new(p[0] / 1000.0, p[1] / 1000.0, p[2] / 1000.0)
             })
             .collect();
+        // 曲率惩罚 λ 与自适应倍率上限是 `surface_scan` 的进程级 static（`from_global_nurbs`
+        // 的内部开关）：生产入口 `depth_cloud_from_frames` 拟合前按配置设一次，前端照样设，
+        // 叠加的曲面才是生产实际拟合的那张面（否则用的是 static 初值 λ=0，与配置的 λ 不一致）。
+        // 这两个 static 没有公开读取入口，且前端进程里只有本处在写，所以设完不还原——
+        // 还原只会把值写回"上一次前端写入的值"，没有意义。
+        let cfg = crate::config::config();
+        crate::vision::surface_scan::set_nurbs_curv_lambda(cfg.vision.camera.depth.nurbs_curv_k);
+        crate::vision::surface_scan::set_nurbs_curv_factor_cap(
+            cfg.vision.camera.depth.curv_factor_cap,
+        );
         let s = crate::vision::surface_scan::from_points(
             &pts_m,
             t_b_p,
@@ -563,6 +575,31 @@ impl TraceView {
     /// `run_dir`：后端在跑时的会话目录（可为空——离线时不必启动后端）；
     /// `base`：项目根，扫 `base/logs/run_*` 供离线选择。
     pub fn ui(&mut self, ui: &mut egui::Ui, run_dir: &Path, base: &Path) {
+        // 分块见下方各 `fn`：顶部工具栏 / trace 目录 / 连播推进 / 渲染设置 / 主体（阶段树 · 详情）
+        self.top_toolbar(ui, run_dir, base);
+        let cur_dir = self.run_dir.clone();
+        if self.scan_at.elapsed() >= std::time::Duration::from_secs(2) {
+            self.rescan(&cur_dir);
+        }
+        if self.dirs.is_empty() {
+            ui.heading("过程点云（期 2）");
+            ui.label(format!(
+                "会话目录 {} 下还没有 trace_* 目录。",
+                self.run_dir.display()
+            ));
+            ui.label("把 config.json 的 `ui.trace_enable` 设为 true，再跑一次 `3.2 建面`，18 阶段快照就会落在这里。");
+            ui.label("（关着时生产行为逐字不变；打开后 trace 文件在 trace_* 目录里。）");
+            return;
+        }
+        self.dir_toolbar(ui);
+        self.autoplay_step(ui.ctx());
+        self.render_bar(ui);
+        self.body(ui);
+    }
+
+    /// 顶部工具栏：会话目录下拉（离线扫 `<base>/logs/run_*`，后端在跑时并入它的 run_dir 并自动跟随）、
+    /// 刷新、导出当前视图，以及右侧的阶段计数/连播/阶段滑条；导出结果提示写在这行下面。
+    fn top_toolbar(&mut self, ui: &mut egui::Ui, run_dir: &Path, base: &Path) {
         // 会话目录：离线扫描 `<base>/logs/run_*`（最新在前），后端在跑时并入它的 run_dir 并自动跟随
         let mut sessions: Vec<PathBuf> = std::fs::read_dir(base.join("logs"))
             .map(|rd| {
@@ -654,21 +691,10 @@ impl TraceView {
         if let Some(m) = self.export_msg.clone() {
             ui.weak(m);
         }
-        let cur_dir = self.run_dir.clone();
-        if self.scan_at.elapsed() >= std::time::Duration::from_secs(2) {
-            self.rescan(&cur_dir);
-        }
-        if self.dirs.is_empty() {
-            ui.heading("过程点云（期 2）");
-            ui.label(format!(
-                "会话目录 {} 下还没有 trace_* 目录。",
-                self.run_dir.display()
-            ));
-            ui.label("把 config.json 的 `ui.trace_enable` 设为 true，再跑一次 `3.2 建面`，18 阶段快照就会落在这里。");
-            ui.label("（关着时生产行为逐字不变；打开后 trace 文件在 trace_* 目录里。）");
-            return;
-        }
+    }
 
+    /// trace 目录下拉（同一会话下的各视位/阶段目录）与重扫。
+    fn dir_toolbar(&mut self, ui: &mut egui::Ui) {
         let dir_names: Vec<String> = self
             .dirs
             .iter()
@@ -699,7 +725,10 @@ impl TraceView {
             }
         });
         ui.separator();
+    }
 
+    /// 连播推进：每帧按 800 ms/阶段推进（开关在顶部工具栏右侧）。
+    fn autoplay_step(&mut self, ctx: &egui::Context) {
         // 连播推进：每帧按 800 ms/阶段推进（控件在首行右侧）
         if self.autoplay
             && self.stages.len() > 1
@@ -707,12 +736,13 @@ impl TraceView {
         {
             self.stage_idx = (self.stage_idx + 1) % self.stages.len();
             self.clear_fit();
-            self.load_stage(ui.ctx());
+            self.load_stage(ctx);
             self.last_step = Instant::now();
         }
+    }
 
-        // 视图/渲染设置：当前阶段有原始数组（u16）或有点云时显示。
-        // 色带下拉同一框内：灰度 / 热力 / 点云原图（= 点云 3D 视图）。
+    /// 渲染设置栏：色带/视图选择（灰度 / 热力 / 点云原图）、原始数组上下限与自适应、对比阶段。
+    fn render_bar(&mut self, ui: &mut egui::Ui) {
         let has_raw_s = self
             .stages
             .get(self.stage_idx)
@@ -810,446 +840,573 @@ impl TraceView {
                 self.load_stage(ui.ctx());
             }
         }
+    }
 
+    /// 主体：左侧阶段树（230pt 栏）+ 右侧详情。
+    fn body(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(230.0, ui.available_height()),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let mut pick = None;
-                            for (i, st) in self.stages.iter().enumerate() {
-                                let marks = format!(
-                                    "{} {}{}{}",
-                                    st.name,
-                                    if st.png.is_some() { "图" } else { "" },
-                                    if st.json.is_some() { "统" } else { "" },
-                                    if st.bin.is_some() { "云" } else { "" },
-                                );
-                                if ui.selectable_label(self.stage_idx == i, marks).clicked() {
-                                    pick = Some(i);
-                                }
-                            }
-                            if let Some(i) = pick {
-                                self.stage_idx = i;
-                                self.clear_fit();
-                                self.load_stage(ui.ctx());
-                            }
-                        });
-                },
-            );
+            self.stage_tree(ui);
             ui.separator();
-            ui.vertical(|ui| {
-                if let Some(st) = self.stages.get(self.stage_idx) {
-                    ui.heading(&st.name);
-                    if let Some(b) = &st.bin {
-                        let n = std::fs::metadata(b).map(|m| m.len() / 12).unwrap_or(0);
-                        ui.label(format!("点云 {n} 点（{}）", b.display()));
-                    }
-                }
-                if let Some(e) = &self.error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 80, 80), e);
-                }
-                let has_img = self.texture.is_some();
-                // 保持用户视图选择（切步骤不恢复成灰度/热力）：
-                // 选「点云原图」→ 点云视图（只显示当前步骤自己的点云，没有就提示「本步骤无点云信息」；
-                // 不回退到同视位/其它阶段的点云）；选灰度/热力但本步骤没有图像（纯点云步骤）时显示点云。
-                let show_cloud = match self.show_cloud {
-                    Some(true) => true,
-                    _ => !has_img,
-                };
-                if !show_cloud {
-                match (&self.texture2, &self.texture) {
-                    (Some((p2, t2)), _) => {
-                        // 左右对照：左 = 当前阶段（带色带），右 = 对比阶段；各占一半宽度
-                        let total = ui.available_width();
-                        let col_w = ((total - 236.0) / 2.0).max(160.0);
-                        ui.horizontal_top(|ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(col_w, ui.available_height()),
-                                egui::Layout::top_down(egui::Align::LEFT),
-                                |ui| {
-                                    ui.strong("当前");
-                                    if let Some((_, tex)) = &self.texture {
-                                        let size = tex.size_vec2();
-                                        let img_w = (col_w - 112.0).max(80.0);
-                                        let scale = (img_w / size.x).max(0.01);
-                                        let shown = size * scale;
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::Image::new(egui::load::SizedTexture::new(
-                                                    tex.id(),
-                                                    shown,
-                                                ))
-                                                .max_width(img_w),
-                                            );
-                                            if let Some((lo, hi, heat)) = self.legend {
-                                                colorbar(ui, shown.y, lo, hi, heat);
-                                            }
-                                        });
-                                    }
-                                },
+            self.detail_panel(ui);
+        });
+    }
+
+    /// 左侧阶段树：每行「阶段名 + 图/统/云 标记」，点选切换当前阶段（会清掉拟合叠加）。
+    fn stage_tree(&mut self, ui: &mut egui::Ui) {
+        ui.allocate_ui_with_layout(
+            egui::vec2(230.0, ui.available_height()),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut pick = None;
+                        for (i, st) in self.stages.iter().enumerate() {
+                            let marks = format!(
+                                "{} {}{}{}",
+                                st.name,
+                                if st.png.is_some() { "图" } else { "" },
+                                if st.json.is_some() { "统" } else { "" },
+                                if st.bin.is_some() { "云" } else { "" },
                             );
-                            ui.separator();
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(col_w, ui.available_height()),
-                                egui::Layout::top_down(egui::Align::LEFT),
-                                |ui| {
-                                    ui.weak(format!(
-                                        "对比：{}",
-                                        p2.file_name().unwrap_or_default().to_string_lossy()
-                                    ));
-                                    let size = t2.size_vec2();
-                                    let img_w = (col_w - 8.0).max(80.0);
-                                    let scale = (img_w / size.x).max(0.01);
+                            if ui.selectable_label(self.stage_idx == i, marks).clicked() {
+                                pick = Some(i);
+                            }
+                        }
+                        if let Some(i) = pick {
+                            self.stage_idx = i;
+                            self.clear_fit();
+                            self.load_stage(ui.ctx());
+                        }
+                    });
+            },
+        );
+    }
+
+    /// 右侧详情栏：阶段标题与统计、图像/点云视图、JSON 原文。
+    fn detail_panel(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            self.stage_header(ui);
+            let has_img = self.texture.is_some();
+            // 保持用户视图选择（切步骤不恢复成灰度/热力）：
+            // 选「点云原图」→ 点云视图（只显示当前步骤自己的点云，没有就提示「本步骤无点云信息」；
+            // 不回退到同视位/其它阶段的点云）；选灰度/热力但本步骤没有图像（纯点云步骤）时显示点云。
+            let show_cloud = match self.show_cloud {
+                Some(true) => true,
+                _ => !has_img,
+            };
+            if !show_cloud {
+                self.image_panel(ui);
+            }
+            if show_cloud {
+                self.cloud_panel(ui);
+            } else {
+                ui.separator();
+                ui.weak("本步骤无点云信息");
+            }
+            self.json_panel(ui);
+        });
+    }
+
+    /// 阶段标题：阶段名、点云点数、读图错误。
+    fn stage_header(&self, ui: &mut egui::Ui) {
+        if let Some(st) = self.stages.get(self.stage_idx) {
+            ui.heading(&st.name);
+            if let Some(b) = &st.bin {
+                let n = std::fs::metadata(b).map(|m| m.len() / 12).unwrap_or(0);
+                ui.label(format!("点云 {n} 点（{}）", b.display()));
+            }
+        }
+        if let Some(e) = &self.error {
+            ui.colored_label(egui::Color32::from_rgb(220, 80, 80), e);
+        }
+    }
+
+    /// 图像视图：有对比阶段时左右对照（左 = 当前阶段 + 色带，右 = 对比阶段），否则铺满整栏。
+    fn image_panel(&self, ui: &mut egui::Ui) {
+        match (&self.texture2, &self.texture) {
+            (Some((p2, t2)), _) => {
+                // 左右对照：左 = 当前阶段（带色带），右 = 对比阶段；各占一半宽度
+                let total = ui.available_width();
+                let col_w = ((total - 236.0) / 2.0).max(160.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(col_w, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.strong("当前");
+                            if let Some((_, tex)) = &self.texture {
+                                let size = tex.size_vec2();
+                                let img_w = (col_w - 112.0).max(80.0);
+                                let scale = (img_w / size.x).max(0.01);
+                                let shown = size * scale;
+                                ui.horizontal(|ui| {
                                     ui.add(
                                         egui::Image::new(egui::load::SizedTexture::new(
-                                            t2.id(),
-                                            size * scale,
+                                            tex.id(),
+                                            shown,
                                         ))
                                         .max_width(img_w),
                                     );
-                                },
-                            );
-                        });
-                    }
-                    (None, Some((_, tex))) => {
-                        let size = tex.size_vec2();
-                        let avail = ui.available_size();
-                        // 铺满右侧可用宽度（保持宽高比，不再只占 60%）
-                        let scale = (avail.x / size.x).max(0.01);
-                        let shown = size * scale;
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Image::new(egui::load::SizedTexture::new(tex.id(), shown))
-                                    .max_width(avail.x),
-                            );
-                            if let Some((lo, hi, heat)) = self.legend {
-                                colorbar(ui, shown.y, lo, hi, heat);
-                            }
-                        });
-                    }
-                    _ => {}
-                }
-                }
-                if show_cloud {
-                if let Some(pts) = self.cloud.clone() {
-                    ui.separator();
-                    ui.label(format!(
-                        "点云 3D（{} 点，来源：{}；左键拖动旋转 / 滚轮缩放）",
-                        pts.len(),
-                        self.cloud_from.as_deref().unwrap_or("当前阶段")
-                    ));
-                    if let Some(c2) = &self.cloud2 {
-                        ui.weak(format!(
-                            "对比点云：{}（{} 点，浅绿色叠加，同一相机）",
-                            self.cloud2_from.as_deref().unwrap_or(""),
-                            c2.len()
-                        ));
-                    }
-                    ui.horizontal(|ui| {
-                        let fitted_now = self.fitted.is_some();
-                        if ui
-                            .button(if fitted_now { "取消曲面叠加" } else { "拟合 NURBS 曲面（叠加）" })
-                            .on_hover_text("用当前点云按后端 from_points 同一条最终拟合链路拟合，淡青色半透明网格曲面叠加在点云图上；再点一次取消")
-                            .clicked()
-                        {
-                            if fitted_now {
-                                self.fitted = None;
-                                self.fit_resid = None;
-                                self.resid_range = None;
-                                self.fit_msg = Some("已取消曲面叠加（恢复按高度 z 着色）".to_string());
-                            } else {
-                                match self.fit_surface_from_cloud() {
-                                    Ok(n) => {
-                                        self.fit_msg =
-                                            Some(format!("拟合完成：叠加 {n} 个曲面采样点（淡青网格）"))
+                                    if let Some((lo, hi, heat)) = self.legend {
+                                        colorbar(ui, shown.y, lo, hi, heat);
                                     }
-                                    Err(e) => self.fit_msg = Some(format!("拟合失败：{e:#}")),
-                                }
+                                });
                             }
-                        }
-                        if let Some(m) = self.fit_msg.clone() {
-                            ui.weak(m);
-                        }
-                    });
-                    // 画布铺满右侧剩余区域（宽度取可用宽度、高度取可用高度，至少 320）
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), ui.available_height().max(320.0)),
-                        egui::Sense::click_and_drag(),
+                        },
                     );
-                    self.canvas_px = (rect.width(), rect.height());
-                    if resp.dragged() {
-                        let d = resp.drag_delta();
-                        self.yaw += d.x * 0.01;
-                        // 上下也可 360° 连续翻转（不再夹 ±86°）；绕回 0..2π 防止数值无限增长
-                        self.pitch =
-                            (self.pitch + d.y * 0.01).rem_euclid(std::f32::consts::TAU);
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(col_w, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.weak(format!(
+                                "对比：{}",
+                                p2.file_name().unwrap_or_default().to_string_lossy()
+                            ));
+                            let size = t2.size_vec2();
+                            let img_w = (col_w - 8.0).max(80.0);
+                            let scale = (img_w / size.x).max(0.01);
+                            ui.add(
+                                egui::Image::new(egui::load::SizedTexture::new(
+                                    t2.id(),
+                                    size * scale,
+                                ))
+                                .max_width(img_w),
+                            );
+                        },
+                    );
+                });
+            }
+            (None, Some((_, tex))) => {
+                let size = tex.size_vec2();
+                let avail = ui.available_size();
+                // 铺满右侧可用宽度（保持宽高比，不再只占 60%）
+                let scale = (avail.x / size.x).max(0.01);
+                let shown = size * scale;
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), shown))
+                            .max_width(avail.x),
+                    );
+                    if let Some((lo, hi, heat)) = self.legend {
+                        colorbar(ui, shown.y, lo, hi, heat);
                     }
-                    if resp.hovered() {
-                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                        if scroll.abs() > 0.01 {
-                            self.zoom_mul = (self.zoom_mul * (1.0 + scroll * 0.001)).clamp(0.2, 5.0);
-                        }
-                    }
-                    let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(24, 24, 30));
-                    if !pts.is_empty() {
-                        // 稳健定标：中心取逐轴中位数、半径取到中心距离的 P98、色带取 z 的 P2~P98。
-                        // 原来用最大半径/最值：实机点云里零星飞点（y 到 1.8 m、z 到 -1.25 m）把半径
-                        // 拉到 1 m 以上，主体几万点被缩成一小团，看起来"只有一条线/一个点"。
-                        let pct = |mut v: Vec<f32>, q: f64| -> f32 {
-                            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                            v[((v.len() - 1) as f64 * q) as usize]
-                        };
-                        let cx = pct(pts.iter().map(|p| p[0] as f32).collect(), 0.5);
-                        let cy = pct(pts.iter().map(|p| p[1] as f32).collect(), 0.5);
-                        let cz = pct(pts.iter().map(|p| p[2] as f32).collect(), 0.5);
-                        let rad = pct(
-                            pts.iter()
-                                .map(|p| {
-                                    let (dx, dy, dz) =
-                                        (p[0] as f32 - cx, p[1] as f32 - cy, p[2] as f32 - cz);
-                                    (dx * dx + dy * dy + dz * dz).sqrt()
-                                })
-                                .collect(),
-                            0.98,
-                        )
-                        .max(1.0);
-                        let zmin = pct(pts.iter().map(|p| p[2] as f32 - cz).collect(), 0.02);
-                        let zmax = pct(pts.iter().map(|p| p[2] as f32 - cz).collect(), 0.98);
-                        let scale =
-                            rect.width().min(rect.height()) * 0.45 / rad * self.zoom_mul;
-                        let (sy_, cy_) = (self.yaw.sin(), self.yaw.cos());
-                        let (sp, cp) = (self.pitch.sin(), self.pitch.cos());
-                        let c = rect.center();
-                        let span = (zmax - zmin).max(1e-6);
-                        // 未拟合（按高度 z 着色）时右侧色带图例的范围：绝对 z 的 P2~P98（mm）
-                        let (mut zabs_lo, mut zabs_hi) = (0.0f64, 0.0f64);
-                        {
-                            let mut zv: Vec<f32> = pts.iter().map(|p| p[2] as f32).collect();
-                            zv.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                            if !zv.is_empty() {
-                                zabs_lo = zv[((zv.len() - 1) as f64 * 0.02) as usize] as f64;
-                                zabs_hi = zv[((zv.len() - 1) as f64 * 0.98) as usize] as f64;
-                            }
-                        }
-                        for (i, p) in pts.iter().enumerate() {
-                            let dx = p[0] as f32 - cx;
-                            let dy = p[1] as f32 - cy;
-                            let dz = p[2] as f32 - cz;
-                            // 绕 Z 偏航 → 绕 X 俯仰（正交投影）
-                            let x1 = dx * cy_ - dy * sy_;
-                            let y1 = dx * sy_ + dy * cy_;
-                            let z2 = dz * sp - y1 * cp;
-                            let sx = c.x + x1 * scale;
-                            let sy = c.y - z2 * scale;
-                            if sx < rect.left() || sx > rect.right() || sy < rect.top() || sy > rect.bottom() {
-                                continue;
-                            }
-                            // 未拟合：按 z 着色；拟合后：按到拟合面的残差着色（蓝=小，红=大；域外灰）
-                            let col = match (&self.fit_resid, self.resid_range) {
-                                (Some(rd), Some((rl, rh))) => {
-                                    let r = rd.get(i).copied().unwrap_or(f32::NAN);
-                                    if r.is_finite() {
-                                        let t = ((r as f64 - rl) / (rh - rl).max(1e-9))
-                                            .clamp(0.0, 1.0)
-                                            as f32;
-                                        let c = rainbow(t);
-                                        egui::Color32::from_rgb(c[0], c[1], c[2])
-                                    } else {
-                                        egui::Color32::from_gray(110)
-                                    }
-                                }
-                                _ => {
-                                    let t = ((dz - zmin) / span).clamp(0.0, 1.0);
-                                    let c = rainbow(t);
-                                    egui::Color32::from_rgb(c[0], c[1], c[2])
-                                }
-                            };
-                            painter.circle_filled(egui::pos2(sx, sy), 1.2, col);
-                        }
-                        // 对比阶段点云：同相机、浅绿色叠加
-                        if let Some(c2) = &self.cloud2 {
-                            for p in c2 {
-                                let dx = p[0] as f32 - cx;
-                                let dy = p[1] as f32 - cy;
-                                let dz = p[2] as f32 - cz;
-                                let x1 = dx * cy_ - dy * sy_;
-                                let y1 = dx * sy_ + dy * cy_;
-                                let z2 = dz * sp - y1 * cp;
-                                let sx = c.x + x1 * scale;
-                                let sy = c.y - z2 * scale;
-                                if sx < rect.left() || sx > rect.right() || sy < rect.top() || sy > rect.bottom() {
-                                    continue;
-                                }
-                                painter.circle_filled(egui::pos2(sx, sy), 1.5, egui::Color32::from_rgb(120, 245, 140));
-                            }
-                        }
-                        // 前端 NURBS 拟合曲面叠加：淡青色半透明网格曲面（半透明面片 + 网格线），
-                        // 不画控制点/采样点。fitted 为 41×41 网格行优先（域外=NaN）。
-                        if let Some(fit) = &self.fitted {
-                            let nn = 41usize;
-                            let proj = |p: &[f64; 3]| -> Option<egui::Pos2> {
-                                if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
-                                    return None;
-                                }
-                                let dx = p[0] as f32 - cx;
-                                let dy = p[1] as f32 - cy;
-                                let dz = p[2] as f32 - cz;
-                                let x1 = dx * cy_ - dy * sy_;
-                                let y1 = dx * sy_ + dy * cy_;
-                                let z2 = dz * sp - y1 * cp;
-                                Some(egui::pos2(c.x + x1 * scale, c.y - z2 * scale))
-                            };
-                            if fit.len() == nn * nn {
-                                // 用 egui::Mesh 直接给顶点/索引（GPU 三角形，不经过 epaint 对多边形/线段的
-                                // 抗锯齿细分）。之前用 convex_polygon / line_segment：视角与拟合面接近平行时，
-                                // 三角形被投影成极薄条，epaint 的 feather 细分会吐出横穿画面的针状假线（飞线）。
-                                fn add_quad(
-                                    mesh: &mut egui::Mesh,
-                                    a: egui::Pos2,
-                                    b: egui::Pos2,
-                                    c2: egui::Pos2,
-                                    d: egui::Pos2,
-                                    col: egui::Color32,
-                                ) {
-                                    let base = mesh.vertices.len() as u32;
-                                    for p in [a, b, c2, d] {
-                                        mesh.vertices.push(egui::epaint::Vertex {
-                                            pos: p,
-                                            uv: egui::epaint::WHITE_UV,
-                                            color: col,
-                                        });
-                                    }
-                                    mesh.indices.extend_from_slice(&[
-                                        base,
-                                        base + 1,
-                                        base + 2,
-                                        base,
-                                        base + 2,
-                                        base + 3,
-                                    ]);
-                                }
-                                fn add_seg(
-                                    mesh: &mut egui::Mesh,
-                                    a: egui::Pos2,
-                                    b: egui::Pos2,
-                                    col: egui::Color32,
-                                ) {
-                                    let dv = b - a;
-                                    let len = dv.length();
-                                    if len < 1e-3 {
-                                        return;
-                                    }
-                                    let nvec = egui::vec2(-dv.y, dv.x) / len * 0.5;
-                                    add_quad(mesh, a - nvec, b - nvec, b + nvec, a + nvec, col);
-                                }
-                                let fill = egui::Color32::from_rgba_unmultiplied(150, 228, 236, 34);
-                                let line_col =
-                                    egui::Color32::from_rgba_unmultiplied(130, 226, 232, 185);
-                                let mut mesh = egui::Mesh::default();
-                                for i in 0..nn - 1 {
-                                    for j in 0..nn - 1 {
-                                        let a = proj(&fit[i * nn + j]);
-                                        let b = proj(&fit[(i + 1) * nn + j]);
-                                        let c2 = proj(&fit[(i + 1) * nn + j + 1]);
-                                        let d = proj(&fit[i * nn + j + 1]);
-                                        if let (Some(a), Some(b), Some(c2), Some(d)) = (a, b, c2, d) {
-                                            add_quad(&mut mesh, a, b, c2, d, fill);
-                                        }
-                                    }
-                                }
-                                for i in 0..nn {
-                                    for j in 0..nn - 1 {
-                                        if let (Some(a), Some(b)) =
-                                            (proj(&fit[i * nn + j]), proj(&fit[i * nn + j + 1]))
-                                        {
-                                            add_seg(&mut mesh, a, b, line_col);
-                                        }
-                                    }
-                                }
-                                for i in 0..nn - 1 {
-                                    for j in 0..nn {
-                                        if let (Some(a), Some(b)) =
-                                            (proj(&fit[i * nn + j]), proj(&fit[(i + 1) * nn + j]))
-                                        {
-                                            add_seg(&mut mesh, a, b, line_col);
-                                        }
-                                    }
-                                }
-                                painter.add(egui::Shape::mesh(mesh));
-                            }
-                        }
-                        // 右侧色带图例：拟合后 = 残差，未拟合 = 高度 z（彩虹带；底=lo，顶=hi，mm）
-                        let (rl, rh, lg_name) = match (&self.fit_resid, self.resid_range) {
-                            (Some(_), Some((a, b))) => (a, b, "残差"),
-                            _ => (zabs_lo, zabs_hi, "高度 z"),
-                        };
-                        {
-                            {
-                                let bh = rect.height() - 24.0;
-                                let bar = egui::Rect::from_min_size(
-                                    egui::pos2(rect.right() - 110.0, rect.top() + 12.0),
-                                    egui::vec2(18.0, bh),
-                                );
-                                let steps = 64;
-                                for k in 0..steps {
-                                    let t0 = k as f32 / steps as f32;
-                                    let t1 = (k + 1) as f32 / steps as f32;
-                                    let y_top = bar.bottom() - t1 * bh;
-                                    let y_bot = bar.bottom() - t0 * bh;
-                                    painter.rect_filled(
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(bar.left(), y_top),
-                                            egui::pos2(bar.right(), y_bot),
-                                        ),
-                                        0.0,
-                                        {
-                                            let c = rainbow(t0);
-                                            egui::Color32::from_rgb(c[0], c[1], c[2])
-                                        },
-                                    );
-                                }
-                                let txt = egui::Color32::from_rgb(230, 230, 235);
-                                painter.text(
-                                    egui::pos2(bar.right() + 4.0, bar.top()),
-                                    egui::Align2::LEFT_TOP,
-                                    format!("{rh:.2} mm"),
-                                    egui::FontId::monospace(11.0),
-                                    txt,
-                                );
-                                painter.text(
-                                    egui::pos2(bar.right() + 4.0, bar.bottom()),
-                                    egui::Align2::LEFT_BOTTOM,
-                                    format!("{rl:.2} mm"),
-                                    egui::FontId::monospace(11.0),
-                                    txt,
-                                );
-                                painter.text(
-                                    egui::pos2(bar.right() + 4.0, bar.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    lg_name,
-                                    egui::FontId::proportional(11.0),
-                                    txt,
-                                );
-                            }
-                        }
-                    }
-                }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// 点云视图：标题与来源、拟合按钮、3D 画布。
+    fn cloud_panel(&mut self, ui: &mut egui::Ui) {
+        if let Some(pts) = self.cloud.clone() {
+            self.cloud_toolbar(ui, &pts);
+            self.cloud_canvas(ui, &pts);
+        }
+    }
+
+    /// 点云标题、对比点云提示与「拟合 / 取消拟合 NURBS 曲面」按钮。
+    fn cloud_toolbar(&mut self, ui: &mut egui::Ui, pts: &[[f64; 3]]) {
+        ui.separator();
+        ui.label(format!(
+            "点云 3D（{} 点，来源：{}；左键拖动旋转 / 滚轮缩放）",
+            pts.len(),
+            self.cloud_from.as_deref().unwrap_or("当前阶段")
+        ));
+        if let Some(c2) = &self.cloud2 {
+            ui.weak(format!(
+                "对比点云：{}（{} 点，浅绿色叠加，同一相机）",
+                self.cloud2_from.as_deref().unwrap_or(""),
+                c2.len()
+            ));
+        }
+        ui.horizontal(|ui| {
+            let fitted_now = self.fitted.is_some();
+            if ui
+                .button(if fitted_now { "取消曲面叠加" } else { "拟合 NURBS 曲面（叠加）" })
+                .on_hover_text("用当前点云按后端 from_points 拟合（与生产同一套 λ 参数：config.json 的 vision.camera.depth.nurbs_curv_k / curv_factor_cap），淡青色半透明网格曲面叠加在点云图上；再点一次取消")
+                .clicked()
+            {
+                if fitted_now {
+                    self.fitted = None;
+                    self.fit_resid = None;
+                    self.resid_range = None;
+                    self.fit_msg = Some("已取消曲面叠加（恢复按高度 z 着色）".to_string());
                 } else {
-                    ui.separator();
-                    ui.weak("本步骤无点云信息");
+                    match self.fit_surface_from_cloud() {
+                        Ok(n) => {
+                            self.fit_msg =
+                                Some(format!("拟合完成：叠加 {n} 个曲面采样点（淡青网格）"))
+                        }
+                        Err(e) => self.fit_msg = Some(format!("拟合失败：{e:#}")),
+                    }
                 }
-                if !self.json_text.is_empty() {
-                    ui.separator();
-                    ui.monospace(&self.json_text);
-                }
-            });
+            }
+            if let Some(m) = self.fit_msg.clone() {
+                ui.weak(m);
+            }
         });
     }
+
+    /// 点云 3D 画布：铺满右侧剩余区域（至少 320 高），左键拖动旋转、滚轮缩放。
+    /// 定标与绘制分别在 `CloudCam::fit` 与各 `draw_*` 里。
+    fn cloud_canvas(&mut self, ui: &mut egui::Ui, pts: &[[f64; 3]]) {
+        // 画布铺满右侧剩余区域（宽度取可用宽度、高度取可用高度，至少 320）
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), ui.available_height().max(320.0)),
+            egui::Sense::click_and_drag(),
+        );
+        self.canvas_px = (rect.width(), rect.height());
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            self.yaw += d.x * 0.01;
+            // 上下也可 360° 连续翻转（不再夹 ±86°）；绕回 0..2π 防止数值无限增长
+            self.pitch =
+                (self.pitch + d.y * 0.01).rem_euclid(std::f32::consts::TAU);
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                self.zoom_mul = (self.zoom_mul * (1.0 + scroll * 0.001)).clamp(0.2, 5.0);
+            }
+        }
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(24, 24, 30));
+        if pts.is_empty() {
+            return;
+        }
+        let cam = CloudCam::fit(pts, rect, self.yaw, self.pitch, self.zoom_mul);
+        cam.draw_points(&painter, rect, pts, self.fit_resid.as_deref(), self.resid_range);
+        if let Some(c2) = &self.cloud2 {
+            cam.draw_compare(&painter, rect, c2);
+        }
+        if let Some(fit) = &self.fitted {
+            cam.draw_mesh(&painter, fit);
+        }
+        cam.draw_legend(&painter, rect, self.fit_resid.as_deref(), self.resid_range);
+    }
+
+    /// 阶段统计 JSON 原文。
+    fn json_panel(&self, ui: &mut egui::Ui) {
+        if !self.json_text.is_empty() {
+            ui.separator();
+            ui.monospace(&self.json_text);
+        }
+    }
+}
+
+/// 点云 3D 画布的正交投影定标：画布中心取逐轴中位数、缩放按到中心的 P98 半径，
+/// 未拟合时色带取 z 的 P2~P98。字段名沿用提取前的局部量名，各绘制方法解构后直接使用。
+#[derive(Clone, Copy)]
+struct CloudCam {
+    /// 点云质心（逐轴中位数，mm）
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    /// sin/cos(偏航)
+    sy_: f32,
+    cy_: f32,
+    /// sin/cos(俯仰)
+    sp: f32,
+    cp: f32,
+    /// 画布中心与每 mm 的像素数
+    c: egui::Pos2,
+    scale: f32,
+    /// 相对 `cz` 的 z 范围（未拟合时按高度着色用）
+    zmin: f32,
+    span: f32,
+    /// 绝对 z 的 P2~P98（mm），未拟合时右侧色带用
+    zabs_lo: f64,
+    zabs_hi: f64,
+}
+
+impl CloudCam {
+    /// 按当前点云定标（不用包围盒：零星飞点会把主体缩成一小团）。
+    fn fit(pts: &[[f64; 3]], rect: egui::Rect, yaw: f32, pitch: f32, zoom_mul: f32) -> Self {
+        // 稳健定标：中心取逐轴中位数、半径取到中心距离的 P98、色带取 z 的 P2~P98。
+        // 原来用最大半径/最值：实机点云里零星飞点（y 到 1.8 m、z 到 -1.25 m）把半径
+        // 拉到 1 m 以上，主体几万点被缩成一小团，看起来"只有一条线/一个点"。
+        let pct = |mut v: Vec<f32>, q: f64| -> f32 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            v[((v.len() - 1) as f64 * q) as usize]
+        };
+        let cx = pct(pts.iter().map(|p| p[0] as f32).collect(), 0.5);
+        let cy = pct(pts.iter().map(|p| p[1] as f32).collect(), 0.5);
+        let cz = pct(pts.iter().map(|p| p[2] as f32).collect(), 0.5);
+        let rad = pct(
+            pts.iter()
+                .map(|p| {
+                    let (dx, dy, dz) =
+                        (p[0] as f32 - cx, p[1] as f32 - cy, p[2] as f32 - cz);
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                })
+                .collect(),
+            0.98,
+        )
+        .max(1.0);
+        let zmin = pct(pts.iter().map(|p| p[2] as f32 - cz).collect(), 0.02);
+        let zmax = pct(pts.iter().map(|p| p[2] as f32 - cz).collect(), 0.98);
+        let scale =
+            rect.width().min(rect.height()) * 0.45 / rad * zoom_mul;
+        let (sy_, cy_) = (yaw.sin(), yaw.cos());
+        let (sp, cp) = (pitch.sin(), pitch.cos());
+        let c = rect.center();
+        let span = (zmax - zmin).max(1e-6);
+        // 未拟合（按高度 z 着色）时右侧色带图例的范围：绝对 z 的 P2~P98（mm）
+        let (mut zabs_lo, mut zabs_hi) = (0.0f64, 0.0f64);
+        {
+            let mut zv: Vec<f32> = pts.iter().map(|p| p[2] as f32).collect();
+            zv.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            if !zv.is_empty() {
+                zabs_lo = zv[((zv.len() - 1) as f64 * 0.02) as usize] as f64;
+                zabs_hi = zv[((zv.len() - 1) as f64 * 0.98) as usize] as f64;
+            }
+        }
+        CloudCam {
+            cx,
+            cy,
+            cz,
+            sy_,
+            cy_,
+            sp,
+            cp,
+            c,
+            scale,
+            zmin,
+            span,
+            zabs_lo,
+            zabs_hi,
+        }
+    }
+
+    /// 点云主体：未拟合按高度 z 着色；拟合后按到拟合面的残差着色（蓝=小、红=大，域外灰）。
+    fn draw_points(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        pts: &[[f64; 3]],
+        fit_resid: Option<&[f32]>,
+        resid_range: Option<(f64, f64)>,
+    ) {
+        let Self { cx, cy, cz, sy_, cy_, sp, cp, c, scale, zmin, span, .. } = *self;
+        for (i, p) in pts.iter().enumerate() {
+            let dx = p[0] as f32 - cx;
+            let dy = p[1] as f32 - cy;
+            let dz = p[2] as f32 - cz;
+            // 绕 Z 偏航 → 绕 X 俯仰（正交投影）
+            let x1 = dx * cy_ - dy * sy_;
+            let y1 = dx * sy_ + dy * cy_;
+            let z2 = dz * sp - y1 * cp;
+            let sx = c.x + x1 * scale;
+            let sy = c.y - z2 * scale;
+            if sx < rect.left() || sx > rect.right() || sy < rect.top() || sy > rect.bottom() {
+                continue;
+            }
+            // 未拟合：按 z 着色；拟合后：按到拟合面的残差着色（蓝=小，红=大；域外灰）
+            let col = match (fit_resid, resid_range) {
+                (Some(rd), Some((rl, rh))) => {
+                    let r = rd.get(i).copied().unwrap_or(f32::NAN);
+                    if r.is_finite() {
+                        let t = ((r as f64 - rl) / (rh - rl).max(1e-9))
+                            .clamp(0.0, 1.0)
+                            as f32;
+                        let c = rainbow(t);
+                        egui::Color32::from_rgb(c[0], c[1], c[2])
+                    } else {
+                        egui::Color32::from_gray(110)
+                    }
+                }
+                _ => {
+                    let t = ((dz - zmin) / span).clamp(0.0, 1.0);
+                    let c = rainbow(t);
+                    egui::Color32::from_rgb(c[0], c[1], c[2])
+                }
+            };
+            painter.circle_filled(egui::pos2(sx, sy), 1.2, col);
+        }
+    }
+
+    /// 对比阶段的点云：同一相机、浅绿色叠加。
+    fn draw_compare(&self, painter: &egui::Painter, rect: egui::Rect, pts: &[[f64; 3]]) {
+        let Self { cx, cy, cz, sy_, cy_, sp, cp, c, scale, .. } = *self;
+        for p in pts {
+            let dx = p[0] as f32 - cx;
+            let dy = p[1] as f32 - cy;
+            let dz = p[2] as f32 - cz;
+            let x1 = dx * cy_ - dy * sy_;
+            let y1 = dx * sy_ + dy * cy_;
+            let z2 = dz * sp - y1 * cp;
+            let sx = c.x + x1 * scale;
+            let sy = c.y - z2 * scale;
+            if sx < rect.left() || sx > rect.right() || sy < rect.top() || sy > rect.bottom() {
+                continue;
+            }
+            painter.circle_filled(egui::pos2(sx, sy), 1.5, egui::Color32::from_rgb(120, 245, 140));
+        }
+    }
+
+    /// 前端 NURBS 拟合曲面叠加：淡青色半透明网格曲面（半透明面片 + 网格线），
+    /// 不画控制点/采样点。`fit` 为 41×41 网格行优先（域外 = NaN）。
+    fn draw_mesh(&self, painter: &egui::Painter, fit: &[[f64; 3]]) {
+        let Self { cx, cy, cz, sy_, cy_, sp, cp, c, scale, .. } = *self;
+        let nn = 41usize;
+        let proj = |p: &[f64; 3]| -> Option<egui::Pos2> {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                return None;
+            }
+            let dx = p[0] as f32 - cx;
+            let dy = p[1] as f32 - cy;
+            let dz = p[2] as f32 - cz;
+            let x1 = dx * cy_ - dy * sy_;
+            let y1 = dx * sy_ + dy * cy_;
+            let z2 = dz * sp - y1 * cp;
+            Some(egui::pos2(c.x + x1 * scale, c.y - z2 * scale))
+        };
+        if fit.len() == nn * nn {
+            // 用 egui::Mesh 直接给顶点/索引（GPU 三角形，不经过 epaint 对多边形/线段的
+            // 抗锯齿细分）。之前用 convex_polygon / line_segment：视角与拟合面接近平行时，
+            // 三角形被投影成极薄条，epaint 的 feather 细分会吐出横穿画面的针状假线（飞线）。
+            fn add_quad(
+                mesh: &mut egui::Mesh,
+                a: egui::Pos2,
+                b: egui::Pos2,
+                c2: egui::Pos2,
+                d: egui::Pos2,
+                col: egui::Color32,
+            ) {
+                let base = mesh.vertices.len() as u32;
+                for p in [a, b, c2, d] {
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: p,
+                        uv: egui::epaint::WHITE_UV,
+                        color: col,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[
+                    base,
+                    base + 1,
+                    base + 2,
+                    base,
+                    base + 2,
+                    base + 3,
+                ]);
+            }
+            fn add_seg(
+                mesh: &mut egui::Mesh,
+                a: egui::Pos2,
+                b: egui::Pos2,
+                col: egui::Color32,
+            ) {
+                let dv = b - a;
+                let len = dv.length();
+                if len < 1e-3 {
+                    return;
+                }
+                let nvec = egui::vec2(-dv.y, dv.x) / len * 0.5;
+                add_quad(mesh, a - nvec, b - nvec, b + nvec, a + nvec, col);
+            }
+            let fill = egui::Color32::from_rgba_unmultiplied(150, 228, 236, 34);
+            let line_col =
+                egui::Color32::from_rgba_unmultiplied(130, 226, 232, 185);
+            let mut mesh = egui::Mesh::default();
+            for i in 0..nn - 1 {
+                for j in 0..nn - 1 {
+                    let a = proj(&fit[i * nn + j]);
+                    let b = proj(&fit[(i + 1) * nn + j]);
+                    let c2 = proj(&fit[(i + 1) * nn + j + 1]);
+                    let d = proj(&fit[i * nn + j + 1]);
+                    if let (Some(a), Some(b), Some(c2), Some(d)) = (a, b, c2, d) {
+                        add_quad(&mut mesh, a, b, c2, d, fill);
+                    }
+                }
+            }
+            for i in 0..nn {
+                for j in 0..nn - 1 {
+                    if let (Some(a), Some(b)) =
+                        (proj(&fit[i * nn + j]), proj(&fit[i * nn + j + 1]))
+                    {
+                        add_seg(&mut mesh, a, b, line_col);
+                    }
+                }
+            }
+            for i in 0..nn - 1 {
+                for j in 0..nn {
+                    if let (Some(a), Some(b)) =
+                        (proj(&fit[i * nn + j]), proj(&fit[(i + 1) * nn + j]))
+                    {
+                        add_seg(&mut mesh, a, b, line_col);
+                    }
+                }
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        }
+    }
+
+    /// 右侧色带图例：拟合后 = 残差，未拟合 = 高度 z（彩虹带；底 = lo，顶 = hi，单位 mm）。
+    fn draw_legend(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        fit_resid: Option<&[f32]>,
+        resid_range: Option<(f64, f64)>,
+    ) {
+        let Self { zabs_lo, zabs_hi, .. } = *self;
+        let (rl, rh, lg_name) = match (fit_resid, resid_range) {
+            (Some(_), Some((a, b))) => (a, b, "残差"),
+            _ => (zabs_lo, zabs_hi, "高度 z"),
+        };
+        {
+            {
+                let bh = rect.height() - 24.0;
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() - 110.0, rect.top() + 12.0),
+                    egui::vec2(18.0, bh),
+                );
+                let steps = 64;
+                for k in 0..steps {
+                    let t0 = k as f32 / steps as f32;
+                    let t1 = (k + 1) as f32 / steps as f32;
+                    let y_top = bar.bottom() - t1 * bh;
+                    let y_bot = bar.bottom() - t0 * bh;
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(bar.left(), y_top),
+                            egui::pos2(bar.right(), y_bot),
+                        ),
+                        0.0,
+                        {
+                            let c = rainbow(t0);
+                            egui::Color32::from_rgb(c[0], c[1], c[2])
+                        },
+                    );
+                }
+                let txt = egui::Color32::from_rgb(230, 230, 235);
+                painter.text(
+                    egui::pos2(bar.right() + 4.0, bar.top()),
+                    egui::Align2::LEFT_TOP,
+                    format!("{rh:.2} mm"),
+                    egui::FontId::monospace(11.0),
+                    txt,
+                );
+                painter.text(
+                    egui::pos2(bar.right() + 4.0, bar.bottom()),
+                    egui::Align2::LEFT_BOTTOM,
+                    format!("{rl:.2} mm"),
+                    egui::FontId::monospace(11.0),
+                    txt,
+                );
+                painter.text(
+                    egui::pos2(bar.right() + 4.0, bar.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    lg_name,
+                    egui::FontId::proportional(11.0),
+                    txt,
+                );
+            }
+        }
+    }
+
 }
 
 /// PNG → 纹理（先缩到 ≤2048）。

@@ -11,7 +11,7 @@ pub mod public;     // 跨端公共层（输入中枢 / 菜单框架 / 会话 / 
 pub mod app;        // 一级菜单编排层（唯一入口 examples/arm_app.rs 调它）
 pub mod analysis;   // 记录/轨迹分析模块：对外只导出 `analysis::run` 与 `analysis::AnalysisInput`。
 pub mod sim;        // 仿真端（与生成/执行/视觉/分析同级）：Bullet 场景（基准网格 / 工作面 / 障碍 / 工作点 / 工具）与轨迹回放。不连控制器。
-pub mod execution;  // 实机执行端：五个方案、记录线程、背压、FK、推送裁剪等。
+pub mod execution;  // 实机执行端：三个方案（PTP / 笛卡尔 / 伺服）、记录线程、背压、FK、推送裁剪等。
 pub mod planning;   // 轨迹规划端：运动学、生成器、重采样、抽稀、校验、轨迹文件写出、automode 推荐。
 pub mod tool;       // 工具坐标系：工具参数表 + 正/逆变换、4/6 点标定与校验、实机标定菜单。规划端在工具空间采样后逆变换回法兰，分析端把法兰 FK 正变换到工具空间。
 pub mod vision;     // 视觉伺服：取帧 / 棋盘格检测 / PnP / 手眼 / 标定 / 工作面记录与复位 / 轨迹录制后处理 / 实时跟随。执行端 `r n` 与 `app/` 共用这一套。
@@ -35,10 +35,10 @@ use crate::public::utils::{asset_dir, stop_flag};
 /// JAKA A5 模型，为 Bullet 轨迹规划使用有限的 jerk（加加速度）边界
 ///
 /// robot_behavior 对短距离运动做归一化时，驱动默认的 jerk `f64::MAX` 会溢出。
-/// 这里给 250 rad/s³，与 `config.planning.joint_jerk_bound` 的默认值一致；
-/// 规划端（`planning::resample` / `planning::interactive`）实际从配置读，
-/// 这个常量只保证其他调用方（仿真、第三方轨迹生成）拿到的不是 `f64::MAX`。
-/// 250 是轨迹规划参数，不是硬件规格；其他所有模型常量都保持不变。
+/// 这里给 100 rad/s³，与 `config.planning.joint_jerk_bound` 的默认值一致；
+/// 规划端（`planning::resample` / `planning::interactive`）运行时从配置读，
+/// 这个常量只给不读配置的第三方调用方兜底（仿真、外部轨迹生成），保证拿到的不是 `f64::MAX`。
+/// 100 是轨迹规划参数，不是硬件规格；其他所有模型常量都保持不变。
 pub struct SimJakaA5;
 
 impl RobotDescription for SimJakaA5 {
@@ -52,7 +52,7 @@ impl Joints<6> for SimJakaA5 {
     const JOINT_MAX: [f64; 6] = JakaA5::JOINT_MAX;
     const JOINT_VEL_BOUND: [f64; 6] = JakaA5::JOINT_VEL_BOUND;
     const JOINT_ACC_BOUND: [f64; 6] = JakaA5::JOINT_ACC_BOUND;
-    const JOINT_JERK_BOUND: [f64; 6] = [250.0; 6]; // 仿真兜底；规划端从 config.planning.joint_jerk_bound 读
+    const JOINT_JERK_BOUND: [f64; 6] = [100.0; 6]; // 兜底，与 config.planning.joint_jerk_bound 默认值（100 rad/s³）一致；规划端运行时从配置读
     const TORQUE_BOUND: [f64; 6] = JakaA5::TORQUE_BOUND;
     const TORQUE_DOT_BOUND: [f64; 6] = JakaA5::TORQUE_DOT_BOUND;
 }

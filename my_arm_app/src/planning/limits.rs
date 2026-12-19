@@ -1,8 +1,7 @@
 //! 规划后的安全校验：限位 / 奇异 / 逐帧步长预算 / 等效速度 / 设计曲线偏差。
 //!
-//! 两条校验路线，判据完全一致：
-//! - [`inspect_joint_limits_and_singularity`]：只收集明细，交给调用方决定（生成端每段用）；
-//! - [`check_joint_limits_and_singularity`]：打印明细、超限位即 `bail`（直接失败路径用）。
+//! 校验入口只有一条：`inspect_joint_limits_and_singularity` 收集明细，由调用方
+//! （生成端每段、`interactive::verify_segment`）自行决定继续还是失败。
 //!
 use anyhow::ensure;
 use nalgebra as na;
@@ -15,8 +14,8 @@ use crate::config::SERVO_DT;
 
 /// 限位 / 奇异检查结果（只收集明细，不打印、不失败）。
 ///
-/// 生成端需要"校验不通过 → 由用户选继续还是重新生成"，所以把"收集"与"打印/报错"拆开：
-/// 本结构给调用方判断，[`check_joint_limits_and_singularity`] 仍按老样子打印并 `bail`。
+/// 生成端需要"校验不通过 → 由用户选继续还是重新生成"，所以本函数只收集、不打印、不失败；
+/// 打印与 `bail` 由调用方（`interactive::verify_segment`）按交互语境决定。
 pub struct SafetyReport {
     pub limit_violations: Vec<String>,// 超限位明细（一点一轴一条）；非空即"硬失败"
     pub singular_warnings: Vec<String>,// 腕部奇异邻域（`|J5| < 0.2 rad`）明细；非空只是警告
@@ -41,8 +40,7 @@ impl SafetyReport {
 
 /// "关节限位 + 腕部奇异"检测（只收集明细）。
 ///
-/// 与 [`check_joint_limits_and_singularity`] 的判据完全一致，只是不打印、不返回错误，
-/// 供生成端在"每段生成完、拼接下一段之前"自行决定怎么处理。
+/// 不打印、不返回错误，供生成端在"每段生成完、拼接下一段之前"自行决定怎么处理。
 /// `traj` 为关节序列（rad）；返回的明细里序号从 1 起，角度换算成度只为便于阅读。
 pub fn inspect_joint_limits_and_singularity(traj: &[[f64; 6]]) -> SafetyReport {
     let mut report = SafetyReport {
@@ -83,32 +81,6 @@ pub fn inspect_joint_limits_and_singularity(traj: &[[f64; 6]]) -> SafetyReport {
 /// 这两类问题与采样间隔无关，应该在 IK 之后立即检查（早失败、早报错）；
 /// 实现复用 [`inspect_joint_limits_and_singularity`] 的收集结果，只多了打印与返回语义。
 /// 生成端走 inspect 版本（见 `interactive::verify_segment`），因为它要"先问后失败"。
-pub fn check_joint_limits_and_singularity(traj: &[[f64; 6]]) -> anyhow::Result<()> {
-    let report = inspect_joint_limits_and_singularity(traj);
-
-    for message in &report.singular_warnings {
-        println!("警告: {}", message);
-    }
-
-    if !report.limits_ok() {
-        for message in &report.limit_violations {
-            eprintln!("{}", message);
-        }
-        anyhow::bail!(
-            "轨迹存在 {} 处超限位，已拒绝写出。请检查起止点姿态或缩减运动幅度。",
-            report.limit_violations.len()
-        );
-    }
-    if report.has_singularity() {
-        println!("--------------------------------------------------");
-        println!("注意：轨迹存在奇异点邻域风险，建议先仿真、再降速执行。");
-        println!("--------------------------------------------------");
-    } else {
-        println!("安全性检查通过：未发现奇异点或超限位。");
-    }
-    Ok(())
-}
-
 /// 计算逐帧步长预算：预算 = 0.8 × 最小关节速度上限 × global_scale × servo_dt
 /// 这样"规划出的轨迹"和"方案 3 的 8ms 回放"是同一套速度标准。
 ///

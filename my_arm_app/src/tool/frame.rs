@@ -40,7 +40,7 @@ impl ToolFrame {
         Self {
             id,
             name: name.into(),
-            flange_to_tool: Self::pose_from_mm_deg(offset_mm_deg),
+            flange_to_tool: Self::tool_pose_from_mm_deg(offset_mm_deg),
         }
     }
 
@@ -60,7 +60,7 @@ impl ToolFrame {
 
     /// 工具参数（mm / 度），与 `config`、轨迹文件同一口径。
     pub fn offset_mm_deg(&self) -> [f64; 6] {
-        Self::pose_to_mm_deg(&self.flange_to_tool)
+        Self::tool_pose_to_mm_deg(&self.flange_to_tool)
     }
 
     /// 是否为单位变换（编号 0 / 标定成零偏移）。
@@ -79,30 +79,21 @@ impl ToolFrame {
         IsoM(tool.0 * self.flange_to_tool.0.inverse())
     }
 
-    /// `IsoM`（米 / 弧度）→ `[x, y, z(mm), rx, ry, rz(deg)]`。
-    pub fn pose_to_mm_deg(pose: &IsoM) -> [f64; 6] {
-        let (roll, pitch, yaw) = pose.0.rotation.euler_angles();
-        let t = pose.0.translation.vector;
-        [
-            t.x * 1000.0,
-            t.y * 1000.0,
-            t.z * 1000.0,
-            roll.to_degrees(),
-            pitch.to_degrees(),
-            yaw.to_degrees(),
-        ]
+    /// `IsoM`（**米** / 弧度）→ `[x, y, z(mm), rx, ry, rz(deg)]`。
+    ///
+    /// 换算本身在 [`crate::public::geom::iso_to_mm_deg`]（mm 口径的 `Iso`）；
+    /// 这里只多做一步"米 → 毫米"，所以名字带 `tool_` 前缀，与公共换算区分开。
+    pub fn tool_pose_to_mm_deg(pose: &IsoM) -> [f64; 6] {
+        crate::public::geom::iso_to_mm_deg(&pose.to_mm().into_inner())
     }
 
-    /// `[x, y, z(mm), rx, ry, rz(deg)]`（与轨迹文件同一口径）→ `IsoM`（米）。
-    pub fn pose_from_mm_deg(v: [f64; 6]) -> IsoM {
-        IsoM(na::Isometry3::from_parts(
-            na::Translation3::new(v[0] / 1000.0, v[1] / 1000.0, v[2] / 1000.0),
-            na::UnitQuaternion::from_euler_angles(
-                v[3].to_radians(),
-                v[4].to_radians(),
-                v[5].to_radians(),
-            ),
-        ))
+    /// `[x, y, z(mm), rx, ry, rz(deg)]` → `IsoM`（**米**）。
+    ///
+    /// 与 `crate::public::utils::pose_jaka_from_mm_deg`（返回驱动 `Pose`）以及
+    /// [`crate::public::geom::iso_from_mm_deg`]（返回 mm 口径 `Iso`）**返回类型不同**，
+    /// 所以名字带 `tool_` 前缀：这里产出的是工具内核用的米口径 `IsoM`。
+    pub fn tool_pose_from_mm_deg(v: [f64; 6]) -> IsoM {
+        crate::public::geom::IsoMm::new(crate::public::geom::iso_from_mm_deg(v)).to_m()
     }
 }
 
@@ -215,7 +206,7 @@ mod tests {
 
         // 参数往返：mm/deg → IsoM → mm/deg
         let v = tool.offset_mm_deg();
-        let again = ToolFrame::pose_from_mm_deg(v);
+        let again = ToolFrame::tool_pose_from_mm_deg(v);
         assert!((again.0.translation.vector.z - 0.2).abs() < 1e-12);
         assert!(again.0.rotation.angle().abs() < 1e-12);
     }

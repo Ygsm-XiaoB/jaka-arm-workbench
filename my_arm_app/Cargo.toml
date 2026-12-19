@@ -70,10 +70,6 @@ vision_nn = ["dep:ort"]
 ui = ["dep:eframe", "dep:rfd", "dep:egui_plot"]
 
 [[example]]
-name = "nn_probe"
-required-features = ["vision_nn"]
-
-[[example]]
 name = "arm_view"
 required-features = ["ui"]
 

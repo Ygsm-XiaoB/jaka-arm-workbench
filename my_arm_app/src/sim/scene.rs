@@ -51,7 +51,7 @@ const MM: f64 = 0.001;
 /// 工作面网格每边的采样数。91：三角面足够小，光照条纹看不出来（45 还有明显斜纹）。
 const GRID: usize = 91;
 
-/// 仿真步长（与 `sim::preview` 一致：240Hz）。
+/// 物理步长（240Hz）。主循环按墙钟累计补步，物理时间与回放时间轴同源。
 const STEP_SECS: f64 = 1.0 / 240.0;
 
 /// 工具尖端锥角（度）。30° = 半角 15°，锥高由 `半径 / tan(15°)` 定。
@@ -103,7 +103,7 @@ pub struct ScenePlayback {
     pub traj: Option<String>,
     /// 实机记录（`record_*.json`）：画实际轨迹线；没给 `traj` 时也用它回放关节。
     pub record: Option<String>,
-    /// 起始帧
+    /// 起始帧。时间轴一并从该帧起算，所以直接播放（不配 `--pause`）也从这里开始。
     pub start: usize,
     /// 倍率（0.05~4.0）
     pub rate: f64,
@@ -111,7 +111,8 @@ pub struct ScenePlayback {
     pub paused: bool,
     /// 播完回开头
     pub looping: bool,
-    /// 播到最后一帧就返回（生产菜单用）；`false` = 停在末帧等用户操作（诊断用）
+    /// 播到最后一帧就返回（生产菜单用）：末帧会先 seek + 推进物理再退出；
+    /// `false` = 停在末帧等用户操作（诊断用）
     pub exit_at_end: bool,
     /// 是否接管 stdin 做播放控制。**生产菜单必须传 `false`**：全进程唯一读 stdin 的是
     /// `public::input::input_hub`，这里再开一个线程会和它抢行。
@@ -146,7 +147,6 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
     enable_dpi_awareness();
     let cfg = config();
     let targets = cfg.paths.process_targets_json.clone();
-    let traj_arg = opt.traj.clone();
 
     println!("[场景] 工序文件：{targets}");
     let file = ProcessFile::load(&targets)?;
@@ -156,10 +156,73 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
         .context("工序文件没有 surface（先跑 2.4 建基准面或 3.2 建面）")?;
     // 换件后必须走 `t_b_p_now()`：面片与点位都在"建面时"的 p 系里。
     let t_p = p_pose_m(&surface.t_b_p_now()?.0);
+    // 面片域：视口、基准面网格、工作面统计都用它，算一次传下去。
+    let domain = domain_union(surface);
 
     let mode = simulation_mode()?;
     let is_gui = matches!(&mode, Mode::Gui);
+    let mut physics = open_physics(mode)?;
+    aim_camera(&mut physics.client, &t_p, domain)?;
 
+    // ---------------- 场景 ----------------
+    build_scene(&mut physics.client, &file, surface, &t_p, domain)?;
+
+    // ---------------- 机器人 ----------------
+    let robot = add_robot(&mut physics, &cfg)?;
+
+    // ---------------- 工具（mesh 圆柱） ----------------
+    let tool_body = setup_tool(&mut physics.client, &robot, &cfg)?;
+
+    // ---------------- 回放数据 ----------------
+    let (joints, seg_ranges) = load_playback(&opt, &cfg)?;
+    let total = joints.len();
+    let start_q = joints.first().copied().unwrap_or(cfg.execution.default_joint);
+    seek(&mut physics.client, robot.body_id, &robot.joint_indices, &start_q)?;
+
+    // ---------------- 轨迹线（期 3） ----------------
+    draw_traj_lines(&mut physics.client, &joints, &seg_ranges, opt.record.as_deref())?;
+
+    // 只取窗口句柄（写标题栏状态用），并恢复最大化
+    let hwnd = if is_gui {
+        maximize_own_window(opt.maximize)
+    } else {
+        0
+    };
+
+    // ---------------- 播放控制 ----------------
+    // 终端命令通道（stdin 不可用时线程自行结束，不影响运行）。
+    // 生产菜单不开：全进程唯一读 stdin 的是 `input_hub`，这里再开线程会和它抢行。
+    let rx = if opt.terminal_control {
+        spawn_stdin_commands()
+    } else {
+        let (_dead, rx) = std::sync::mpsc::channel::<String>();
+        rx
+    };
+    print_playback_header(&opt, total);
+    // 物理步上限：`240Hz × 10 分钟`。主循环现在按墙钟补步（每轮最多 4 步），
+    // 上限对应约 10 分钟的真实回放时长，与"半速物理"时代的旧上限等效。
+    let limit = step_limit()?.unwrap_or(240 * 60 * 10);
+    playback_loop(
+        &mut physics,
+        &robot,
+        &joints,
+        total,
+        &opt,
+        hwnd,
+        is_gui,
+        tool_body,
+        PlaybackState::new(&opt, total),
+        rx,
+        limit,
+    )
+}
+
+// ==========================================================================
+// run 的分段实现（场景装配 / 回放数据 / 轨迹线 / 播放循环）
+// ==========================================================================
+
+/// 打开物理引擎：无重力 + 240Hz 固定步长。
+fn open_physics(mode: Mode) -> Result<RsBullet> {
     let mut physics = RsBullet::new(mode)?;
     physics
         .add_search_path(asset_dir())?
@@ -168,45 +231,58 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
         // 场景里其余物体全是静态（`mass = 0`），也不需要重力。
         .set_gravity([0.0, 0.0, 0.0])?
         .set_step_time(Duration::from_secs_f64(STEP_SECS))?;
+    Ok(physics)
+}
 
-    // 视口对准**面片域中心**并默认俯视：这个诊断最常看的是"面片/点位/障碍在面上的位置"，
-    // 斜视留给看机器人——需要时用鼠标把视角拉出去即可。
-    let (u0, u1, v0, v1) = domain_union(surface);
+/// 视口对准**基准面原点**并默认俯视，光源放在工作面正上方。
+///
+/// 这个诊断最常看的是"面片/点位/障碍在面上的位置"，斜视留给看机器人——需要时用鼠标
+/// 把视角拉出去即可。
+fn aim_camera(
+    client: &mut PhysicsClient,
+    t_p: &na::Isometry3<f64>,
+    domain: (f64, f64, f64, f64),
+) -> Result<()> {
+    let (u0, u1, v0, v1) = domain;
     let center = t_p.transform_point(&na::Point3::new(
         0.5 * (u0 + u1) * MM,
         0.5 * (v0 + v1) * MM,
         0.0,
     ));
-    let _ = physics.client.reset_debug_visualizer_camera(
-        &ResetDebugVisualizerCameraOptions {
-            distance: 1.3,
-            yaw: 45.0,
-            pitch: -70.0,
-            // 视口目标点 = **基准面原点** `T_b_p`（不是面片域中心）
-            target: [
-                t_p.translation.x as f32,
-                t_p.translation.y as f32,
-                t_p.translation.z as f32,
-            ],
-        },
-    );
+    let _ = client.reset_debug_visualizer_camera(&ResetDebugVisualizerCameraOptions {
+        distance: 1.3,
+        yaw: 45.0,
+        pitch: -70.0,
+        // 视口目标点 = **基准面原点** `T_b_p`（不是面片域中心）
+        target: [
+            t_p.translation.x as f32,
+            t_p.translation.y as f32,
+            t_p.translation.z as f32,
+        ],
+    });
     // 背景保持引擎默认（白），不设 `RgbBackground`。
     //
     // 阴影强度 0（无阴影）
-    let _ = physics
-        .client
-        .configure_debug_visualizer(&DebugVisualizerOptions::ShadowMapIntensity(0.0));
+    let _ = client.configure_debug_visualizer(&DebugVisualizerOptions::ShadowMapIntensity(0.0));
     // 光源放到工作面正上方：漫反射 ∝ cos(法向, 光线)，光从正上方来时各点法向与光线接近，
     // 亮度趋同（代价是起伏会以"等高线"的形式出现）。
-    let _ = physics
-        .client
-        .configure_debug_visualizer(&DebugVisualizerOptions::LightPosition([
-            center.x as f32,
-            center.y as f32,
-            center.z as f32 + 5.0,
-        ]));
+    let _ = client.configure_debug_visualizer(&DebugVisualizerOptions::LightPosition([
+        center.x as f32,
+        center.y as f32,
+        center.z as f32 + 5.0,
+    ]));
+    Ok(())
+}
 
-    // ---------------- 场景 ----------------
+/// 场景元素：基准面网格 / 工作面 / 障碍 / 工作点 / `p` 系三轴。
+fn build_scene(
+    client: &mut PhysicsClient,
+    file: &ProcessFile,
+    surface: &Surface,
+    t_p: &na::Isometry3<f64>,
+    domain: (f64, f64, f64, f64),
+) -> Result<()> {
+    let (u0, u1, v0, v1) = domain;
     println!(
         "[场景] 面片 {} 片；域 u[{u0:.1}, {u1:.1}] v[{v0:.1}, {v1:.1}]mm；点位 {} 个；障碍 {} 个",
         surface.patches.len(),
@@ -214,18 +290,26 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
         file.obstacles.len()
     );
 
-    let datum = add_datum(&mut physics.client, &t_p, u0, u1, v0, v1)?;
-    let (faces, wires) = add_surface(&mut physics.client, surface, &t_p)?;
-    let obstacles = add_obstacles(&mut physics.client, &file, surface, &t_p)?;
-    let points = add_points(&mut physics.client, &file, surface, &t_p)?;
-    add_axes(&mut physics.client, &t_p, 0.08)?;
+    let datum = add_datum(client, t_p, u0, u1, v0, v1)?;
+    let (faces, wires) = add_surface(client, surface, t_p)?;
+    let obstacles = add_obstacles(client, file, surface, t_p)?;
+    let points = add_points(client, file, surface, t_p)?;
+    add_axes(client, t_p, 0.08)?;
 
     println!(
         "[场景] 基准面 {datum} 条网格线（间距 {DATUM_GRID_MM:.0}mm）、工作面 {faces} 个三角形（双面）+ {wires} 段等参线、障碍 {obstacles} 个、工作点 {points} 个"
     );
+    Ok(())
+}
 
-    // ---------------- 机器人 ----------------
-    // 末端 link 必须按名字指定：builder 的默认值不是 J6，工具会挂到错的地方。
+/// 加载 A5 并走到 `default_joint`。
+///
+/// 末端 link 必须按名字指定：builder 的默认值不是 J6，工具会挂到错的地方。
+fn add_robot(
+    physics: &mut RsBullet,
+    cfg: &crate::config::AppConfig,
+) -> Result<rsbullet::RsBulletRobot<SimJakaA5>> {
+    // 机器人保持正常质量：关节点位由**位置电机**驱动（见 `seek`），kinematic（质量 0）会让电机失效。
     let mut robot = physics
         .robot_builder::<SimJakaA5>("scene_robot")
         .base([0.0, 0.0, 0.0])
@@ -243,25 +327,29 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
         "[场景] 机器人 body {}，末端 link {}",
         robot.body_id, robot.end_effector_link
     );
+    Ok(robot)
+}
 
-    // 机器人保持正常质量：关节点位由**位置电机**驱动（见 `seek`），kinematic（质量 0）会让电机失效。
-
-    // ---------------- 工具（mesh 圆柱） ----------------
-    let (tool_off, tip_local) = tool_offset(&cfg)?;
-    let flange = physics
-        .client
+/// 建工具 mesh，并先摆到当前法兰位姿上（之后每帧贴法兰）；返回工具 body。
+fn setup_tool(
+    client: &mut PhysicsClient,
+    robot: &rsbullet::RsBulletRobot<SimJakaA5>,
+    cfg: &crate::config::AppConfig,
+) -> Result<i32> {
+    let (tool_off, tip_local) = tool_offset(cfg)?;
+    let flange = client
         .get_link_state(robot.body_id, robot.end_effector_link, true, false)
         .map(|ls| ls.world_link_frame)
         .context("读末端 link 位姿失败，工具无法定位")?;
     // 顶点给在法兰系里，所以建的时候位姿先用当前法兰，之后每帧贴法兰。
     // 颜色从引擎里读机械臂的 rgba——手抄 URDF 的值会和引擎实际用的不一致（有偏差）。
-    let arm_rgba = arm_material(&mut physics.client, robot.body_id);
+    let arm_rgba = arm_material(client, robot.body_id);
     println!(
         "[场景] 机械臂材质 rgba = ({:.3}, {:.3}, {:.3}, {:.2})，工具沿用同一份",
         arm_rgba[0], arm_rgba[1], arm_rgba[2], arm_rgba[3]
     );
-    let tool_body = add_tool(&mut physics.client, tool_off, arm_rgba)?;
-    let _ = physics.client.reset_base_position_and_orientation(
+    let tool_body = add_tool(client, tool_off, arm_rgba)?;
+    let _ = client.reset_base_position_and_orientation(
         tool_body,
         [flange.translation.x, flange.translation.y, flange.translation.z],
         {
@@ -287,30 +375,38 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
         tool_off.x * 1000.0,
         tool_off.y * 1000.0
     );
+    Ok(tool_body)
+}
 
-    // ---------------- 回放数据 ----------------
-    // 逐帧 `reset_joint_state` 而不是 `move_traj`：只有自己按帧设角度，才能暂停 / 跳帧 / 拖时间轴。
-    // 段范围也留着：计划线要按段换色
-    let (mut joints, mut seg_ranges): (Vec<[f64; 6]>, Vec<(usize, usize)>) = match traj_arg {
-        Some(path) => {
-            let loaded = load_traj(&PathBuf::from(&path))?;
-            let mut j = Vec::new();
-            let mut ranges = Vec::new();
-            for s in &loaded.segments {
-                let start = j.len();
-                j.extend(s.points.iter().map(|p| p.joints));
-                ranges.push((start, j.len()));
+/// 回放数据：轨迹文件优先，其次实机记录，都没有就造一条"原地不动"的模拟轨迹。
+///
+/// 返回（逐帧关节角, 段范围）。关节角由主循环按帧现给（不是 `move_traj`），才能暂停 /
+/// 跳帧 / 拖时间轴；段范围留着给计划线按段换色。
+fn load_playback(
+    opt: &ScenePlayback,
+    cfg: &crate::config::AppConfig,
+) -> Result<(Vec<[f64; 6]>, Vec<(usize, usize)>)> {
+    let (mut joints, mut seg_ranges): (Vec<[f64; 6]>, Vec<(usize, usize)>) =
+        match opt.traj.as_deref() {
+            Some(path) => {
+                let loaded = load_traj(&PathBuf::from(path))?;
+                let mut j = Vec::new();
+                let mut ranges = Vec::new();
+                for s in &loaded.segments {
+                    let start = j.len();
+                    j.extend(s.points.iter().map(|p| p.joints));
+                    ranges.push((start, j.len()));
+                }
+                println!(
+                    "[场景] 回放 {path}：{} 段 / {} 点 / 计划 {:.2}s",
+                    loaded.segments.len(),
+                    j.len(),
+                    loaded.planned_duration
+                );
+                (j, ranges)
             }
-            println!(
-                "[场景] 回放 {path}：{} 段 / {} 点 / 计划 {:.2}s",
-                loaded.segments.len(),
-                j.len(),
-                loaded.planned_duration
-            );
-            (j, ranges)
-        }
-        None => (Vec::new(), Vec::new()),
-    };
+            None => (Vec::new(), Vec::new()),
+        };
     // 只给了记录：用记录的关节角回放（实际运动，不是计划）
     if joints.is_empty() {
         if let Some(p) = opt.record.as_ref() {
@@ -325,7 +421,7 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
     // 目的：让无轨迹启动走与有轨迹**完全相同**的路径——`total > 0`，暂停时进
     // `sleep(8ms)` 的暂停分支，bullet 的窗口消息（WM_SIZE）能被处理，GL viewport
     // 正常；`total == 0` 时循环全速 step 会把消息饿死（画面只占左下角）且很快
-    // 撞到 `steps` 上限退出（"第一次启动窗口自动关闭"）。
+    // 撞到步数上限退出（"第一次启动窗口自动关闭"）。
     if joints.is_empty() {
         let q = cfg.execution.default_joint;
         let n = 100usize;
@@ -337,22 +433,28 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
         // 瞬间进循环，viewport 会停在初始尺寸（画面只在左下角）。
         std::thread::sleep(Duration::from_millis(1500));
     }
-    let total = joints.len();
-    let start_q = joints.first().copied().unwrap_or(cfg.execution.default_joint);
-    seek(&mut physics.client, robot.body_id, &robot.joint_indices, &start_q)?;
+    Ok((joints, seg_ranges))
+}
 
-    // ---------------- 轨迹线（期 3） ----------------
-    // 计划线：每个回放点过 FK 得法兰 xyz（mm）——与 `record.pose_mm_deg` 同一口径
-    // （记录端就是 `calc_cartesian_for_jaka`，不含工具变换），所以两条线可直接比。
-    let plan_xyz_mm: Vec<[f64; 3]> = joints
+/// 每个回放点过 FK 得法兰 xyz（mm）——与 `record.pose_mm_deg` 同一口径
+/// （记录端就是 `calc_cartesian_for_jaka`，不含工具变换），所以两条线可直接比。
+fn plan_xyz_mm(joints: &[[f64; 6]]) -> Vec<[f64; 3]> {
+    joints
         .iter()
         .map(|q| {
             calc_cartesian_for_jaka(q)
                 .map(|p| [p[0], p[1], p[2]])
                 .unwrap_or([f64::NAN; 3])
         })
-        .collect();
-    // 计划线按段换色。`life_time = 0` 是永久，所以只在这里画一次，不能每帧重画。
+        .collect()
+}
+
+/// 计划线按段换色（`life_time = 0` 是永久，所以只画一次，不能每帧重画）；返回画出的段数。
+fn draw_plan_lines(
+    client: &mut PhysicsClient,
+    xyz: &[[f64; 3]],
+    seg_ranges: &[(usize, usize)],
+) -> Result<usize> {
     const SEG_COLORS: [[f64; 3]; 6] = [
         [0.90, 0.15, 0.15],
         [0.95, 0.55, 0.10],
@@ -361,64 +463,96 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
         [0.65, 0.25, 0.80],
         [0.85, 0.20, 0.55],
     ];
-    let mut plan_segments = 0usize;
+    let mut drawn = 0usize;
     for (si, &(start, end)) in seg_ranges.iter().enumerate() {
         let c = SEG_COLORS[si % SEG_COLORS.len()];
         for i in start..end.saturating_sub(1) {
-            let (a, b) = (plan_xyz_mm[i], plan_xyz_mm[i + 1]);
+            let (a, b) = (xyz[i], xyz[i + 1]);
             if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
                 continue;
             }
             line(
-                &mut physics.client,
+                client,
                 &na::Point3::new(a[0] * MM, a[1] * MM, a[2] * MM),
                 &na::Point3::new(b[0] * MM, b[1] * MM, b[2] * MM),
                 c,
                 2.5,
             )?;
-            plan_segments += 1;
+            drawn += 1;
         }
     }
+    Ok(drawn)
+}
 
-    // 实际线：蓝色细线，直接取记录里的末端 xyz
-    let record_xyz_mm = match opt.record.as_ref() {
-        Some(p) => load_record_xyz(p)?,
-        None => Vec::new(),
-    };
-    let mut real_segments = 0usize;
-    for i in 0..record_xyz_mm.len().saturating_sub(1) {
-        let (a, b) = (record_xyz_mm[i], record_xyz_mm[i + 1]);
+/// 实际线：蓝色细线，直接取记录里的末端 xyz；返回画出的段数。
+fn draw_record_lines(client: &mut PhysicsClient, xyz: &[[f64; 3]]) -> Result<usize> {
+    let mut drawn = 0usize;
+    for i in 0..xyz.len().saturating_sub(1) {
+        let (a, b) = (xyz[i], xyz[i + 1]);
         if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
             continue;
         }
         line(
-            &mut physics.client,
+            client,
             &na::Point3::new(a[0] * MM, a[1] * MM, a[2] * MM),
             &na::Point3::new(b[0] * MM, b[1] * MM, b[2] * MM),
             [0.10, 0.30, 0.95],
             1.6,
         )?;
-        real_segments += 1;
+        drawn += 1;
     }
+    Ok(drawn)
+}
 
-    // 偏差：两条线同序号比（点数不同时比前 min 个）。回放画面是近似，
-    // 数字以这里为准（与 `analysis` 同源同口径）。
-    if !plan_xyz_mm.is_empty() && !record_xyz_mm.is_empty() {
-        let n = plan_xyz_mm.len().min(record_xyz_mm.len());
+/// 计划线 + 实际线 + 同序号偏差。
+fn draw_traj_lines(
+    client: &mut PhysicsClient,
+    joints: &[[f64; 6]],
+    seg_ranges: &[(usize, usize)],
+    record: Option<&str>,
+) -> Result<()> {
+    let plan_xyz = plan_xyz_mm(joints);
+    let plan_segments = draw_plan_lines(client, &plan_xyz, seg_ranges)?;
+    let record_xyz = match record {
+        Some(p) => load_record_xyz(p)?,
+        None => Vec::new(),
+    };
+    let real_segments = draw_record_lines(client, &record_xyz)?;
+    print_traj_diff(
+        &plan_xyz,
+        &record_xyz,
+        plan_segments,
+        real_segments,
+        seg_ranges.len(),
+    );
+    Ok(())
+}
+
+/// 两条线同序号比（点数不同时比前 min 个）。回放画面是近似，
+/// 数字以这里为准（与 `analysis` 同源同口径）。
+fn print_traj_diff(
+    plan: &[[f64; 3]],
+    real: &[[f64; 3]],
+    plan_segments: usize,
+    real_segments: usize,
+    seg_count: usize,
+) {
+    if !plan.is_empty() && !real.is_empty() {
+        let n = plan.len().min(real.len());
         let (mut mx, mut sum, mut cnt) = (0.0f64, 0.0f64, 0usize);
         for i in 0..n {
-            let (a, b) = (plan_xyz_mm[i], record_xyz_mm[i]);
+            let (a, b) = (plan[i], real[i]);
             if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
                 continue;
             }
-            let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+            let d =
+                ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
             mx = mx.max(d);
             sum += d;
             cnt += 1;
         }
         println!(
-            "[轨迹线] 计划 {plan_segments} 段（{} 段换色）、实际 {real_segments} 段、同序号最大偏差 {mx:.2}mm、均值 {:.2}mm（{cnt} 对）",
-            seg_ranges.len(),
+            "[轨迹线] 计划 {plan_segments} 段（{seg_count} 段换色）、实际 {real_segments} 段、同序号最大偏差 {mx:.2}mm、均值 {:.2}mm（{cnt} 对）",
             if cnt > 0 { sum / cnt as f64 } else { 0.0 }
         );
     } else if plan_segments > 0 || real_segments > 0 {
@@ -426,33 +560,65 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
             "[轨迹线] 计划 {plan_segments} 段、实际 {real_segments} 段（缺另一条线，不算偏差）"
         );
     }
+}
 
-    // 只取窗口句柄（写标题栏状态用），并恢复最大化
-    let hwnd = if is_gui {
-        maximize_own_window(opt.maximize)
-    } else {
-        0
-    };
+/// 回放循环的全部可变状态。
+///
+/// 帧号与时间轴是同一个东西的两种表示（`t_play = frame * SERVO_DT`），任何时候都一起改：
+/// 只改帧号不改时间轴，下一轮播放分支会按旧时间轴把帧号拉回去。
+struct PlaybackState {
+    /// 当前帧（`joints` 下标）
+    frame: usize,
+    /// 时间轴（秒，1 帧 = `SERVO_DT`）
+    t_play: f64,
+    /// 倍率
+    speed: f64,
+    /// 是否在推进时间轴
+    playing: bool,
+    /// 已设过的帧号：没变就不重设目标（暂停时一帧不动，也就不会每轮重设一次）
+    last_seek: usize,
+    /// 标题栏状态只在变化时写一次（暂停分支不跑进度打印，否则标题会停在旧值）
+    title_playing: Option<bool>,
+    /// 已走的物理步数（步数上限按它算）
+    steps: usize,
+    /// 上次进度打印时的步数
+    hud_at: usize,
+    /// 还没走完的物理时间（秒）：按墙钟累计，攒够 `STEP_SECS` 才推一步
+    acc: f64,
+}
 
-    // ---------------- 播放控制 ----------------
-    let mut frame: usize = opt.start.min(total.saturating_sub(1));
-    let mut playing = total > 0 && !opt.paused;
-    let mut t_play: f64 = 0.0;
-    // 播放倍率（终端 `rate` 或命令行 `--rate` 改）
-    let mut speed: f64 = opt.rate;
-    // 终端命令通道（stdin 不可用时线程自行结束，不影响运行）。
-    // 生产菜单不开：全进程唯一读 stdin 的是 `input_hub`，这里再开线程会和它抢行。
-    let rx = if opt.terminal_control {
-        spawn_stdin_commands()
-    } else {
-        let (_dead, rx) = std::sync::mpsc::channel::<String>();
-        rx
-    };
+impl PlaybackState {
+    /// 起点取自 `opt.start`（钳进有效帧范围），时间轴跟着起点走。
+    fn new(opt: &ScenePlayback, total: usize) -> Self {
+        let frame = opt.start.min(total.saturating_sub(1));
+        Self {
+            frame,
+            // 时间轴必须与起始帧同步：从 0 起的话，播放分支第一轮就把帧号拉回 0
+            t_play: frame as f64 * SERVO_DT,
+            speed: opt.rate,
+            playing: total > 0 && !opt.paused,
+            last_seek: usize::MAX,
+            title_playing: None,
+            steps: 0,
+            hud_at: 0,
+            acc: 0.0,
+        }
+    }
 
-    // 帧号没变就不重设目标：暂停时一帧不动，也就不会每帧重设一次
-    let mut last_seek: usize = usize::MAX;
-    // 标题栏状态只在变化时写一次（暂停分支不跑进度打印，否则标题会停在旧值）
-    let mut title_playing: Option<bool> = None;
+    /// 跳帧：帧号钳进 `[0, total-1]`，时间轴同步到该帧。
+    fn seek_to(&mut self, target: usize, total: usize) {
+        self.frame = target.min(total.saturating_sub(1));
+        self.t_play = self.frame as f64 * SERVO_DT;
+    }
+
+    /// 当前帧对应的时间（秒）
+    fn t(&self) -> f64 {
+        self.frame as f64 * SERVO_DT
+    }
+}
+
+/// 回放开头的一次性提示：帧数/时长、终端命令清单。
+fn print_playback_header(opt: &ScenePlayback, total: usize) {
     if total > 0 {
         println!(
             "[回放] 共 {total} 帧（{:.2}s，{}Hz）",
@@ -467,240 +633,364 @@ pub fn run(opt: ScenePlayback) -> Result<()> {
         println!("[回放] 命令行：--start N  --rate X  --pause  --loop");
     }
     println!("[场景] Ctrl+C 或关窗口退出");
+}
 
-    let limit = step_limit()?.unwrap_or(240 * 60 * 5);
-    let frame_dt = Duration::from_secs_f64(2.0 * STEP_SECS);
+/// 每轮主循环最多补的物理步数。
+///
+/// 物理步长 [`STEP_SECS`] 是 1/240s（4.17ms），而循环按 [`SERVO_DT`]（8ms，125Hz）节流，
+/// 所以正常节奏下一轮正好补 2 步。卡顿（切窗口、读大文件）之后 `dt` 可能到几十毫秒，
+/// 全额补齐会让这一轮更慢、`dt` 更大（雪崩），因此上限 4 步（≈16.7ms）：多出来的时间
+/// 直接丢弃——宁可让时间轴跳一点，也不要把窗口拖死。
+const MAX_PHYS_STEPS_PER_ROUND: usize = 4;
+
+/// 按墙钟 `dt` 补物理步：攒够一个 [`STEP_SECS`] 才推一步。
+///
+/// `t_play` 走的是真实时间，物理也必须走同样多的真实时间，否则帧号与机器人位置会越走越偏
+/// （原先一轮只推一步 = 物理只有一半速度）。
+fn step_physics(physics: &mut RsBullet, state: &mut PlaybackState, dt: f64) -> Result<()> {
+    state.acc += dt;
+    let mut n = 0usize;
+    while state.acc >= STEP_SECS && n < MAX_PHYS_STEPS_PER_ROUND {
+        physics.step()?;
+        state.acc -= STEP_SECS;
+        n += 1;
+        state.steps += 1;
+    }
+    // 积压不再往下一轮带：下一轮只会更慢
+    if state.acc > STEP_SECS * MAX_PHYS_STEPS_PER_ROUND as f64 {
+        state.acc = STEP_SECS * MAX_PHYS_STEPS_PER_ROUND as f64;
+    }
+    Ok(())
+}
+
+/// 主循环：命令 → 暂停跳帧 → 推进时间轴 → seek → 物理补步 → 工具/HUD → 节流。
+fn playback_loop(
+    physics: &mut RsBullet,
+    robot: &rsbullet::RsBulletRobot<SimJakaA5>,
+    joints: &[[f64; 6]],
+    total: usize,
+    opt: &ScenePlayback,
+    hwnd: usize,
+    is_gui: bool,
+    tool_body: i32,
+    mut state: PlaybackState,
+    rx: std::sync::mpsc::Receiver<String>,
+    limit: usize,
+) -> Result<()> {
+    // 节流目标 = 一个伺服点：帧号按 `SERVO_DT` 进一帧，循环也按这个间隔跑，两者才同源；
+    // 物理（240Hz）由 `step_physics` 按真实 `dt` 补齐。
+    let frame_dt = Duration::from_secs_f64(SERVO_DT);
     let mut last = std::time::Instant::now();
-    let mut steps = 0usize;
-    let mut hud_at = 0usize;
 
-    while steps < limit {
+    while state.steps < limit {
         // 用**真实经过时间**推进时间轴：每步固定加 `frame_dt` 会随渲染开销累积误差
         // （实测 8s 实际只走 6s 轨迹）。
         let dt = last.elapsed().as_secs_f64();
         last = std::time::Instant::now();
         if abort_requested() {
-            println!("[场景] 收到中止，跑了 {steps} 步");
+            print_exit("收到中止", state.steps);
             return Ok(());
         }
 
-        // 终端命令（非阻塞取出）。Bullet 的 GUI 在这台机器上既不上报键盘、
-        // 也不渲染调试文字，交互只能走终端。命令：
-        //   pause / p     暂停
-        //   play  / g     继续
-        //   next  [n]     前进 n 帧（默认 1）
-        //   prev  [n]     后退 n 帧
-        //   seek  <帧>    跳到第 N 帧（0 起）
-        //   rate  <倍率>  0.05~4.0
-        //   quit  / q     退出
-        while let Ok(cmd) = rx.try_recv() {
-            let mut it = cmd.split_whitespace();
-            let op = it.next().unwrap_or("");
-            let arg_num = || it.clone().next().and_then(|v| v.parse::<usize>().ok());
-            let seek_to = |target: usize, frame: &mut usize, t_play: &mut f64| {
-                *frame = target.min(total.saturating_sub(1));
-                *t_play = *frame as f64 * SERVO_DT;
-            };
-            match op {
-                "pause" | "p" => {
-                    playing = false;
-                    println!("[控制] 暂停 @ 帧 {frame}");
-                }
-                "play" | "g" => {
-                    playing = total > 0;
-                    last = std::time::Instant::now();
-                    println!("[控制] 继续播放 @ 帧 {frame}");
-                }
-                "next" | "n" => {
-                    let n = arg_num().unwrap_or(1).max(1);
-                    playing = false;
-                    seek_to(frame + n, &mut frame, &mut t_play);
-                    last_seek = usize::MAX;
-                    println!("[控制] 前进 {n} 帧 → {frame}（t={:.2}s）", frame as f64 * SERVO_DT);
-                }
-                "prev" | "b" => {
-                    let n = arg_num().unwrap_or(1).max(1);
-                    playing = false;
-                    seek_to(frame.saturating_sub(n), &mut frame, &mut t_play);
-                    last_seek = usize::MAX;
-                    println!("[控制] 后退 {n} 帧 → {frame}（t={:.2}s）", frame as f64 * SERVO_DT);
-                }
-                "seek" => {
-                    if let Some(n) = arg_num() {
-                        playing = false;
-                        seek_to(n, &mut frame, &mut t_play);
-                        last_seek = usize::MAX;
-                        println!("[控制] 跳到帧 {frame}（t={:.2}s）", frame as f64 * SERVO_DT);
-                    }
-                }
-                "rate" => {
-                    if let Some(v) = it.next().and_then(|v| v.parse::<f64>().ok()) {
-                        speed = v.clamp(0.05, 4.0);
-                        println!("[控制] 倍率 {speed}");
-                    }
-                }
-                "quit" | "q" => {
-                    println!("[控制] 退出");
-                    return Ok(());
-                }
-                other => println!("[控制] 未知命令：{other}"),
-            }
+        // 终端命令（非阻塞取出）。Bullet 的 GUI 在这台机器上既不上报键盘、也不渲染调试文字，
+        // 交互只能走终端。
+        if handle_commands(&rx, &mut state, total, &mut last) {
+            return Ok(());
         }
 
         // 暂停时也要能跳帧：`seek`/`next`/`prev` 把 `frame` 改了，但下面的暂停分支
         // 会 `continue`，不在这里重设关节，模型就不会动（拖滑块后"要按播放才到位"就是这个）。
-        if total > 0 && !playing && frame != last_seek {
-            seek_instant(
-                &mut physics.client,
-                robot.body_id,
-                &robot.joint_indices,
-                &joints[frame],
-            )?;
-            last_seek = frame;
-            last = std::time::Instant::now();
-            // 暂停分支不跑主 step，但位姿变了必须推进一步，渲染器才会重画。
-            let _ = physics.step();
-            if let Ok(ls) = physics.client.get_link_state(
-                robot.body_id,
-                robot.end_effector_link,
-                true,
-                false,
-            ) {
-                let p = ls.world_link_frame.translation;
-                println!(
-                    "[控制] 帧 {frame} 法兰 ({:.1}, {:.1}, {:.1})mm",
-                    p.x * 1000.0,
-                    p.y * 1000.0,
-                    p.z * 1000.0
-                );
-            }
+        if total > 0 && !state.playing && state.frame != state.last_seek {
+            paused_seek(physics, robot, joints, &mut state, &mut last)?;
         }
 
         // 暂停：不推进、不重设目标，只睡一觉（画面冻结）。
         // 标题栏在这里也要刷一次——暂停分支不跑进度打印，否则标题会停在进入暂停前那一帧，
         // 让人以为"暂停没生效"。
-        if total > 0 && !playing {
-            if title_playing != Some(false) {
-                set_window_title(
-                    hwnd,
-                    &format!(
-                        "仿真预览  {frame}/{total}  {:.1}%  {:.2}s  x{speed}  暂停",
-                        100.0 * frame as f64 / total as f64,
-                        frame as f64 * SERVO_DT
-                    ),
-                );
-                title_playing = Some(false);
-            }
+        if total > 0 && !state.playing {
+            show_paused_title(hwnd, &mut state, total);
             last = std::time::Instant::now();
             std::thread::sleep(Duration::from_millis(8));
             continue;
         }
 
         // 按真实经过时间推进（乘倍率）。8ms 一帧 = 一个伺服点，与轨迹文件口径一致。
-        if playing && total > 0 {
-            t_play += dt * speed;
-            let f = (t_play / SERVO_DT) as usize;
-            if f + 1 >= total {
-                if opt.looping {
-                    // 循环回放：回到开头继续
-                    frame = 0;
-                    t_play = 0.0;
-                    last_seek = usize::MAX;
-                } else {
-                    frame = total - 1;
-                    playing = false;
-                    println!("[回放] 到底了（{total} 帧）；`prev` 可回退，`seek 0` 回开头");
-                    if opt.exit_at_end {
-                        println!("[回放] 播完退出（5 仿真预览口径）");
-                        return Ok(());
-                    }
-                }
-            } else {
-                frame = f;
-            }
-        }
+        let exit_after_step = advance_playhead(&mut state, dt, total, opt);
 
         // 帧号变了才重设关节：暂停时完全不碰物理状态，才不会"原地抖"
-        if total > 0 && frame != last_seek {
+        if total > 0 && state.frame != state.last_seek {
             seek(
                 &mut physics.client,
                 robot.body_id,
                 &robot.joint_indices,
-                &joints[frame],
+                &joints[state.frame],
             )?;
-            last_seek = frame;
+            state.last_seek = state.frame;
         }
 
-        if let Err(err) = physics.step() {
-            println!("[场景] 仿真结束（{err}），跑了 {steps} 步");
+        // 物理按墙钟补步：与上面推进的时间轴同源
+        if let Err(err) = step_physics(physics, &mut state, dt) {
+            print_exit(&format!("仿真结束（{err}）"), state.steps);
             return Ok(());
         }
-        steps += 1;
         // 无轨迹（total == 0）时没有暂停分支的 sleep，循环全速 step 会把窗口消息
         // （WM_SIZE）饿死 → bullet 的 GL viewport 停在初始尺寸，画面只占左下角。
-        // 每步让一下 CPU，bullet 的窗口消息才有机会被处理。
+        // 每轮让一下 CPU，bullet 的窗口消息才有机会被处理。
         if total == 0 {
             std::thread::sleep(Duration::from_millis(8));
         }
 
-        // 工具圆柱只做视觉，每 4 步贴一次法兰即可（60Hz，看不出拖影）
-        if steps % TOOL_FOLLOW_EVERY == 0 {
-            follow_tool(
-                &mut physics.client,
-                &robot,
-                tool_body,
-                &na::Isometry3::identity(),
-            );
-        }
+        // 工具圆柱只做视觉：按 `TOOL_FOLLOW_EVERY` 贴法兰（1 = 每步都贴）
+        follow_tool_step(&mut physics.client, robot, tool_body, state.steps);
 
         // 每半秒报一次进度：逐帧打印会把渲染拖垮。带法兰坐标，用来确认模型真的在动
-        // （机器人设成 kinematic 之后，要靠 FK 结果验证 `reset_joint_state` 仍然生效）。
-        if total > 0 && steps - hud_at >= 120 {
-            hud_at = steps;
-            let flange = physics
-                .client
-                .get_link_state(robot.body_id, robot.end_effector_link, true, false)
-                .map(|ls| {
-                    format!(
-                        "({:.0},{:.0},{:.0})",
-                        ls.world_link_frame.translation.x * 1000.0,
-                        ls.world_link_frame.translation.y * 1000.0,
-                        ls.world_link_frame.translation.z * 1000.0
-                    )
-                })
-                .unwrap_or_else(|_| "?".to_string());
-            println!(
-                "[回放] {:.1}%  帧 {}/{}  t={:.2}s  法兰 {}  {}",
-                100.0 * frame as f64 / total as f64,
-                frame,
-                total,
-                frame as f64 * SERVO_DT,
-                flange,
-                if playing { "播放" } else { "暂停" }
-            );
-            // 同一个状态写进标题栏：窗口里唯一能看见的回显（调试文字画不出来）
-            set_window_title(
-                hwnd,
-                &format!(
-                    "仿真预览  {frame}/{total}  {:.1}%  {:.2}s  x{speed}  {}",
-                    100.0 * frame as f64 / total as f64,
-                    frame as f64 * SERVO_DT,
-                    if playing { "播放" } else { "暂停" }
-                ),
-            );
-            title_playing = Some(playing);
+        // （机器人设成 kinematic 之后，要靠 FK 结果验证关节目标仍然生效）。
+        if total > 0 && state.steps - state.hud_at >= 120 {
+            report_progress(&mut physics.client, robot, hwnd, total, &mut state);
         }
 
-        if is_gui {
-            // 只做节流；`last` 留给下一轮开头算真实 dt（这里重置会把 sleep 时间丢掉）
-            let spent = last.elapsed();
-            if spent < frame_dt {
-                std::thread::sleep(frame_dt - spent);
+        // 末帧：上面的 seek 与物理步已经把它交给引擎，再按帧间隔歇一拍让渲染器画出来，
+        // 然后才退出——否则"播完退出"永远少走最后一帧。
+        if exit_after_step {
+            throttle(is_gui, &last, frame_dt);
+            println!("[回放] 播完退出（5 仿真预览口径）");
+            return Ok(());
+        }
+
+        // 只做节流；`last` 留给下一轮开头算真实 dt（这里重置会把 sleep 时间丢掉）
+        throttle(is_gui, &last, frame_dt);
+    }
+    print_exit("到达步数上限", state.steps);
+    Ok(())
+}
+
+/// 取一批终端命令并执行；返回 `true` 表示这次要退出回放。
+///
+/// 命令：
+///   pause / p     暂停
+///   play  / g     继续
+///   next  [n]     前进 n 帧（默认 1）
+///   prev  [n]     后退 n 帧
+///   seek  <帧>    跳到第 N 帧（0 起）
+///   rate  <倍率>  0.05~4.0
+///   quit  / q     退出
+fn handle_commands(
+    rx: &std::sync::mpsc::Receiver<String>,
+    state: &mut PlaybackState,
+    total: usize,
+    last: &mut std::time::Instant,
+) -> bool {
+    let mut quit = false;
+    while let Ok(cmd) = rx.try_recv() {
+        let mut it = cmd.split_whitespace();
+        let op = it.next().unwrap_or("");
+        let arg_num = || it.clone().next().and_then(|v| v.parse::<usize>().ok());
+        match op {
+            "pause" | "p" => {
+                state.playing = false;
+                println!("[控制] 暂停 @ 帧 {}", state.frame);
             }
+            "play" | "g" => {
+                state.playing = total > 0;
+                *last = std::time::Instant::now();
+                println!("[控制] 继续播放 @ 帧 {}", state.frame);
+            }
+            "next" | "n" => {
+                let n = arg_num().unwrap_or(1).max(1);
+                state.playing = false;
+                let target = state.frame + n;
+                state.seek_to(target, total);
+                state.last_seek = usize::MAX;
+                println!("[控制] 前进 {n} 帧 → {}（t={:.2}s）", state.frame, state.t());
+            }
+            "prev" | "b" => {
+                let n = arg_num().unwrap_or(1).max(1);
+                state.playing = false;
+                let target = state.frame.saturating_sub(n);
+                state.seek_to(target, total);
+                state.last_seek = usize::MAX;
+                println!("[控制] 后退 {n} 帧 → {}（t={:.2}s）", state.frame, state.t());
+            }
+            "seek" => {
+                if let Some(n) = arg_num() {
+                    state.playing = false;
+                    state.seek_to(n, total);
+                    state.last_seek = usize::MAX;
+                    println!("[控制] 跳到帧 {}（t={:.2}s）", state.frame, state.t());
+                }
+            }
+            "rate" => {
+                if let Some(v) = it.next().and_then(|v| v.parse::<f64>().ok()) {
+                    state.speed = v.clamp(0.05, 4.0);
+                    println!("[控制] 倍率 {}", state.speed);
+                }
+            }
+            "quit" | "q" => {
+                println!("[控制] 退出");
+                quit = true;
+            }
+            other => println!("[控制] 未知命令：{other}"),
         }
     }
-    println!("[场景] 到达步数上限，跑了 {steps} 步");
+    quit
+}
+
+/// 暂停跳帧：把目标帧**硬设**到关节上（[`seek_instant`]，没有电机滞后），并报一次法兰位置。
+fn paused_seek(
+    physics: &mut RsBullet,
+    robot: &rsbullet::RsBulletRobot<SimJakaA5>,
+    joints: &[[f64; 6]],
+    state: &mut PlaybackState,
+    last: &mut std::time::Instant,
+) -> Result<()> {
+    seek_instant(
+        &mut physics.client,
+        robot.body_id,
+        &robot.joint_indices,
+        &joints[state.frame],
+    )?;
+    state.last_seek = state.frame;
+    *last = std::time::Instant::now();
+    // 暂停分支不跑主 step，但位姿变了必须推进一步，渲染器才会重画。
+    let _ = physics.step();
+    if let Ok(ls) = physics.client.get_link_state(
+        robot.body_id,
+        robot.end_effector_link,
+        true,
+        false,
+    ) {
+        let p = ls.world_link_frame.translation;
+        println!(
+            "[控制] 帧 {} 法兰 ({:.1}, {:.1}, {:.1})mm",
+            state.frame,
+            p.x * 1000.0,
+            p.y * 1000.0,
+            p.z * 1000.0
+        );
+    }
     Ok(())
+}
+
+/// 暂停时的标题栏（帧号/百分比/时间/倍率 + "暂停"），只在状态变化时写一次。
+fn show_paused_title(hwnd: usize, state: &mut PlaybackState, total: usize) {
+    if state.title_playing == Some(false) {
+        return;
+    }
+    set_window_title(
+        hwnd,
+        &format!(
+            "仿真预览  {}/{total}  {:.1}%  {:.2}s  x{}  暂停",
+            state.frame,
+            100.0 * state.frame as f64 / total as f64,
+            state.t(),
+            state.speed
+        ),
+    );
+    state.title_playing = Some(false);
+}
+
+/// 推进时间轴；返回 `true` 表示"已到末帧且配置为播完退出"。
+///
+/// 末帧不能就地 `return`：`frame` 还没交给调用方的 seek，最后一帧就没被渲染/记录。
+/// 所以这里只立标志，由调用方在 seek 与物理步之后退出。
+fn advance_playhead(
+    state: &mut PlaybackState,
+    dt: f64,
+    total: usize,
+    opt: &ScenePlayback,
+) -> bool {
+    if !state.playing || total == 0 {
+        return false;
+    }
+    state.t_play += dt * state.speed;
+    let f = (state.t_play / SERVO_DT) as usize;
+    if f + 1 < total {
+        state.frame = f;
+        return false;
+    }
+    if opt.looping {
+        // 循环回放：回到开头继续
+        state.frame = 0;
+        state.t_play = 0.0;
+        state.last_seek = usize::MAX;
+        return false;
+    }
+    state.frame = total - 1;
+    state.playing = false;
+    println!("[回放] 到底了（{total} 帧）；`prev` 可回退，`seek 0` 回开头");
+    opt.exit_at_end
+}
+
+/// 工具圆柱只做视觉：按 [`TOOL_FOLLOW_EVERY`] 贴法兰。
+fn follow_tool_step(
+    client: &mut PhysicsClient,
+    robot: &rsbullet::RsBulletRobot<SimJakaA5>,
+    tool_body: i32,
+    steps: usize,
+) {
+    if steps % TOOL_FOLLOW_EVERY == 0 {
+        follow_tool(client, robot, tool_body, &na::Isometry3::identity());
+    }
+}
+
+/// 进度回显：终端一行 + 窗口标题栏（调试文字画不出来，标题栏是唯一能看见的回显）。
+fn report_progress(
+    client: &mut PhysicsClient,
+    robot: &rsbullet::RsBulletRobot<SimJakaA5>,
+    hwnd: usize,
+    total: usize,
+    state: &mut PlaybackState,
+) {
+    state.hud_at = state.steps;
+    let flange = client
+        .get_link_state(robot.body_id, robot.end_effector_link, true, false)
+        .map(|ls| {
+            format!(
+                "({:.0},{:.0},{:.0})",
+                ls.world_link_frame.translation.x * 1000.0,
+                ls.world_link_frame.translation.y * 1000.0,
+                ls.world_link_frame.translation.z * 1000.0
+            )
+        })
+        .unwrap_or_else(|_| "?".to_string());
+    let playing = if state.playing { "播放" } else { "暂停" };
+    println!(
+        "[回放] {:.1}%  帧 {}/{}  t={:.2}s  法兰 {}  {}",
+        100.0 * state.frame as f64 / total as f64,
+        state.frame,
+        total,
+        state.t(),
+        flange,
+        playing
+    );
+    set_window_title(
+        hwnd,
+        &format!(
+            "仿真预览  {}/{total}  {:.1}%  {:.2}s  x{}  {}",
+            state.frame,
+            100.0 * state.frame as f64 / total as f64,
+            state.t(),
+            state.speed,
+            playing
+        ),
+    );
+    state.title_playing = Some(state.playing);
+}
+
+/// GUI 节流：把这一轮压到 `frame_dt`；`last` 不重置（下一轮开头要用它算真实 `dt`）。
+fn throttle(is_gui: bool, last: &std::time::Instant, frame_dt: Duration) {
+    if !is_gui {
+        return;
+    }
+    let spent = last.elapsed();
+    if spent < frame_dt {
+        std::thread::sleep(frame_dt - spent);
+    }
+}
+
+/// 退出时的统计行：中止 / 引擎报错 / 步数上限三条路径共用一句。
+fn print_exit(reason: &str, steps: usize) {
+    println!("[场景] {reason}，跑了 {steps} 步");
 }
 
 // ==========================================================================

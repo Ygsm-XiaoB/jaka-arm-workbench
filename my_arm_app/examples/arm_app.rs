@@ -9,7 +9,7 @@
 //! 构建：
 //! cd my_arm_app（仓库根下）
 //! $env:BULLET_SKIP_ASSET_EXPORT="1"; $env:ROPLAT_SKIP_ASSET_EXPORT="1"
-//! cargo +nightly build --release --example arm_app --features vision_cv
+//! cargo +nightly build --release --example arm_app --features vision_cv,vision_nn
 //! 
 //! 运行：
 //! target\release\examples\arm_app.exe（需先按 config.example.json 建好 config.json）

@@ -168,6 +168,9 @@ fn run(m: &mut Models, cfg: &AppConfig, gray: &[u8], w: usize, h: usize) -> Resu
 
     let blobs = connected(&mask);
     let mut out = Vec::new();
+    // 被分类模型判为 unknown 的候选数：负面样本训练的目的就是让这些候选被拒识，
+    // 这个计数用来在日志里区分"位置网没检出"与"检出了但类型不认识"。
+    let mut unknown_rejected = 0usize;
     for b in blobs {
         if b.area < d.min_area_px {
             continue;
@@ -197,11 +200,25 @@ fn run(m: &mut Models, cfg: &AppConfig, gray: &[u8], w: usize, h: usize) -> Resu
                 .try_extract_tensor::<f32>()
                 .context("分类模型输出提取失败")?;
             let (mut best, mut bi) = (f32::NEG_INFINITY, 0usize);
-            for k in 0..KIND_NAMES.len().min(cvals.len()) {
-                if cvals[k] > best {
-                    best = cvals[k];
+            // **必须覆盖全部 logits**：分类模型输出 `KIND_NAMES.len() + 1` 类（最后一类是
+            // unknown）。只在 `KIND_NAMES` 范围内取 argmax 会把"最自信 unknown"读成某个具体类型。
+            for (k, &value) in cvals.iter().enumerate() {
+                if value > best {
+                    best = value;
                     bi = k;
                 }
+            }
+            let cls_len = cvals.len();
+            ensure!(
+                cls_len == KIND_NAMES.len() || cls_len == KIND_NAMES.len() + 1,
+                "分类模型输出 {} 类，与 KIND_NAMES 的 {} 类（含 unknown）不一致：请用当前训练脚本导出的模型",
+                cls_len,
+                KIND_NAMES.len()
+            );
+            // 判为 unknown：整条候选丢弃（不产出工作点）
+            if cls_len == KIND_NAMES.len() + 1 && bi == KIND_NAMES.len() {
+                unknown_rejected += 1;
+                continue;
             }
             // softmax 置信度只在做阈值判断时用
             let conf = softmax_conf(cvals);
@@ -232,6 +249,12 @@ fn run(m: &mut Models, cfg: &AppConfig, gray: &[u8], w: usize, h: usize) -> Resu
             axis_px: Some(axis),
             radius_px: Some(r_px),
         });
+    }
+    if unknown_rejected > 0 {
+        println!(
+            "[识别] 分类模型拒识 {} 个候选（unknown）：位置网检出了、类型不认得，按设计不产出工作点",
+            unknown_rejected
+        );
     }
     Ok(out)
 }

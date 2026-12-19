@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use libjaka::JakaA5;
 
 use crate::config::config;
-use crate::public::utils::LockExt;
+use crate::public::utils::{LockExt, PUSH_FRESH_MS};
 
 pub struct Session {
     pub robot: Arc<Mutex<JakaA5>>,
@@ -98,7 +98,7 @@ impl Session {
         }
         // 探一次"状态推送到了没有"（控制器在 TCP 10000 上约 20ms 推一包）。
         std::thread::sleep(Duration::from_millis(300));
-        let push_ok = robot.lock_ok().udp_is_fresh(200);
+        let push_ok = robot.lock_ok().udp_is_fresh(PUSH_FRESH_MS);
         if push_ok {
             println!("[会话] 状态推送正常（TCP 10000 有数据）");
         } else {

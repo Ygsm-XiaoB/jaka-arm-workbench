@@ -189,14 +189,19 @@ fn work_localize() -> anyhow::Result<()> {
         };
         let p = file.points.iter().find(|q| q.id == id).expect("已校验存在");
         let (mu, mv) = (p.u_mm, p.v_mm);
-        let read = |tag: &str| -> f64 {
-            prompt::line(&format!("  当前实测 {tag}（mm，从 3.3 日志抄）: "))
-                .unwrap_or_default()
-                .trim()
-                .parse::<f64>()
-                .unwrap_or(mu)
-        };
-        let (mu_now, mv_now) = (read("u"), read("v"));
+        // 抄错一个数**不能静默回落旧值**：回落等于把"这次实测"变成"和建面时一模一样"，
+        // 该点的观测差被抹成 0，Kabsch 照样解出一个残差很小的错误位姿。
+        // 所以解析失败就重问（`prompt::number`），只有 EOF 才按取消返回。
+        let mu_now = prompt::number(
+            &format!("  第 {} 个点 `{id}` 当前实测 u（mm，从 3.3 日志抄）", k + 1),
+            mu,
+            prompt::Eof::Cancel,
+        )?;
+        let mv_now = prompt::number(
+            &format!("  第 {} 个点 `{id}` 当前实测 v（mm，从 3.3 日志抄）", k + 1),
+            mv,
+            prompt::Eof::Cancel,
+        )?;
         let p0 = surface.point_at(mu, mv)?.point;
         let p1 = surface.point_at(mu_now, mv_now)?.point;
         src.push(t_w0_p.transform_point(&na::Point3::from(p0)).coords);

@@ -1,7 +1,8 @@
 //! 轨迹执行内核（菜单 `6 实机执行` 的实现）。
 //!
-//! 菜单与流程编排在 `src/app/`；[`exec_file`] 负责一次完整执行：读盘校验 → 方案选择（含 auto
-//! 逐段 automode）→ 前置检查（限位/dt/使能/报警）→ 记录线程 → 逐段下发 → 统一收尾。
+//! 菜单与流程编排在 `src/app/`；[`exec_file`] 负责一次完整执行：读盘校验（限位/dt 在
+//! `load_traj` 阶段一起查）→ 方案选择（含 auto 逐段 automode）→ 前置检查（使能/报警/急停）
+//! → 记录线程 → 逐段下发 → 统一收尾。
 //! 全流程只有一份记录线程，覆盖全部分段与段间 wait。
 
 use std::path::PathBuf;
@@ -10,15 +11,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use libjaka::JakaA5;
+use libjaka::types::RobotState;
 use robot_behavior::behavior::*;
 
-use crate::public::prompt;
-use crate::config::{A5_JOINT_MAX, A5_JOINT_MIN, SERVO_DT, config};
+use crate::config::{SERVO_DT, config};
 use crate::execution::{
     LockExt, RecordGuard, calc_cartesian_for_jaka, exec_cartesian_blending, exec_ptp_direct,
     exec_servo_traj, load_traj, print_and_save_state, read_robot_state, reset_exec_state,
     start_record_thread, wait_until_target_reached, LoadedSegment,
 };
+use crate::public::utils::{PUSH_FRESH_MS, max_joint_diff};
 
 /// 取一段的下发点：方案 1/2 用 `keys`（每点一条指令），方案 3 用 `points`（8ms 伺服流）。
 pub fn segment_waypoints(seg: &LoadedSegment, scheme: &str) -> anyhow::Result<Vec<[f64; 6]>> {
@@ -49,11 +51,60 @@ pub fn sleep_interruptible(secs: f64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 执行前置检查（安全门）。
+///
+/// 两条通道能查到的项**不一样**，这里必须把差异说清楚：
+/// - `udp` = `Some`：10000 推送的新鲜快照，四项（保护停/急停/报警/使能）**都查**；
+/// - `udp` = `None`：推送不可用，TCP 的 `state()`（`ArmState`）里**没有**这四项，
+///   只能确认"读得到关节角"。此时逐项打印"未检查 / 需人工确认"，
+///   不把"没查"说成"已查完"。
+///
+/// 不要用 `read_state()` 在这种情形下补一个快照：它读的是驱动缓存，推送断流后
+/// 返回的是**旧值**，拿它检查四项等于假装检查过（`is_fresh` 也可能已经很旧）。
+fn preflight(udp: Option<&RobotState>, tcp_joint_ok: bool) -> anyhow::Result<()> {
+    match udp {
+        Some(snapshot) => {
+            anyhow::ensure!(
+                !snapshot.protective_stop[0],
+                "[主线程] 机器人处于保护性停止，拒绝执行"
+            );
+            anyhow::ensure!(!snapshot.emergency_stop[0], "[主线程] 急停被按下，拒绝执行");
+            anyhow::ensure!(
+                snapshot.error_code.is_empty() || snapshot.error_code == "0",
+                "[主线程] 存在报警 0x{}（{}），请先执行 9（故障清除）",
+                snapshot.error_code,
+                snapshot.error_msg
+            );
+            anyhow::ensure!(
+                snapshot.enabled[0],
+                "[主线程] 机器人未使能，请先执行 1（上电使能）"
+            );
+            Ok(())
+        }
+        None => {
+            anyhow::ensure!(tcp_joint_ok, "[主线程] TCP 读取关节角失败，拒绝执行");
+            println!(
+                "[主线程] 警告：状态推送（10000）不可用，TCP 通道只能读到关节角，\
+                 以下四项安全门**本次未检查**，开动前请人工确认："
+            );
+            println!("         · 急停：未检查，需人工确认（菜单 3 查看状态，或看示教器急停按钮）");
+            println!("         · 保护停：未检查，需人工确认（菜单 3 或示教器）");
+            println!("         · 报警：未检查，需人工确认（菜单 3 或示教器）");
+            println!("         · 使能：未检查，需人工确认（菜单 3 或示教器）");
+            Ok(())
+        }
+    }
+}
+
 /// 执行一段：取点 → 起点偏差策略 → 按方案下发 → 段末 wait。
 ///
 /// 起点策略：首段由主流程"运动到首段起点"；其余段只做**偏差检测**，
 /// 偏差 ≤ `segment_start_tolerance` 静默通过；超出时按 `segment_start_auto_correct`
-/// 决定自动补齐或打印偏差等终端确认（等待期间可能有工具作业，不能擅自移动）。
+/// 决定自动补齐，还是打印偏差后停止执行（等待期间可能有工具作业，不能擅自移动）。
+///
+/// 为什么不再"问一句要不要补齐"：本函数在 `busy_guard` 生效期间运行，忙期从终端读到的
+/// 任何一行都只被转成 `request_abort()`、**不进队列**（`public/input.rs`），
+/// 在这里等确认会永久阻塞。所以策略只由配置决定，不再询问。
 #[allow(clippy::too_many_arguments)]
 pub fn exec_one_segment(
     robot: &Arc<Mutex<JakaA5>>,
@@ -80,10 +131,7 @@ pub fn exec_one_segment(
     if !is_first {
         let start = waypoints[0];
         let now = read_robot_state(robot)?;
-        let mut worst = 0.0_f64;
-        for k in 0..6 {
-            worst = worst.max((start[k] - now[k]).abs());
-        }
+        let worst = max_joint_diff(&start, &now);
         if worst <= cfg.segment_start_tolerance {
             println!(
                 "[分段执行] 段 {} 起点偏差 {:.4} rad ≤ 阈值 {:.4}，静默通过",
@@ -94,20 +142,17 @@ pub fn exec_one_segment(
                 "[分段执行] 段 {} 起点偏差 {:.4} rad 超过阈值 {:.4}",
                 seg.num, worst, cfg.segment_start_tolerance
             );
-            let do_fix = if cfg.segment_start_auto_correct {
-                println!("[分段执行] segment_start_auto_correct=true，自动补齐");
-                true
-            } else {
-                // 询问用户是否补齐到段起点
-                let ans = prompt::line("[分段执行] 是否运动补齐到段起点？(y/N): ").unwrap_or_default();
-                matches!(
-                    ans.trim().to_ascii_lowercase().as_str(),
-                    "y" | "yes" | "是"
-                )
-            };
-            if !do_fix {
-                anyhow::bail!("[分段执行] 用户选择不补齐，已停止（段 {}）", seg.num);
+            if !cfg.segment_start_auto_correct {
+                anyhow::bail!(
+                    "[分段执行] 段 {} 起点偏差 {:.4} rad 超过阈值 {:.4}：已按 \
+                     execution.segment_start_auto_correct=false 停止；\
+                     需要自动补齐请把该配置改为 true",
+                    seg.num,
+                    worst,
+                    cfg.segment_start_tolerance
+                );
             }
+            println!("[分段执行] segment_start_auto_correct=true，自动补齐");
             println!("[分段执行] 正在运动补齐到段起点...");
             wait_until_target_reached(robot, start, cfg)?;
         }
@@ -140,8 +185,8 @@ pub fn exec_file(
     file_arg: &str,
     scheme_arg_in: Option<&str>,
 ) -> anyhow::Result<()> {
-    // 本函数自己探一次 10000 推送是否新鲜（判据 200ms）；不可用时前置检查改走 TCP。
-    let udp_available = robot.lock_ok().udp_is_fresh(200);
+    // 本函数自己探一次 10000 推送是否新鲜（判据 `PUSH_FRESH_MS`）；不可用时前置检查改走 TCP。
+    let udp_available = robot.lock_ok().udp_is_fresh(PUSH_FRESH_MS);
     // 记录线程的取样通道由会话持有，与视觉端共用同一个。
     let sample_sink = crate::public::session::sample_sink()?;
     // 轨迹执行期间临时瘦身推送（10000 推送 8764B → 759B），由 RAII 守卫负责恢复：
@@ -217,48 +262,34 @@ pub fn exec_file(
          请把 planning.servo_dt 改成 0.008 后重新规划",
         loaded.dt, SERVO_DT, loaded.dt / SERVO_DT
     );
-    for seg in &loaded.segments {
-        for (i, q) in seg.points.iter().enumerate() {
-            for j in 0..6 {
-                anyhow::ensure!(
-                    q.joints[j] >= A5_JOINT_MIN[j] && q.joints[j] <= A5_JOINT_MAX[j],
-                    "[主线程] 段 {} 第 {} 个点 J{}={:.3} rad 超出 A5 限位 [{:.3}, {:.3}]，拒绝执行",
-                    seg.num, i + 1, j + 1, q.joints[j], A5_JOINT_MIN[j], A5_JOINT_MAX[j]
-                );
-            }
-        }
-    }
-    {
-        if udp_available {
-            let snapshot = robot.lock_ok().read_state()?;
-            if snapshot.is_fresh(Duration::from_millis(200)) {
-                anyhow::ensure!(!snapshot.protective_stop[0], "[主线程] 机器人处于保护性停止，拒绝执行");
-                anyhow::ensure!(!snapshot.emergency_stop[0], "[主线程] 急停被按下，拒绝执行");
-                anyhow::ensure!(
-                    snapshot.error_code.is_empty() || snapshot.error_code == "0",
-                    "[主线程] 存在报警 0x{}（{}），请先执行 9（故障清除）",
-                    snapshot.error_code, snapshot.error_msg
-                );
-                anyhow::ensure!(snapshot.enabled[0], "[主线程] 机器人未使能，请先执行 1（上电使能）");
-            } else {
-                println!("[主线程] 警告：UDP 快照不新鲜，跳过使能/报警前置检查");
-            }
+    // 逐点限位/有限值校验不在这里：`load_traj` 的 `validate_segments` 已经逐点查过
+    // `points` 与 `keys`，而 `load_traj` 在进入本段之前就已经执行完毕。
+    let udp_snapshot: Option<RobotState> = if udp_available {
+        let snapshot = robot.lock_ok().read_state()?;
+        if snapshot.is_fresh(Duration::from_millis(PUSH_FRESH_MS)) {
+            Some(snapshot)
         } else {
-            let snapshot = robot.lock_ok().state()?;
-            anyhow::ensure!(
-                snapshot.joint.meas.q.is_some(),
-                "[主线程] TCP 读取关节角失败，拒绝执行"
+            println!(
+                "[主线程] 警告：UDP 快照不新鲜，改按 TCP 通道做最小检查（四项安全门仍需人工确认）"
             );
-            println!("[主线程] UDP 不可用：已用 TCP 读取状态完成前置检查（报警/使能仍需人工确认）");
+            None
         }
-    }
+    } else {
+        None
+    };
+    // 没有新鲜推送时只能确认"TCP 读得到关节角"，四项安全门由 `preflight` 明确标"未检查"。
+    let tcp_joint_ok = match udp_snapshot.is_some() {
+        true => true,
+        false => robot.lock_ok().state().map(|s| s.joint.meas.q.is_some())?,
+    };
+    preflight(udp_snapshot.as_ref(), tcp_joint_ok)?;
 
-    // ---- 首段起点：方案 1~4 用 keys，方案 3 用 points ----
+    // ---- 首段起点：方案 1/2 用 keys，方案 3 用 points ----
     let first_scheme = if auto {
         loaded.segments[0]
             .automode
             .clone()
-            .filter(|s| matches!(s.as_str(), "1" | "2" | "3" | "4" | "5"))
+            .filter(|s| matches!(s.as_str(), "1" | "2" | "3"))
             .unwrap_or_else(|| cfg.segment_auto_fallback.max(1).to_string())
     } else {
         manual_scheme.clone()
@@ -347,7 +378,7 @@ pub fn exec_file(
     for (idx, seg) in loaded.segments.iter().enumerate() {
         let scheme = if auto {
             match seg.automode.as_deref() {
-                Some(s @ ("1" | "2" | "3" | "4" | "5")) => s.to_string(),
+                Some(s @ ("1" | "2" | "3")) => s.to_string(),
                 other => {
                     let fb = cfg.segment_auto_fallback;
                     println!(

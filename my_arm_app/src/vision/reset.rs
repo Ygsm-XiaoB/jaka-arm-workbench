@@ -177,6 +177,11 @@ pub fn search_back_step(f_c: &Iso, params: &ResetParams) -> Iso {
 ///     3. 用完仍识别不到 → 先回复位初始位置，再报错退出（错误信息含"没有可用的视觉观测"，上层 `r <n>` 对它的专门提示依赖这句话）； 
 ///     4. **一旦重新识别到目标，计数清零**——上限管的是"连续丢目标"，不是"整段复位累计"；下次再丢时重新从 1 数起。
 /// 后退搜索**不消耗**闭环轮数（`iter` 只在真正闭环的一轮结束时 +1），否则"先找目标"会把 30 轮的收敛预算吃掉。
+///
+/// # 结构
+/// 本函数只做编排：每轮按 `取观测 → 残差与判据 → 落位（夹步长 / IK / 安全阀）→ 执行` 走一趟，
+/// 各阶段拆成下面的私有 `fn`，跨阶段要留的量放在 `ResetCtx` 里。阶段顺序、数值与日志文案
+/// 与拆分前逐句一致。
 pub fn reset_to(
     solver: &mut KinematicsSolver,
     f_c: &Iso,
@@ -186,354 +191,514 @@ pub fn reset_to(
     read_q: &mut ReadQFn<'_>,
     move_q: &mut MoveFn<'_>,
 ) -> Result<ResetReport> {
-    // 安全闸：`vision.reset.dry_run` 为真时**只算不执行**，解出目标关节就带着报告返回。
-    // 撞机事故（2026-11-09 23:42）后加的：当时 `delta` 算成 18486mm、段序列把 J2/J3 往下带，
-    // `move_q` 直接执行撞到桌面。凡是"数据明显不对"的排查都先开干跑。
-    let dry = crate::config::config().vision.reset.dry_run;
-    let mut history = Vec::new();
-    let mut last = (f64::INFINITY, f64::INFINITY);
-    // 停滞检测：记"历史最好残差"和"连续没打破它的轮数"。
-    // 现场日志（29 轮）里第 8 轮就到 1.82mm，之后 22 轮在 0.8~17.2mm 随机游走，再也没回到新低
-    // ——那不是"还在收敛"，是撞上了视觉噪声地板。继续走只会让机械臂在目标附近来回晃。
-    let mut best_mm = f64::INFINITY;
-    let mut no_gain_rounds = 0usize;
-    // 目标丢失后的后退搜索计数（与闭环轮数互不影响）
-    let mut searches = 0usize;
-    let mut iter = 0usize;
-    // 记录**复位初始位置**（进入复位时的关节角）。
-    // 后退搜索用尽仍找不到目标时，机械臂必须先退回这里再报错退出——
-    // 否则它会停在"后退了 N×30mm"的地方，现场看不出发生了什么，下一次复位还得先挪回来。
-    let q_start = read_q().context("记录复位初始位置：读取当前关节角失败")?;
+    // 前置检查（dry_run 开关、复位初始位置、各计数器）在 `ResetCtx::new` 里
+    let mut ctx = ResetCtx::new(params, read_q)?;
 
     // 每轮只走一个步长（≤20mm），误差小于步长后**一步到位**：一轮走多段时，大误差走不完
     // 又要重新检测，等于白消耗轮数（实测 110mm 这样要走 6 轮）。
     // 用 `while` 而不是 `for`：后退搜索要 `continue` 且**不递增** `iter`；轮数上限由
     // `vision.reset.max_iters` 给。
-    while iter < params.max_iters {
-        // 1) 拿最新观测
-        let obs = observe().with_context(|| format!("第 {} 轮取观测失败", iter + 1))?;
-        let Some((q_cur, f_p_cur)) = obs else {
-            // 目标不在视野 → 沿相机 Z 轴负方向后退，扩大视野再找。
-            let back_mm = params.search_back_scale * params.step_max_mm;
-            if searches >= params.search_back_max {
-                // 搜索用尽 → 先回到复位初始位置，再报错退出。
-                // 只有真的后退过（`searches > 0`）才需要回位：`search_back_max = 0`（关闭搜索）
-                // 时机械臂一步没动，回位就是原地 PTP，白跑一趟。
-                if searches > 0 {
-                    println!(
-                        "\n[搜索] 后退 {} 次仍无目标 → 回到复位初始位置，然后退出复位",
-                        searches
-                    );
-                    // 初值来自 `read_robot_state`，正常必在限位内；这里再兜一次，
-                    // 防的是"读到异常值还按它走"（回位是盲 PTP，没有视觉兜底）。
-                    for j in 0..6 {
-                        ensure!(
-                            q_start[j] >= crate::config::A5_JOINT_MIN[j]
-                                && q_start[j] <= crate::config::A5_JOINT_MAX[j],
-                            "复位初始位置 J{}={:.2}° 超关节限位——不执行回位（机械臂停在后退后的位置）",
-                            j + 1,
-                            q_start[j].to_degrees()
-                        );
-                    }
-                    if let Err(e) = move_q(&[q_start]) {
-                        return Err(e).context(format!(
-                            "视觉搜索失败（已沿相机 Z 轴负方向后退 {} 次仍未识别到目标），\
-                             尝试回到复位初始位置也失败",
-                            searches
-                        ));
-                    }
-                    if params.settle_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(params.settle_ms));
-                    }
-                }
-                bail!(
-                    "没有可用的视觉观测（目标是否在视野内？）：已沿相机 Z 轴负方向后退搜索 {} 次\
-                     （每次 {:.1}mm = {:.2}×步长），仍未识别到目标；{}退出复位",
-                    searches,
-                    back_mm,
-                    params.search_back_scale,
-                    if searches > 0 {
-                        "机械臂已回到复位初始位置，"
-                    } else {
-                        ""
-                    }
-                );
+    while ctx.iter < ctx.params.max_iters {
+        // 1) 拿最新观测；目标不在视野就走后退搜索（不占闭环轮数）
+        let Some((q_cur, f_p_cur)) = take_observation(observe, ctx.iter + 1)? else {
+            if let Some(report) = retreat_search(&mut ctx, solver, f_c, read_q, move_q)? {
+                return Ok(report);
             }
-            searches += 1;
-            let q_now = read_q().context("后退搜索目标：读取当前关节角失败")?;
-            let fk = solver.solve_fk(&q_now)?;
-            let t_bf_cur = crate::vision::iso_from_fk(&fk.translation.vector, fk.rotation);
-            let piece = search_back_step(f_c, params);
-            let target_mm = t_bf_cur * piece;
-            println!(
-                "\n[搜索] 视野内没有目标（第 {}/{} 次）：沿相机 Z 轴负方向后退 {:.1}mm\
-                 （= {:.2}× 步长 {:.0}mm），扩大视野后重试",
-                searches, params.search_back_max, back_mm, params.search_back_scale, params.step_max_mm
-            );
-            // 搜移动同样要过三道安全阀（阈值与闭环步同一套，别只给闭环步加闸）
-            let target_m = na::Isometry3::from_parts(
-                na::Translation3::from(target_mm.translation.vector * 0.001),
-                target_mm.rotation,
-            );
-            let q_search = solver.solve_ik(&target_m, &q_now).with_context(|| {
-                format!("后退搜索第 {} 次的 IK 失败", searches)
-            })?;
-            let m = joint_margin(&q_search);
-            ensure!(
-                m > params.joint_margin_min_rad,
-                "后退搜索目标会让关节接近限位（最小裕度 {:.3} rad，下限 {:.3}），已中止",
-                m,
-                params.joint_margin_min_rad
-            );
-            let fk_s = solver.solve_fk(&q_search)?;
-            let z_s = fk_s.translation.z * 1000.0;
-            let z_floor_mm = t_bf_cur.translation.z - params.z_fall_max_mm;
-            ensure!(
-                z_s >= z_floor_mm,
-                "后退搜索目标 z={:.1}mm 低于安全下限 {:.1}mm（当前 {:.1}mm，下降超过 {:.0}cm）——已中止",
-                z_s,
-                z_floor_mm,
-                t_bf_cur.translation.z,
-                params.z_fall_max_mm / 10.0
-            );
-            let max_dq = (0..6)
-                .map(|j| (q_search[j] - q_now[j]).abs())
-                .fold(0.0f64, f64::max);
-            ensure!(
-                max_dq <= params.max_joint_step_rad,
-                "后退搜索单步关节增量 {:.2}° 超过 {:.1}°——已中止",
-                max_dq.to_degrees(),
-                params.max_joint_step_rad.to_degrees()
-            );
-            for j in 0..6 {
-                ensure!(
-                    q_search[j] >= crate::config::A5_JOINT_MIN[j]
-                        && q_search[j] <= crate::config::A5_JOINT_MAX[j],
-                    "后退搜索 J{}={:.2}° 超关节限位——已中止",
-                    j + 1,
-                    q_search[j].to_degrees()
-                );
-            }
-            if dry {
-                println!("[搜索][DRY] 不执行后退：目标关节={:?}", q_search);
-                return Ok(ResetReport {
-                    iters: iter,
-                    pos_err_mm: f64::INFINITY,
-                    rot_err_deg: f64::INFINITY,
-                    ok: false,
-                    history,
-                    stalled: false,
-                });
-            }
-            move_q(&[q_search]).context("后退搜索目标的运动执行失败")?;
-            if params.settle_ms > 0 {
-                std::thread::sleep(Duration::from_millis(params.settle_ms));
-            }
-            // 不消耗闭环轮数：回到循环开头重新取观测
             continue;
         };
 
-        // 重新识别到目标 → **清零后退搜索计数**。
-        // 上限管的是"连续丢目标"：反复"丢—找到—再丢"时若共用一个计数器，只要累计退满
-        // `search_back_max` 次，下一次丢目标就直接判失败并回位，预算全浪费在第一次搜索上。
-        if searches > 0 {
-            println!(
-                "[搜索] 已重新识别到目标（本次后退 {} 次），搜索计数清零；再次丢失时重新从 1 数",
-                searches
-            );
-            searches = 0;
+        // 重新识别到目标 → 搜索计数清零（上限管的是"连续丢目标"，不是整段累计）
+        clear_search_count(&mut ctx);
+
+        // 2) 算增量（法兰系）并记进 history；再判"到位 / 停滞"
+        let (delta, d_mm, d_deg) = round_delta(&mut ctx, f_p_cur, f_p_ref);
+        if let Some(report) = finish_if_settled(&mut ctx, d_mm, d_deg) {
+            return Ok(report);
         }
 
-        // 2) 算增量：**法兰系**。目标是让 T_f_p 从 cur 回到 ref，
-        //    法兰要动的量 delta = T_f_p_cur · T_f_p_ref⁻¹（同一点在两个法兰位姿之比）。
-        //
-        // `solve_ik` 要的是**法兰在基座系**的位姿，不是"目标相对法兰"，所以下面先用 FK 拿
-        // `T_b_f_cur`、再 `T_b_f_cur · piece` 交给 IK；直接喂 `T_f_p` 序列会让 IK 解到几十万 mm 外。
-        let delta = f_p_cur * f_p_ref.inverse();
-        let d_mm = delta.translation.vector.norm();
-        let d_deg = delta.rotation.angle().to_degrees();
-        // 每轮都打印 f_p_cur / f_p_ref 与 delta：现场排查"观测 dt 与残差对不上"时，
-        // 要靠这三者看 delta 的平移究竟是哪一步被放大的。
-        println!(
-            "[增量] 当前 T=[{:.1},{:.1},{:.1}]mm  目标 T=[{:.1},{:.1},{:.1}]mm",
-            f_p_cur.translation.x, f_p_cur.translation.y, f_p_cur.translation.z,
-            f_p_ref.translation.x, f_p_ref.translation.y, f_p_ref.translation.z
-        );
-        println!(
-            "       △T=[{:.2},{:.2},{:.2}]mm |△T|={:.2}mm △角度={:.2}°",
-            delta.translation.x,
-            delta.translation.y,
-            delta.translation.z,
-            d_mm,
-            d_deg
-        );
-        history.push((d_mm, d_deg));
-        last = (d_mm, d_deg);
-        if d_mm <= params.pos_tol_mm && d_deg <= params.rot_tol_deg {
-            println!("[复位] 已进入容差（<{:.1}mm / <{:.1}°）", params.pos_tol_mm, params.rot_tol_deg);
-            return Ok(ResetReport {
-                // `iters` 是 1 基：首轮就进容差时打印"完成 1 轮"，不是 0 轮
-                iters: iter + 1,
-                pos_err_mm: d_mm,
-                rot_err_deg: d_deg,
-                ok: true,
-                history,
-                stalled: false,
-            });
-        }
-        // 停滞检测放在"进容差"之后、运动之前：只看平移——姿态实测本来就能到 0.15~2.4°，
-        // 噪声主要吃在平移上。
-        if params.stall_rounds > 0 {
-            if d_mm < best_mm - params.stall_eps_mm {
-                best_mm = d_mm;
-                no_gain_rounds = 0;
-            } else {
-                no_gain_rounds += 1;
-                if no_gain_rounds >= params.stall_rounds {
-                    println!(
-                        "[复位] 停滞：连续 {} 轮没把残差压到新低（最好 {:.2}mm，本轮 {:.2}mm / {:.2}°），提前退出。\n\
-                         说明视觉观测已到噪声地板（现场实测 ±5mm 量级），继续走只会在目标附近来回晃。\n\
-                         要放宽只能改 vision.reset.pos_tol_mm，但不要低于观测重复性；深度数据仍保留在帧里，后续可用于绝对选支。",
-                        no_gain_rounds, best_mm, d_mm, d_deg
-                    );
-                    return Ok(ResetReport {
-                        iters: iter + 1,
-                        pos_err_mm: d_mm,
-                        rot_err_deg: d_deg,
-                        ok: false,
-                        history,
-                        stalled: true,
-                    });
-                }
-            }
-        }
-        // 一次只走一个步长（≤20mm）；残差已经小于步长时才一步到位。理由见循环开头的注释。
-        let one_step_away = d_mm > params.step_max_mm || d_deg > params.step_max_deg;
-        let capped = if one_step_away {
-            clamp_delta(&delta, params.step_max_mm, params.step_max_deg)
-        } else {
-            delta
+        // 3) 落位：夹步长 → IK → 关节裕度。dry-run 只算不动，这条路直接结束。
+        let Some(plan) = plan_reset_step(&ctx, solver, &q_cur, &delta, d_mm, d_deg)? else {
+            let iters = ctx.iter + 1;
+            return Ok(dry_report(&mut ctx, iters, d_mm, d_deg));
         };
-        let (bt, brv) = iso_to_trans_rotvec(&capped);
-        println!(
-            "\n[复位] 第 {} 轮：残差 {:.2}mm / {:.2}°，{}",
-            iter + 1,
-            d_mm,
-            d_deg,
-            if one_step_away {
-                format!("走一个步长 {:.0}mm", params.step_max_mm)
-            } else {
-                "误差小于步长 → 一步到位".to_string()
-            }
-        );
 
-        // 3) 当前法兰位姿（T_b_f，mm）+ 单段 IK
-        let fk = solver.solve_fk(&q_cur)?;
-        let t_bf_cur = crate::vision::iso_from_fk(&fk.translation.vector, fk.rotation);
-        let piece = iso_from_trans_rotvec([bt[0], bt[1], bt[2]], [brv[0], brv[1], brv[2]]);
-        let target_mm = t_bf_cur * piece;
-        // `solve_ik` 吃**米**，`t_bf_cur` 是 mm。
-        let target_m = na::Isometry3::from_parts(
-            na::Translation3::from(target_mm.translation.vector * 0.001),
-            target_mm.rotation,
-        );
-        let q = solver
-            .solve_ik(&target_m, &q_cur)
-            .with_context(|| format!("复位第 {} 轮 IK 失败", iter + 1))?;
-        let seed = q;
-        let q_steps = vec![q];
-        // 4) 关节裕度检查（接近限位就别走了）；下限由 `vision.reset.joint_margin_min_rad` 给。
-        let m = joint_margin(&seed);
-        ensure!(
-            m > params.joint_margin_min_rad,
-            "复位目标会让关节接近限位（最小裕度 {:.3} rad，下限 {:.3}），已中止",
-            m,
-            params.joint_margin_min_rad
-        );
-
-        if dry {
-            println!(
-                "[复位][DRY] 不执行：{} 段，目标末段关节={:?}",
-                q_steps.len(),
-                q_steps.last()
-            );
-            return Ok(ResetReport {
-                iters: iter + 1,
-                pos_err_mm: d_mm,
-                rot_err_deg: d_deg,
-                ok: false,
-                history,
-                stalled: false,
-            });
-        }
-        // 执行前安全闸（撞机事故后加的硬性检查）：
-        // 1) 每段目标法兰 z 不得低于「当前 z − z_fall_max_mm」（离桌留 5cm，当前约 25cm）；
-        // 2) 每段关节增量 ≤ max_joint_step_rad（clamp 后仍要复核，IK 可能偏离）；
-        // 3) 关节限位。
-        // 三个阈值都在 `vision.reset` 配置里（各自字段见 `config.rs`）。
-        let z_cur_mm = t_bf_cur.translation.z;
-        let z_floor_mm = z_cur_mm - params.z_fall_max_mm;
-        let mut prev_q = q_cur;
-        for (k, q) in q_steps.iter().enumerate() {
-            let fk_k = solver.solve_fk(q)?;
-            let z_k = fk_k.translation.z * 1000.0;
-            ensure!(
-                z_k >= z_floor_mm,
-                "复位第 {} 段目标 z={:.1}mm 低于安全下限 {:.1}mm（当前 {:.1}mm，下降超过 {:.0}cm）——已中止；\
-                 先用 RESET_DRY=1 复核 delta 是不是又翻支了",
-                k + 1,
-                z_k,
-                z_floor_mm,
-                z_cur_mm,
-                params.z_fall_max_mm / 10.0
-            );
-            let mut max_dq = 0.0f64;
-            for j in 0..6 {
-                max_dq = max_dq.max((q[j] - prev_q[j]).abs());
-            }
-            // 20°（0.35 rad）而不是更严的 15°：77mm 的正常复位出现过 15.4° 的单段增量。
-            // **主闸仍是上面的 z 下限**——事故那次的危险下降（第 6 段 z=96 < 134）就是靠 z 检查
-            // 拦住的；关节增量只是辅助（20° 单段、低速 PTP 不构成危险）。阈值由
-            // `vision.reset.max_joint_step_rad` 配置。
-            ensure!(
-                max_dq <= params.max_joint_step_rad,
-                "复位第 {} 段单段关节增量 {:.2}° 超过 {:.1}°——已中止",
-                k + 1,
-                max_dq.to_degrees(),
-                params.max_joint_step_rad.to_degrees()
-            );
-            for j in 0..6 {
-                ensure!(
-                    q[j] >= crate::config::A5_JOINT_MIN[j]
-                        && q[j] <= crate::config::A5_JOINT_MAX[j],
-                    "复位第 {} 段 J{}={:.2}° 超关节限位——已中止",
-                    k + 1,
-                    j + 1,
-                    q[j].to_degrees()
-                );
-            }
-            prev_q = *q;
-        }
-        // 5) 执行
-        move_q(&q_steps).context("复位运动执行失败")?;
-        if params.settle_ms > 0 {
-            std::thread::sleep(Duration::from_millis(params.settle_ms));
-        }
-        // 闭环轮数在**这一轮真正走完**时才 +1：
-        // 后退搜索用 `continue` 跳过它，不占收敛预算。
-        iter += 1;
+        // 4) 执行前安全闸 → 执行 → 等视觉稳定；轮数在这一轮真正走完时才 +1
+        check_step_safe(&ctx, solver, &plan.q_steps, &plan.t_bf_cur, &q_cur)?;
+        execute_step(&mut ctx, move_q, &plan.q_steps)?;
     }
 
-    // 用完轮数还没收敛：返回最后一次误差
-    let ok = last.0 <= params.pos_tol_mm && last.1 <= params.rot_tol_deg;
-    Ok(ResetReport {
-        iters: params.max_iters,
-        pos_err_mm: last.0,
-        rot_err_deg: last.1,
-        ok,
-        history,
+    // 用完轮数还没收敛：返回最后一轮的误差（判据在 `exhausted_report` 里）
+    Ok(exhausted_report(&mut ctx))
+}
+
+// ==========================================================================
+// 闭环复位的各阶段（`reset_to` 只做编排，实现在这里）
+// ==========================================================================
+
+/// 闭环复位跨阶段保留的中间量：原先散在 `reset_to` 作用域里的局部量。
+///
+/// 拆分后每个阶段函数只读写这一份状态，阶段顺序、数值与日志文案都与拆分前逐句一致。
+struct ResetCtx<'a> {
+    params: &'a ResetParams,
+    /// `vision.reset.dry_run`：为真时只算不执行
+    dry: bool,
+    /// 已经走完的闭环轮数（0 基；打印与报告里用 `iter + 1`）
+    iter: usize,
+    /// 每轮的残差 `(mm, deg)`，进 `ResetReport.history`
+    history: Vec<(f64, f64)>,
+    /// 最后一轮的残差（在这一轮动作**之前**算出来的），轮数耗尽时填进报告
+    last: (f64, f64),
+    /// 停滞检测：历史最好的平移残差
+    best_mm: f64,
+    /// 停滞检测：连续没把 `best_mm` 压低的轮数
+    no_gain_rounds: usize,
+    /// 连续丢目标的次数（重新识别到目标即清零；不占 `iter`）
+    searches: usize,
+    /// 复位初始位置（进入复位时的关节角）
+    q_start: [f64; 6],
+}
+
+/// 一轮真正要下发的那一段（当前实现恒为单段）：关节序列 + 它出发时的法兰位姿。
+///
+/// `t_bf_cur` 是安全阀的基准（z 下限按它算），必须与 `q_steps` 同源。
+struct StepPlan {
+    q_steps: Vec<[f64; 6]>,
+    t_bf_cur: Iso,
+}
+
+impl<'a> ResetCtx<'a> {
+    /// 前置检查：读 `vision.reset.dry_run`、记录复位初始位置、初始化各计数器。
+    fn new(params: &'a ResetParams, read_q: &mut ReadQFn<'_>) -> Result<Self> {
+        // 安全闸：`vision.reset.dry_run` 为真时**只算不执行**，解出目标关节就带着报告返回。
+        // 撞机事故（2026-11-09 23:42）后加的：当时 `delta` 算成 18486mm、段序列把 J2/J3 往下带，
+        // `move_q` 直接执行撞到桌面。凡是"数据明显不对"的排查都先开干跑。
+        let dry = crate::config::config().vision.reset.dry_run;
+        // 记录**复位初始位置**（进入复位时的关节角）。
+        // 后退搜索用尽仍找不到目标时，机械臂必须先退回这里再报错退出——
+        // 否则它会停在"后退了 N×30mm"的地方，现场看不出发生了什么，下一次复位还得先挪回来。
+        let q_start = read_q().context("记录复位初始位置：读取当前关节角失败")?;
+        Ok(Self {
+            params,
+            dry,
+            iter: 0,
+            history: Vec::new(),
+            // 停滞检测：记"历史最好残差"和"连续没打破它的轮数"。
+            // 现场日志（29 轮）里第 8 轮就到 1.82mm，之后 22 轮在 0.8~17.2mm 随机游走，再也没回到新低
+            // ——那不是"还在收敛"，是撞上了视觉噪声地板。继续走只会让机械臂在目标附近来回晃。
+            best_mm: f64::INFINITY,
+            no_gain_rounds: 0,
+            searches: 0,
+            last: (f64::INFINITY, f64::INFINITY),
+            q_start,
+        })
+    }
+}
+
+/// 取帧与检测：取一帧合格观测。`Ok(None)` = 这一帧没检测到目标（调用方走后退搜索）。
+fn take_observation(
+    observe: &mut ObserveFn<'_>,
+    iter_1based: usize,
+) -> Result<Option<([f64; 6], Iso)>> {
+    observe().with_context(|| format!("第 {iter_1based} 轮取观测失败"))
+}
+
+/// 重新识别到目标 → 清零后退搜索计数（带一行打印）。
+///
+/// 上限管的是"连续丢目标"：反复"丢—找到—再丢"时若共用一个计数器，只要累计退满
+/// `search_back_max` 次，下一次丢目标就直接判失败并回位，预算全浪费在第一次搜索上。
+fn clear_search_count(ctx: &mut ResetCtx<'_>) {
+    if ctx.searches > 0 {
+        println!(
+            "[搜索] 已重新识别到目标（本次后退 {} 次），搜索计数清零；再次丢失时重新从 1 数",
+            ctx.searches
+        );
+        ctx.searches = 0;
+    }
+}
+
+/// 算本轮残差（**法兰系**）：`delta = T_f_p_cur · T_f_p_ref⁻¹`（同一点在两个法兰位姿之比）。
+///
+/// 每轮都打印 `f_p_cur` / `f_p_ref` 与 `delta`：现场排查"观测 dt 与残差对不上"时，
+/// 要靠这三者看 `delta` 的平移究竟是哪一步被放大的。残差同时记进 `history` 与 `last`。
+fn round_delta(ctx: &mut ResetCtx<'_>, f_p_cur: Iso, f_p_ref: &Iso) -> (Iso, f64, f64) {
+    let delta = f_p_cur * f_p_ref.inverse();
+    let d_mm = delta.translation.vector.norm();
+    let d_deg = delta.rotation.angle().to_degrees();
+    println!(
+        "[增量] 当前 T=[{:.1},{:.1},{:.1}]mm  目标 T=[{:.1},{:.1},{:.1}]mm",
+        f_p_cur.translation.x, f_p_cur.translation.y, f_p_cur.translation.z,
+        f_p_ref.translation.x, f_p_ref.translation.y, f_p_ref.translation.z
+    );
+    println!(
+        "       △T=[{:.2},{:.2},{:.2}]mm |△T|={:.2}mm △角度={:.2}°",
+        delta.translation.x,
+        delta.translation.y,
+        delta.translation.z,
+        d_mm,
+        d_deg
+    );
+    ctx.history.push((d_mm, d_deg));
+    ctx.last = (d_mm, d_deg);
+    (delta, d_mm, d_deg)
+}
+
+/// 落位判据：先进容差、再看停滞。命中就返回收尾报告（调用方直接 `return Ok(report)`），
+/// `None` = 需要再走一步。
+///
+/// 停滞检测放在"进容差"之后：只看平移——姿态实测本来就能到 0.15~2.4°，噪声主要吃在平移上。
+fn finish_if_settled(ctx: &mut ResetCtx<'_>, d_mm: f64, d_deg: f64) -> Option<ResetReport> {
+    let params = *ctx.params;
+    if d_mm <= params.pos_tol_mm && d_deg <= params.rot_tol_deg {
+        println!(
+            "[复位] 已进入容差（<{:.1}mm / <{:.1}°）",
+            params.pos_tol_mm, params.rot_tol_deg
+        );
+        return Some(ResetReport {
+            // `iters` 是 1 基：首轮就进容差时打印"完成 1 轮"，不是 0 轮
+            iters: ctx.iter + 1,
+            pos_err_mm: d_mm,
+            rot_err_deg: d_deg,
+            ok: true,
+            history: std::mem::take(&mut ctx.history),
+            stalled: false,
+        });
+    }
+    if params.stall_rounds > 0 {
+        if d_mm < ctx.best_mm - params.stall_eps_mm {
+            ctx.best_mm = d_mm;
+            ctx.no_gain_rounds = 0;
+        } else {
+            ctx.no_gain_rounds += 1;
+            if ctx.no_gain_rounds >= params.stall_rounds {
+                println!(
+                    "[复位] 停滞：连续 {} 轮没把残差压到新低（最好 {:.2}mm，本轮 {:.2}mm / {:.2}°），提前退出。\n\
+                     说明视觉观测已到噪声地板（现场实测 ±5mm 量级），继续走只会在目标附近来回晃。\n\
+                     要放宽只能改 vision.reset.pos_tol_mm，但不要低于观测重复性；深度数据仍保留在帧里，后续可用于绝对选支。",
+                    ctx.no_gain_rounds, ctx.best_mm, d_mm, d_deg
+                );
+                return Some(ResetReport {
+                    iters: ctx.iter + 1,
+                    pos_err_mm: d_mm,
+                    rot_err_deg: d_deg,
+                    ok: false,
+                    history: std::mem::take(&mut ctx.history),
+                    stalled: true,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// 落位：夹单步限幅 → 打印本轮计划 → FK → IK → 关节裕度。
+///
+/// `solve_ik` 要的是**法兰在基座系**的位姿，不是"目标相对法兰"，所以先用 FK 拿 `T_b_f_cur`、
+/// 再 `T_b_f_cur · piece` 交给 IK；直接喂 `T_f_p` 序列会让 IK 解到几十万 mm 外。
+/// `Ok(None)` = dry-run（只算不动，报告由调用方用 `dry_report` 造）。
+fn plan_reset_step(
+    ctx: &ResetCtx<'_>,
+    solver: &mut KinematicsSolver,
+    q_cur: &[f64; 6],
+    delta: &Iso,
+    d_mm: f64,
+    d_deg: f64,
+) -> Result<Option<StepPlan>> {
+    let params = *ctx.params;
+    // 一次只走一个步长（≤20mm）；残差已经小于步长时才一步到位。
+    let one_step_away = d_mm > params.step_max_mm || d_deg > params.step_max_deg;
+    let capped = if one_step_away {
+        clamp_delta(delta, params.step_max_mm, params.step_max_deg)
+    } else {
+        *delta
+    };
+    let (bt, brv) = iso_to_trans_rotvec(&capped);
+    println!(
+        "\n[复位] 第 {} 轮：残差 {:.2}mm / {:.2}°，{}",
+        ctx.iter + 1,
+        d_mm,
+        d_deg,
+        if one_step_away {
+            format!("走一个步长 {:.0}mm", params.step_max_mm)
+        } else {
+            "误差小于步长 → 一步到位".to_string()
+        }
+    );
+
+    let fk = solver.solve_fk(q_cur)?;
+    let t_bf_cur = crate::vision::iso_from_fk(&fk.translation.vector, fk.rotation);
+    let piece = iso_from_trans_rotvec([bt[0], bt[1], bt[2]], [brv[0], brv[1], brv[2]]);
+    let target_mm = t_bf_cur * piece;
+    // `solve_ik` 吃**米**，`t_bf_cur` 是 mm。
+    let target_m = na::Isometry3::from_parts(
+        na::Translation3::from(target_mm.translation.vector * 0.001),
+        target_mm.rotation,
+    );
+    let q = solver
+        .solve_ik(&target_m, q_cur)
+        .with_context(|| format!("复位第 {} 轮 IK 失败", ctx.iter + 1))?;
+    let q_steps = vec![q];
+    // 关节裕度检查（接近限位就别走了）；下限由 `vision.reset.joint_margin_min_rad` 给。
+    let m = joint_margin(&q);
+    ensure!(
+        m > params.joint_margin_min_rad,
+        "复位目标会让关节接近限位（最小裕度 {:.3} rad，下限 {:.3}），已中止",
+        m,
+        params.joint_margin_min_rad
+    );
+    if ctx.dry {
+        println!(
+            "[复位][DRY] 不执行：{} 段，目标末段关节={:?}",
+            q_steps.len(),
+            q_steps.last()
+        );
+        return Ok(None);
+    }
+    Ok(Some(StepPlan { q_steps, t_bf_cur }))
+}
+
+/// 执行前安全闸，逐段都查：
+/// 1) 每段目标法兰 z 不得低于「当前 z − `z_fall_max_mm`」；
+/// 2) 每段关节增量 ≤ `max_joint_step_rad`（clamp 后仍要复核，IK 可能偏离）；
+/// 3) 关节限位。三个阈值都在 `vision.reset` 配置里（各自字段见 `config.rs`）。
+///
+/// 主闸是第 1 条——事故那次的危险下降（第 6 段 z=96 < 134）就是靠 z 检查拦住的；
+/// 关节增量只是辅助（20° 单段、低速 PTP 不构成危险）。
+fn check_step_safe(
+    ctx: &ResetCtx<'_>,
+    solver: &mut KinematicsSolver,
+    q_steps: &[[f64; 6]],
+    t_bf_cur: &Iso,
+    q_cur: &[f64; 6],
+) -> Result<()> {
+    let params = *ctx.params;
+    let z_cur_mm = t_bf_cur.translation.z;
+    let z_floor_mm = z_cur_mm - params.z_fall_max_mm;
+    let mut prev_q = *q_cur;
+    for (k, q) in q_steps.iter().enumerate() {
+        let fk_k = solver.solve_fk(q)?;
+        let z_k = fk_k.translation.z * 1000.0;
+        ensure!(
+            z_k >= z_floor_mm,
+            "复位第 {} 段目标 z={:.1}mm 低于安全下限 {:.1}mm（当前 {:.1}mm，下降超过 {:.0}cm）——已中止；\
+             先把配置 `vision.reset.dry_run` 设为 true 复核 delta 是不是又翻支了",
+            k + 1,
+            z_k,
+            z_floor_mm,
+            z_cur_mm,
+            params.z_fall_max_mm / 10.0
+        );
+        let mut max_dq = 0.0f64;
+        for j in 0..6 {
+            max_dq = max_dq.max((q[j] - prev_q[j]).abs());
+        }
+        // 20°（0.35 rad）而不是更严的 15°：77mm 的正常复位出现过 15.4° 的单段增量。
+        ensure!(
+            max_dq <= params.max_joint_step_rad,
+            "复位第 {} 段单段关节增量 {:.2}° 超过 {:.1}°——已中止",
+            k + 1,
+            max_dq.to_degrees(),
+            params.max_joint_step_rad.to_degrees()
+        );
+        for j in 0..6 {
+            ensure!(
+                q[j] >= crate::config::A5_JOINT_MIN[j]
+                    && q[j] <= crate::config::A5_JOINT_MAX[j],
+                "复位第 {} 段 J{}={:.2}° 超关节限位——已中止",
+                k + 1,
+                j + 1,
+                q[j].to_degrees()
+            );
+        }
+        prev_q = *q;
+    }
+    Ok(())
+}
+
+/// 执行这一段并等视觉重新稳定；闭环轮数在**这一轮真正走完**时才 +1
+/// （后退搜索用 `continue` 跳过这里，不占收敛预算）。
+fn execute_step(
+    ctx: &mut ResetCtx<'_>,
+    move_q: &mut MoveFn<'_>,
+    q_steps: &[[f64; 6]],
+) -> Result<()> {
+    move_q(q_steps).context("复位运动执行失败")?;
+    if ctx.params.settle_ms > 0 {
+        std::thread::sleep(Duration::from_millis(ctx.params.settle_ms));
+    }
+    ctx.iter += 1;
+    Ok(())
+}
+
+/// 退避与走位：目标不在视野时沿**相机 Z 轴负方向**退一步，把目标重新框回视野再重新取观测。
+///
+/// - `Ok(None)` = 已经退完一步，调用方回到循环开头（不消耗闭环轮数）；
+/// - `Ok(Some(report))` = 只在 dry-run 下出现（只算不动）；
+/// - `Err` = 连续搜索用尽（已尝试回到复位初始位置）或 IK / 安全阀 / 执行失败。
+fn retreat_search(
+    ctx: &mut ResetCtx<'_>,
+    solver: &mut KinematicsSolver,
+    f_c: &Iso,
+    read_q: &mut ReadQFn<'_>,
+    move_q: &mut MoveFn<'_>,
+) -> Result<Option<ResetReport>> {
+    let params = *ctx.params;
+    let back_mm = params.search_back_scale * params.step_max_mm;
+    if ctx.searches >= params.search_back_max {
+        // 搜索用尽 → 先回到复位初始位置，再报错退出。
+        // 只有真的后退过（`searches > 0`）才需要回位：`search_back_max = 0`（关闭搜索）
+        // 时机械臂一步没动，回位就是原地 PTP，白跑一趟。
+        if ctx.searches > 0 {
+            println!(
+                "\n[搜索] 后退 {} 次仍无目标 → 回到复位初始位置，然后退出复位",
+                ctx.searches
+            );
+            return_to_start(ctx, move_q)?;
+        }
+        bail!(
+            "没有可用的视觉观测（目标是否在视野内？）：已沿相机 Z 轴负方向后退搜索 {} 次\
+             （每次 {:.1}mm = {:.2}×步长），仍未识别到目标；{}退出复位",
+            ctx.searches,
+            back_mm,
+            params.search_back_scale,
+            if ctx.searches > 0 {
+                "机械臂已回到复位初始位置，"
+            } else {
+                ""
+            }
+        );
+    }
+    ctx.searches += 1;
+    let q_now = read_q().context("后退搜索目标：读取当前关节角失败")?;
+    let fk = solver.solve_fk(&q_now)?;
+    let t_bf_cur = crate::vision::iso_from_fk(&fk.translation.vector, fk.rotation);
+    let piece = search_back_step(f_c, &params);
+    let target_mm = t_bf_cur * piece;
+    println!(
+        "\n[搜索] 视野内没有目标（第 {}/{} 次）：沿相机 Z 轴负方向后退 {:.1}mm\
+         （= {:.2}× 步长 {:.0}mm），扩大视野后重试",
+        ctx.searches, params.search_back_max, back_mm, params.search_back_scale, params.step_max_mm
+    );
+    // 后退同样要过三道安全阀（阈值与闭环步同一套，别只给闭环步加闸）
+    let q_search = plan_retreat_step(ctx, solver, &q_now, &t_bf_cur, &target_mm)?;
+    if ctx.dry {
+        println!("[搜索][DRY] 不执行后退：目标关节={:?}", q_search);
+        let iters = ctx.iter;
+        return Ok(Some(dry_report(ctx, iters, f64::INFINITY, f64::INFINITY)));
+    }
+    move_q(&[q_search]).context("后退搜索目标的运动执行失败")?;
+    if params.settle_ms > 0 {
+        std::thread::sleep(Duration::from_millis(params.settle_ms));
+    }
+    Ok(None)
+}
+
+/// 一次后退搜索的目标关节：沿相机 −Z 退一步的 IK + 三道安全阀（与闭环步同一套阈值）。
+fn plan_retreat_step(
+    ctx: &ResetCtx<'_>,
+    solver: &mut KinematicsSolver,
+    q_now: &[f64; 6],
+    t_bf_cur: &Iso,
+    target_mm: &Iso,
+) -> Result<[f64; 6]> {
+    let params = *ctx.params;
+    // `solve_ik` 吃**米**，`target_mm` 是 mm。
+    let target_m = na::Isometry3::from_parts(
+        na::Translation3::from(target_mm.translation.vector * 0.001),
+        target_mm.rotation,
+    );
+    let q_search = solver
+        .solve_ik(&target_m, q_now)
+        .with_context(|| format!("后退搜索第 {} 次的 IK 失败", ctx.searches))?;
+    let m = joint_margin(&q_search);
+    ensure!(
+        m > params.joint_margin_min_rad,
+        "后退搜索目标会让关节接近限位（最小裕度 {:.3} rad，下限 {:.3}），已中止",
+        m,
+        params.joint_margin_min_rad
+    );
+    let fk_s = solver.solve_fk(&q_search)?;
+    let z_s = fk_s.translation.z * 1000.0;
+    let z_floor_mm = t_bf_cur.translation.z - params.z_fall_max_mm;
+    ensure!(
+        z_s >= z_floor_mm,
+        "后退搜索目标 z={:.1}mm 低于安全下限 {:.1}mm（当前 {:.1}mm，下降超过 {:.0}cm）——已中止",
+        z_s,
+        z_floor_mm,
+        t_bf_cur.translation.z,
+        params.z_fall_max_mm / 10.0
+    );
+    let max_dq = (0..6)
+        .map(|j| (q_search[j] - q_now[j]).abs())
+        .fold(0.0f64, f64::max);
+    ensure!(
+        max_dq <= params.max_joint_step_rad,
+        "后退搜索单步关节增量 {:.2}° 超过 {:.1}°——已中止",
+        max_dq.to_degrees(),
+        params.max_joint_step_rad.to_degrees()
+    );
+    for j in 0..6 {
+        ensure!(
+            q_search[j] >= crate::config::A5_JOINT_MIN[j]
+                && q_search[j] <= crate::config::A5_JOINT_MAX[j],
+            "后退搜索 J{}={:.2}° 超关节限位——已中止",
+            j + 1,
+            q_search[j].to_degrees()
+        );
+    }
+    Ok(q_search)
+}
+
+/// 搜索用尽后的回位：盲 PTP 走回复位初始位置（没有视觉兜底，执行前先复核限位）。
+fn return_to_start(ctx: &mut ResetCtx<'_>, move_q: &mut MoveFn<'_>) -> Result<()> {
+    let params = *ctx.params;
+    // 初值来自 `read_robot_state`，正常必在限位内；这里再兜一次，
+    // 防的是"读到异常值还按它走"（回位是盲 PTP，没有视觉兜底）。
+    for j in 0..6 {
+        ensure!(
+            ctx.q_start[j] >= crate::config::A5_JOINT_MIN[j]
+                && ctx.q_start[j] <= crate::config::A5_JOINT_MAX[j],
+            "复位初始位置 J{}={:.2}° 超关节限位——不执行回位（机械臂停在后退后的位置）",
+            j + 1,
+            ctx.q_start[j].to_degrees()
+        );
+    }
+    if let Err(e) = move_q(&[ctx.q_start]) {
+        return Err(e).context(format!(
+            "视觉搜索失败（已沿相机 Z 轴负方向后退 {} 次仍未识别到目标），\
+             尝试回到复位初始位置也失败",
+            ctx.searches
+        ));
+    }
+    if params.settle_ms > 0 {
+        std::thread::sleep(Duration::from_millis(params.settle_ms));
+    }
+    Ok(())
+}
+
+/// dry-run 的收尾报告（只算不动）：两处命中点共用，`iters` 的 1 基口径由调用方给。
+fn dry_report(ctx: &mut ResetCtx<'_>, iters: usize, pos_mm: f64, rot_deg: f64) -> ResetReport {
+    ResetReport {
+        iters,
+        pos_err_mm: pos_mm,
+        rot_err_deg: rot_deg,
+        ok: false,
+        history: std::mem::take(&mut ctx.history),
         stalled: false,
-    })
+    }
+}
+
+/// 收尾：轮数用完还没收敛，用最后一轮的残差填报告（`ok` 按同一套容差判一次）。
+fn exhausted_report(ctx: &mut ResetCtx<'_>) -> ResetReport {
+    let params = *ctx.params;
+    let ok = ctx.last.0 <= params.pos_tol_mm && ctx.last.1 <= params.rot_tol_deg;
+    ResetReport {
+        iters: params.max_iters,
+        pos_err_mm: ctx.last.0,
+        rot_err_deg: ctx.last.1,
+        ok,
+        history: std::mem::take(&mut ctx.history),
+        stalled: false,
+    }
 }
 
 /// 判断 `poses[n].rel_pose` 是否可用（附录 E §5.3.3）。

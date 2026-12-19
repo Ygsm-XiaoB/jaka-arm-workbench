@@ -26,7 +26,7 @@ pub struct LoadedSegment {
     pub num: usize,
     /// 生成方式链（见 `SegmentOut::mode`）；单段产物长度为 1
     pub mode: Vec<String>,
-    /// 段级推荐方案："1".."5" / "none"
+    /// 段级推荐方案："1".."3" / "none"（执行端只有三个方案）
     pub automode: Option<String>,
     /// 本段执行完后的停顿（秒）
     pub wait: f64,
@@ -120,6 +120,9 @@ struct V3File {
 }
 
 /// 加载阶段的完整校验（**只做检查，不改任何数据**）。
+///
+/// 逐点限位/有限值校验**只在这里**：执行端不再自己遍历一遍 `points`（那份重复实现已删），
+/// 调用链是 `load_traj` → 本函数，任何下发都以"能通过本函数"为前提。
 ///
 /// 判据都取"确定会导致执行出错或被控制器拒绝"的硬条件，历史轨迹必须能通过：
 /// - `dt` / `scale` 必须是有限正数；`wait` / `duration` 非负有限；

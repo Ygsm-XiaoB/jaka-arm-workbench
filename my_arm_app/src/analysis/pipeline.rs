@@ -236,9 +236,10 @@ pub fn run(input: AnalysisInput) -> anyhow::Result<i32> {
     );
 
     // 越限时用非零退出码，方便批处理/CI 判定"这一趟合不合格"
+    // （只有速度进判据；加速度见 `print_joint_metrics` 里的趋势提示）
     if violations > 0 || max_v_ratio > 1.0 {
         println!(
-            "！！！有 {} 个关节的速度或加速度超出驱动侧限位，本次分析判定为不合格",
+            "！！！有 {} 个关节的速度超出驱动侧限位，本次分析判定为不合格",
             violations
         );
         return Ok(2);
@@ -615,6 +616,7 @@ fn print_joint_metrics(
     println!("================ 指标汇总（已去重/重采样/平滑） ================");
     println!("关节   max|v|(rad/s)    占上限     max|a|(rad/s²)    实限位    max|jerk|(rad/s³)");
     let mut violations = 0usize;
+    let mut acc_warns = 0usize;
     let mut max_v_ratio = 0.0_f64;
     for j in 0..6 {
         let mut v_max = 0.0_f64;
@@ -627,12 +629,22 @@ fn print_joint_metrics(
         }
         let v_ratio = v_max / vel_bound[j];
         max_v_ratio = max_v_ratio.max(v_ratio);
-        // 速度超限是硬伤
-        // 加速度在 8ms 采样下只能当"上界"，超过 2 倍才彻底判定异常
-        let bad = v_ratio > 1.0 || a_max > acc_bound[j] * 2.0;
-        if bad {
+        // 速度超限是硬伤：超过驱动侧速度上限即判不合格。
+        // 加速度**不进判据**：8ms 采样下它只能当"上界"，驱动侧限位还是占位值（4π）。
+        // 超过占位限位 2 倍只打一条趋势提示，不改退出码。
+        let over_speed = v_ratio > 1.0;
+        let acc_trend = a_max > acc_bound[j] * 2.0;
+        if over_speed {
             violations += 1;
         }
+        if acc_trend {
+            acc_warns += 1;
+        }
+        let mark = match (over_speed, acc_trend) {
+            (true, _) => "<-- 超限",
+            (false, true) => "<-- 加速度超 2× 占位限位（趋势）",
+            (false, false) => "",
+        };
         println!(
             "J{}     {:>10.3}      {:>6.1}%   {:>10.2}      {:>9.2}   {:>12.0}  {}",
             j + 1,
@@ -641,7 +653,12 @@ fn print_joint_metrics(
             a_max,
             acc_bound[j],
             j_max,
-            if bad { "<-- 超限" } else { "" }
+            mark
+        );
+    }
+    if acc_warns > 0 {
+        println!(
+            "加速度趋势提示：{acc_warns} 个关节的 max|a| 超过占位限位的 2 倍（已从不合格判据移除，仅趋势参考）"
         );
     }
     println!(
@@ -651,7 +668,7 @@ fn print_joint_metrics(
         raw_max_step / record_dt
     );
     println!(
-        "驱动侧加速度限位 {:.2} rad/s² 是占位值（4π），实机可到 30+；因此加速度只作趋势参考，不要当判据",
+        "驱动侧加速度限位 {:.2} rad/s² 是占位值（4π），实机可到 30+；加速度已从判据移除，仅趋势参考",
         acc_bound[0]
     );
     (violations, max_v_ratio)

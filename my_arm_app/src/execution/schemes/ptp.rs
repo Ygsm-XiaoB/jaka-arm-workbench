@@ -10,7 +10,7 @@ use robot_behavior::behavior::*;
 use robot_behavior::RobotException;
 
 use super::super::cmd_channel::set_cmd;
-use super::super::robot_io::{LockExt, poll_until_arrived};
+use super::super::robot_io::{LockExt, finish_and_wait};
 use crate::config::ExecutionConfig;
 
 // ==================== 轨迹执行方案集====================
@@ -39,10 +39,6 @@ pub fn exec_ptp_direct(
             return Err(e.into());
         }
     } // 释放锁
-    println!("[PTP终点模式] 等待控制器执行完剩余轨迹...");
-    let final_target = *joints_only.last().unwrap();
-    poll_until_arrived(robot, &final_target, cfg, false)?;
-
-    println!("[PTP终点模式] 轨迹执行完毕。");
-    Ok(())
+    // 方案 1 结构上只保证段末点，没到位按"告警"处理（strict=false），不判整条失败。
+    finish_and_wait(robot, target, cfg, false, "[PTP终点模式]")
 }

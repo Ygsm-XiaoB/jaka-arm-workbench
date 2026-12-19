@@ -33,30 +33,25 @@ use crate::planning::surface::{BezierPatch, FitStat, NurbsData, Surface, SurfPat
 /// 拟合时最多用多少个点（STL 动辄几十万顶点，全喂进去既慢又被密集区主导）。
 const MAX_FIT_POINTS: usize = 5000;
 
+/// 取帧硬上限（帧数护栏）：一帧深度按 640×480×f64 ≈ 2.5MB（若深度流给 1280×800 则约 8MB），
+/// 取帧耗时也正比于帧数（30fps 下 32 帧约 1s）。配置写错时按它截断。
+const MAX_TOTAL_FRAMES: usize = 32;
+
+/// 缓存前多少**整帧**（gray + depth）供同批次的粗识别用。**不是降噪帧数**：
+/// 降噪帧数由 `temporal_segments × frames_per_segment` 决定（默认 3×10 = 30 帧）。
+const CACHE_N: usize = 15;
+
 /// 单片平面：`2.4` 建完基准面后调用，`z_mm` 是工作面相对基准面的高度（工件在基准面下方时为负）。
 ///
 /// 这条路径覆盖"平板工件"：面模型就是一张平面，`(u,v)` 与基准面坐标逐位一致。
 pub fn from_plane(t_b_p: [f64; 7], plane_id: &str, z_mm: f64) -> Surface {
     let mut s = Surface::plane(t_b_p, z_mm, &new_surface_id(), plane_id);
     s.basis = "plane".to_string();
-    s.stats.frames = 1;
+    // 平板工件没有"多帧重解"的概念：`frames` 描述的是建面时重解的帧数，这里写 0
+    s.stats.frames = 0;
     s
 }
 
-/// 用一批**基座系（`b`）点**（米）拟合单片，产出完整 [`Surface`]。
-///
-/// 参数名沿用历史的 `points_w_m`，但入参是 `b` 系点：`fit_patch` 用 `t_b_p` 把它搬进 `p` 系，
-/// 所以调用方直接传 `t_b_ci` 反投影出来的点即可，不需要自己换系。
-///
-/// `source` 写进 `FitStat`：`probe`（示教/探针）/ `cad`（STL）/ `depth`（点云）。
-///
-/// **不在这里挖洞**：洞由上游（`depth_cloud_from_camera` 的 RGB 特征掩膜）在**像素域**挖好，
-/// 到这一步点云已经是"干净的面"。拿**旧面的障碍**在这里挖洞是错的——
-/// `3.2` 建的是新工作面，旧 `(u,v)` 描述的不是当前这张面（换件后更不代表螺钉位置）。
-///
-/// **深度来源先过一道迭代剔除**（[`reject_residual_outliers`]）：这是整条链上**唯一**
-/// 按残差剔点的地方。`probe`/`cad` 的点本身可信（示教点是人给的、STL 是模型），
-/// 只有相机深度会带着成片的反光飞点进来。
 /// 点云**平面度**（mm）：到最佳拟合平面的 RMS = 协方差矩阵最小特征值的平方根。
 ///
 /// 平面件（纸盒）≈0.5mm 量级，泡沫块 ≈1~2mm，马鞍面（38mm 跨度）几十毫米。
@@ -90,6 +85,57 @@ impl Drop for LambdaGuard {
     }
 }
 
+/// 串行化"读 λ → 按需临时改写 → 拟合 → 恢复 λ"的整段（见 [`fit_depth_chain`]）。
+///
+/// `NURBS_CURV_K` / `NURBS_CURV_CAP` 是进程级 `AtomicU64`，没有"随配置走"的参数通道，
+/// 所以只能用一把锁把这段临界区圈起来：UI 拟合、单视位、多视位三条调用都会经过
+/// [`fit_depth_chain`]，因此天然被这一把锁串行化。
+///
+/// 中毒（`PoisonError`）时取回内部值继续跑：λ 只是一个拟合参数，前一个线程 panic 不应该把
+/// 后续所有建面都变成 panic。
+static LAMBDA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 平面件自动降 λ；判定成立时设置 `planar_curv_k` 并返回 guard，作用域结束（含 `?` 提前
+/// 返回）时由 guard 恢复原来的 λ。
+///
+/// 曲率惩罚会磨掉近平面件上真实存在的微小起伏（纸盒实测 body 0.598→0.727mm），所以按
+/// 点云平面度判：低于 `planar_planarity_mm` 就临时改用更弱的 `planar_curv_k`。
+fn planarity_lambda_guard(pts: &[na::Vector3<f64>]) -> Option<LambdaGuard> {
+    let d = crate::config::config().vision.camera.depth.clone();
+    let p = planarity_rms_mm(pts);
+    let prev = nurbs_curv_lambda();
+    if d.planar_planarity_mm > 0.0
+        && p.is_finite()
+        && p < d.planar_planarity_mm
+        && (prev - d.planar_curv_k).abs() > 1e-9
+    {
+        println!(
+            "[面] 平面件判定（点云平面度 {:.2}mm < {:.2}mm）：λ {:.1} → {:.1}",
+            p, d.planar_planarity_mm, prev, d.planar_curv_k
+        );
+        set_nurbs_curv_lambda(d.planar_curv_k);
+        Some(LambdaGuard { prev })
+    } else {
+        None
+    }
+}
+
+/// 用一批**基座系（`b`）点**（米）拟合单片，产出完整 [`Surface`]。
+///
+/// 参数名沿用历史的 `points_w_m`，但入参是 `b` 系点：`fit_patch` 用 `t_b_p` 把它搬进 `p` 系，
+/// 所以调用方直接传 `t_b_ci` 反投影出来的点即可，不需要自己换系。
+///
+/// `source` 写进 `FitStat`：`probe`（示教/探针）/ `cad`（STL）/ `depth`（点云）。
+///
+/// **不在这里挖洞**：洞由上游（`depth_cloud_from_camera` 的 RGB 特征掩膜）在**像素域**挖好，
+/// 到这一步点云已经是"干净的面"。拿**旧面的障碍**在这里挖洞是错的——
+/// `3.2` 建的是新工作面，旧 `(u,v)` 描述的不是当前这张面（换件后更不代表螺钉位置）。
+///
+/// **深度来源先过一道迭代剔除**（[`reject_residual_outliers`]）：这是整条链上**唯一**
+/// 按残差剔点的地方。`probe`/`cad` 的点本身可信（示教点是人给的、STL 是模型），
+/// 只有相机深度会带着成片的反光飞点进来。
+///
+/// 实际拟合链在 [`fit_depth_chain`] 里，与 [`from_points_weighted`] 共用同一份。
 pub fn from_points(
     points_w_m: &[na::Vector3<f64>],
     t_b_p: [f64; 7],
@@ -97,139 +143,20 @@ pub fn from_points(
     model_id: &str,
     source: &str,
 ) -> Result<Surface> {
+    // 3 点是**单片二次面**（10 个参数、闭式解）的下限。二次面描述不了而必须降级到全局
+    // NURBS 时要求 16 点（4×4 控制网，见 `from_global_nurbs`），所以只给 3~7 点时能建面、
+    // 但降级一定失败——把话写在报错里，免得现场按"3 点够"的预期用。
     ensure!(
         points_w_m.len() >= 3,
-        "拟合工作面至少要 3 个点（给了 {}）：示教 8~12 点、或导入点云/STL",
+        "拟合工作面至少要 3 点可拟合二次面（给了 {}）；若二次面描述不了要降级到全局 NURBS，\
+         需要至少 16 点（见 from_global_nurbs）。示教一般给 8~12 点，或导入点云/STL",
         points_w_m.len()
     );
-    // **平面件自动降 λ**：曲率惩罚会磨掉近平面件上真实存在的微小起伏（纸盒实测
-    // body 0.598→0.727mm）。按点云平面度判，低于阈值时临时改用 `planar_curv_k`，
-    // 函数返回（含 `?` 提前返回）时由 guard 恢复。
-    let _lambda_guard = {
-        let d = crate::config::config().vision.camera.depth.clone();
-        let p = planarity_rms_mm(points_w_m);
-        let prev = nurbs_curv_lambda();
-        if d.planar_planarity_mm > 0.0
-            && p.is_finite()
-            && p < d.planar_planarity_mm
-            && (prev - d.planar_curv_k).abs() > 1e-9
-        {
-            println!(
-                "[面] 平面件判定（点云平面度 {:.2}mm < {:.2}mm）：λ {:.1} → {:.1}",
-                p, d.planar_planarity_mm, prev, d.planar_curv_k
-            );
-            set_nurbs_curv_lambda(d.planar_curv_k);
-            Some(LambdaGuard { prev })
-        } else {
-            None
-        }
-    };
-    let mut pts = thin(points_w_m, MAX_FIT_POINTS);
-    // 深度的不可信点占比能到 30~57%，不剔的话全量最小二乘会被它们拉歪：报告口径下
-    // 全场 rms 5.03mm / 主体 1.54mm，差 3 倍多。
-    if source == "depth" {
-        pts = reject_residual_outliers(&pts, t_b_p);
-    }
-    // 拟合用点（抽稀 + 残差剔除后）落盘，单位米、b 系
-    {
-        let v: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
-        crate::trace::stage_cloud("step_14_fit_thin", &v);
-    }
-    // 先试单片二次面（平面/柱/球/锥：闭式、逐位可验、参数少）；描述不了就降级为
-    // **全局 NURBS**（存 NURBS、算 Bézier），与 `from_stl` 同一条策略。
-    // 控制点间距在这里定一次，两处降级用它——自适应模式下要看实际点数与 bbox（见 `NURBS_CTRL_MM`）
-    // 13（二次面）/17（双模型竞争）所依据的点云：进入拟合的这份抽稀后点云
-    {
-        crate::trace::stage_json(
-            "step_13_views_fuse",
-            serde_json::json!({"skipped": true, "note": "单视位拟合：没有多视位点云融合（多视位流程由 finish 覆盖本文件）"}),
-        );
-        let v: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
-        crate::trace::stage_cloud("step_13_quadric", &v);
-        crate::trace::stage_cloud("step_17_compete", &v);
-    }
-    let ctrl_mm = pick_ctrl_mm(&pts);
-    let fit_res = match fit_patch(&pts, t_b_p, source) {
-        // 二次隐式接受门：全场 RMS ≤0.5mm，且离群率 ≤5%（防止少数大残差被 RMS 稀释后误走二次面）
-        // 并通过两折留出集检验：训练/评估各半，留出点全场 rms 均 ≤0.5mm 才接受。
-        Ok(fitted) if fitted.fit.rms_mm <= 0.5
-            && fitted.fit.outlier_frac <= 0.05
-            && quadric_holdout_ok(&pts, t_b_p, source) =>
-        {
-            crate::trace::stage_json(
-                "step_13_quadric",
-                serde_json::json!({"n_points": pts.len(), "rms_mm": fitted.fit.rms_mm, "outlier_frac": fitted.fit.outlier_frac, "note": "单片二次面（接受门通过）"}),
-            );
-            crate::trace::stage_json(
-                "step_17_compete",
-                serde_json::json!({"skipped": true, "note": "二次面接受门通过，未进入双模型竞争"}),
-            );
-            // 最终面（二次面）：用全部拟合点（thin 后），写 20_final 的点云
-            {
-                let v: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
-                crate::trace::stage_cloud("step_18_fused", &v);
-            }
-            Ok(build_quadric(fitted, &pts, t_b_p, plane_id, model_id, source))
-        }
-        Ok(fitted) => {
-            crate::trace::stage_json(
-                "step_13_quadric",
-                serde_json::json!({"n_points": pts.len(), "rms_mm": fitted.fit.rms_mm, "outlier_frac": fitted.fit.outlier_frac, "note": "单片二次面超限（门限 0.5mm）→ 降级全局 NURBS"}),
-            );
-            println!(
-                "[面] 单片二次面残差 {:.2}mm 超限（门限 0.5mm）→ 降级为**全局 NURBS**（一次拟合、C² 连续）",
-                fitted.fit.rms_mm
-            );
-            // depth 走带剔除的那条：上面 `reject_residual_outliers` 在二次面不可信时
-            // 是主动跳过的，真正剔点发生在这里（依据是 NURBS 面，见函数头）
-            if source == "depth" {
-                depth_fit_compete(Some(fitted), &pts, t_b_p, plane_id, model_id, ctrl_mm, source)
-            } else {
-                from_global_nurbs(&pts, t_b_p, plane_id, model_id, ctrl_mm, source, None)
-            }
-        }
-        Err(e) => {
-            println!("[面] 二次面拟合不成立（{e}）→ 降级为**全局 NURBS**（一次拟合、C² 连续）");
-            if source == "depth" {
-                depth_fit_compete(None, &pts, t_b_p, plane_id, model_id, ctrl_mm, source)
-            } else {
-                from_global_nurbs(&pts, t_b_p, plane_id, model_id, ctrl_mm, source, None)
-            }
-        }
-    };
-    // 13-18 阶段：从 `from_points` 的角度记录（14-16 的逐点残差/精炼统计在
-    // `from_global_nurbs*` 内，这里只记阶段完成与最终面统计）
-    if source == "depth" {
-        crate::trace::stage_json(
-            "step_17_compete",
-            serde_json::json!({"n_points": pts.len(), "note": "双模型竞争（depth_fit_compete）完成"}),
-        );
-    } else {
-        crate::trace::stage_json(
-            "step_14_nurbs_init",
-            serde_json::json!({"n_points": pts.len(), "note": "全局 NURBS 初拟（from_global_nurbs）"}),
-        );
-        crate::trace::stage_json(
-            "step_15_residual",
-            serde_json::json!({"skipped": true, "note": "残差剔除在 from_global_nurbs_robust 内（非 depth 路径未走）"}),
-        );
-        crate::trace::stage_json(
-            "step_16_refine",
-            serde_json::json!({"skipped": true, "note": "精炼在 from_global_nurbs_robust 内（非 depth 路径未走）"}),
-        );
-    }
-    if let Ok(s) = &fit_res {
-        crate::trace::stage_json(
-            "step_18_fused",
-            serde_json::json!({"n_points": pts.len(), "model_id": s.model_id, "note": "最终面（融合完成），rms 见打印的 [面] 行"}),
-        );
-    }
-    fit_res
+    // 控制点间距按点云点数选一次；默认配置是固定 20mm（`NURBS_CTRL_MM`），与抽稀无关
+    let ctrl_mm = pick_ctrl_mm(points_w_m);
+    fit_depth_chain(points_w_m, None, t_b_p, plane_id, model_id, source, ctrl_mm)
 }
 
-/// 带逐点质量的深度点云拟合（P1-9）：`weights` 与 `points_w_m` 同序，通常取 1/(σ̂²+0.25) 并归一到均值 1。
-/// 先等步长同步抽稀点与权重；二次面接受门（含离群率≤5%）不通过时走**加权稳健 NURBS**
-/// （`from_global_nurbs` 的 weights 接口，剔点后子集权重同步保留）；权重的长度不匹配或非 depth 时回退普通 `from_points`。
 /// 把某一步的深度图（mm，0/<=0 = 无效）按 4 px 网格反投影到 b 系（米）并写 trace 点云：
 /// `step_NN_*.bin`（与同名的原始数值数组/统计 json 同一个 stem）。只用于 trace（关时直接返回）。
 fn trace_cloud_from_depth(
@@ -262,6 +189,13 @@ fn trace_cloud_from_depth(
     crate::trace::stage_cloud(name, &out);
 }
 
+/// 带逐点质量的深度点云拟合：`weights` 与 `points_w_m` 同序，通常取 `1/(σ̂²+0.25)` 并归一到均值 1。
+///
+/// 与 [`from_points`] 走**同一条** [`fit_depth_chain`]——抽稀、残差剔除、三道接受门与降级决策
+/// 都只有一份，区别只是降级到 NURBS 时把 σ̂ 逆方差权重一起带上（`from_global_nurbs` 的
+/// `weights` 接口，剔点后子集权重同步保留）。
+///
+/// 权重缺失、长度不匹配或 `source != "depth"` 时回退 [`from_points`]。
 pub fn from_points_weighted(
     points_w_m: &[na::Vector3<f64>],
     weights: Option<&[f64]>,
@@ -277,35 +211,110 @@ pub fn from_points_weighted(
         return from_points(points_w_m, t_b_p, plane_id, model_id, source);
     }
     ensure!(points_w_m.len() >= 3, "拟合工作面至少要 3 个点（给了 {}）", points_w_m.len());
-    let pts = thin(points_w_m, MAX_FIT_POINTS);
-    let w_thin: Vec<f64> = if points_w_m.len() <= MAX_FIT_POINTS {
-        w.to_vec()
-    } else {
-        let step = points_w_m.len() as f64 / MAX_FIT_POINTS as f64;
-        (0..MAX_FIT_POINTS).map(|i| w[((i as f64) * step) as usize]).collect()
-    };
-    ensure!(w_thin.len() == pts.len(), "加权拟合：点与权重抽稀后数量不一致");
-    crate::trace::stage_json(
-        "step_13_views_fuse",
-        serde_json::json!({"skipped": true, "note": "单视位拟合：没有多视位点云融合（多视位流程由 finish 覆盖本文件）"}),
-    );
-    // 融合后进入拟合的抽稀点云：14（二次面）/18（双模型竞争）所依据的点云
+    let ctrl_mm = pick_ctrl_mm(points_w_m);
+    fit_depth_chain(points_w_m, Some(w), t_b_p, plane_id, model_id, source, ctrl_mm)
+}
+
+/// 按 [`thin`] 的步长同时抽稀点与（可选）同序权重，返回的点与权重严格逐点对齐。
+fn thin_with_weights(
+    points: &[na::Vector3<f64>],
+    weights: Option<&[f64]>,
+    max: usize,
+) -> (Vec<na::Vector3<f64>>, Option<Vec<f64>>) {
+    if points.len() <= max {
+        return (points.to_vec(), weights.map(|w| w.to_vec()));
+    }
+    let step = points.len() as f64 / max as f64;
+    let idx: Vec<usize> = (0..max).map(|i| ((i as f64) * step) as usize).collect();
+    let pts: Vec<na::Vector3<f64>> = idx.iter().map(|&i| points[i]).collect();
+    let w: Option<Vec<f64>> = weights.map(|w| idx.iter().map(|&i| w[i]).collect());
+    (pts, w)
+}
+
+/// 两个拟合入口的共同链：**抽稀 → trace 埋点 → 拟合 → 接受门 → 降级决策 → 收尾埋点**。
+///
+/// 只有这一处的原因：两个入口曾各抄一份，结果单视位生产路径（恒走加权入口）丢掉了
+/// 平面件降 λ、残差剔除与二次面留出集检验三道门。现在三道门都在这里：
+///
+/// 1. 平面件降 λ：`planarity_lambda_guard`（按点云平面度临时改用 `planar_curv_k`）；
+/// 2. 残差剔除：`reject_residual_outliers`（仅 `source == "depth"`，权重按同一批下标同步裁）；
+/// 3. 二次面留出集检验：`quadric_holdout_ok`（两折，留出集全场 rms 均 ≤0.5mm）。
+///
+/// `w` 给了就按含权路径降级（σ̂ 逆方差权重）；否则 depth 走双模型竞争、非 depth 走普通 NURBS。
+///
+/// **本函数内部不得再调用 [`from_points`] / [`from_points_weighted`]**：它会取 [`LAMBDA_LOCK`]，
+/// 同线程重入 `std::sync::Mutex` 会直接死锁。需要复用拟合链时把代码搬进来，不要回头调入口。
+///
+fn fit_depth_chain(
+    pts_in: &[na::Vector3<f64>],
+    w_in: Option<&[f64]>,
+    t_b_p: [f64; 7],
+    plane_id: &str,
+    model_id: &str,
+    source: &str,
+    ctrl_mm: f64,
+) -> Result<Surface> {
+    // 曲率惩罚（λ / 自适应上限）是进程级 `static`，`planarity_lambda_guard` 会在拟合期间
+    // 临时改写它。两个线程同时拟合时，A 的"降 λ"会被 B 恢复成全局值、B 又会用着 A 的降 λ，
+    // 所以"改 λ → 拟合 → 恢复"整段必须串行。guard 也在本函数作用域内，离开即恢复原值，
+    // 随后才释放锁——这正是我们要的原子区间。
+    //
+    // 入口（`depth_cloud_from_frames`）只按配置写一次值、不加锁：写的是配置值，各线程相同，
+    // 从"入口写值"到"这里拿到锁"之间那个窗口即使被别的线程覆盖，覆盖进去的也是同一份配置值。
+    let _lock = LAMBDA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 平面件自动降 λ：guard 必须活到拟合结束（含降级与竞争），所以绑在这里
+    let _lambda_guard = planarity_lambda_guard(pts_in);
+    let (mut pts, mut w) = thin_with_weights(pts_in, w_in, MAX_FIT_POINTS);
+    // 深度的不可信点占比能到 30~57%，不剔的话全量最小二乘会被它们拉歪：报告口径下
+    // 全场 rms 5.03mm / 主体 1.54mm，差 3 倍多。
+    if source == "depth" {
+        let (kept, keep_idx) = reject_residual_outliers(&pts, t_b_p);
+        // 剔点后权重按**同一批下标**裁一遍：`from_global_nurbs` 要求权重与点逐点对齐
+        w = w.map(|w| keep_idx.iter().map(|&i| w[i]).collect());
+        pts = kept;
+    }
+    // 拟合用点（抽稀 + 残差剔除后）落盘，单位米、b 系
     {
         let v: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
         crate::trace::stage_cloud("step_14_fit_thin", &v);
+    }
+    // 13（二次面）/17（双模型竞争）所依据的点云：进入拟合的这份抽稀后点云
+    {
+        crate::trace::stage_json(
+            "step_13_views_fuse",
+            serde_json::json!({"skipped": true, "note": "单视位拟合：没有多视位点云融合（多视位流程由 finish 覆盖本文件）"}),
+        );
+        let v: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
         crate::trace::stage_cloud("step_13_quadric", &v);
         crate::trace::stage_cloud("step_17_compete", &v);
     }
-    let ctrl_mm = pick_ctrl_mm(&pts);
+    // 先试单片二次面（平面/柱/球/锥：闭式、逐位可验、参数少）；描述不了就降级为
+    // **全局 NURBS**（存 NURBS、算 Bézier），与 `from_stl` 同一条策略。
+    let downgrade = |quad: Option<crate::planning::surface::Fitted>,
+                     pts: &[na::Vector3<f64>]|
+     -> Result<Surface> {
+        if let Some(w) = w.as_deref() {
+            return from_global_nurbs_robust(pts, t_b_p, plane_id, model_id, ctrl_mm, source, Some(w));
+        }
+        if source == "depth" {
+            return depth_fit_compete(quad, pts, t_b_p, plane_id, model_id, ctrl_mm, source);
+        }
+        from_global_nurbs(pts, t_b_p, plane_id, model_id, ctrl_mm, source, None)
+    };
     let fit_res = match fit_patch(&pts, t_b_p, source) {
-        Ok(fitted) if fitted.fit.rms_mm <= 0.5 && fitted.fit.outlier_frac <= 0.05 => {
+        // 二次隐式接受门：全场 RMS ≤0.5mm，且离群率 ≤5%（防止少数大残差被 RMS 稀释后误走二次面），
+        // 并通过两折留出集检验：训练/评估各半，留出点全场 rms 均 ≤0.5mm 才接受。
+        Ok(fitted) if fitted.fit.rms_mm <= 0.5
+            && fitted.fit.outlier_frac <= 0.05
+            && quadric_holdout_ok(&pts, t_b_p, source) =>
+        {
             crate::trace::stage_json(
                 "step_13_quadric",
-                serde_json::json!({"n_points": pts.len(), "rms_mm": fitted.fit.rms_mm, "outlier_frac": fitted.fit.outlier_frac, "note": "单片二次面（加权路径，接受门通过）"}),
+                serde_json::json!({"n_points": pts.len(), "rms_mm": fitted.fit.rms_mm, "outlier_frac": fitted.fit.outlier_frac, "note": "单片二次面（接受门通过）"}),
             );
             crate::trace::stage_json(
                 "step_17_compete",
-                serde_json::json!({"skipped": true, "note": "加权路径：二次面通过门限，未做双模型竞争"}),
+                serde_json::json!({"skipped": true, "note": "二次面接受门通过，未进入双模型竞争"}),
             );
             // 最终面（二次面）：用全部拟合点（thin 后），写 20_final 的点云
             {
@@ -317,30 +326,55 @@ pub fn from_points_weighted(
         Ok(fitted) => {
             crate::trace::stage_json(
                 "step_13_quadric",
-                serde_json::json!({"n_points": pts.len(), "rms_mm": fitted.fit.rms_mm, "outlier_frac": fitted.fit.outlier_frac, "note": "单片二次面超限 → 加权 NURBS 稳健拟合"}),
+                serde_json::json!({"n_points": pts.len(), "rms_mm": fitted.fit.rms_mm, "outlier_frac": fitted.fit.outlier_frac, "note": "单片二次面超限（门限 0.5mm）→ 降级全局 NURBS"}),
             );
-            crate::trace::stage_json(
-                "step_17_compete",
-                serde_json::json!({"skipped": true, "note": "加权路径不竞争（直接 from_global_nurbs_robust）"}),
+            println!(
+                "[面] 单片二次面残差 {:.2}mm 超限（门限 0.5mm）→ 降级为**全局 NURBS**（一次拟合、C² 连续）",
+                fitted.fit.rms_mm
             );
-            from_global_nurbs_robust(&pts, t_b_p, plane_id, model_id, ctrl_mm, source, Some(&w_thin))
+            // 上面的 `reject_residual_outliers` 在二次面不可信时是主动跳过的，那种场合
+            // 真正的剔点发生在降级之后（依据是 NURBS 面，见 `from_global_nurbs_robust` 的函数头）
+            downgrade(Some(fitted), pts.as_slice())
         }
         Err(e) => {
             crate::trace::stage_json(
                 "step_13_quadric",
-                serde_json::json!({"ok": false, "error": format!("{e:#}"), "note": "二次面拟合不成立 → 加权 NURBS 稳健拟合"}),
+                serde_json::json!({"ok": false, "error": format!("{e:#}"), "note": "二次面拟合不成立 → 降级全局 NURBS"}),
             );
-            crate::trace::stage_json(
-                "step_17_compete",
-                serde_json::json!({"skipped": true, "note": "加权路径不竞争（直接 from_global_nurbs_robust）"}),
-            );
-            from_global_nurbs_robust(&pts, t_b_p, plane_id, model_id, ctrl_mm, source, Some(&w_thin))
+            println!("[面] 二次面拟合不成立（{e}）→ 降级为**全局 NURBS**（一次拟合、C² 连续）");
+            downgrade(None, pts.as_slice())
         }
     };
+    // 13-18 阶段：从拟合入口的角度记录（14-16 的逐点残差/精炼统计在
+    // `from_global_nurbs*` 内，这里只记阶段完成与最终面统计）
+    if source == "depth" {
+        let note = if w.is_some() {
+            "加权稳健 NURBS（σ̂ 逆方差权重），未做双模型竞争"
+        } else {
+            "双模型竞争（depth_fit_compete）完成"
+        };
+        crate::trace::stage_json(
+            "step_17_compete",
+            serde_json::json!({"n_points": pts.len(), "note": note}),
+        );
+    } else {
+        crate::trace::stage_json(
+            "step_14_nurbs_init",
+            serde_json::json!({"n_points": pts.len(), "note": "全局 NURBS 初拟（from_global_nurbs）"}),
+        );
+        crate::trace::stage_json(
+            "step_15_residual",
+            serde_json::json!({"skipped": true, "note": "残差剔除在 from_global_nurbs_robust 内（非 depth 路径未走）"}),
+        );
+        crate::trace::stage_json(
+            "step_16_refine",
+            serde_json::json!({"skipped": true, "note": "精炼在 from_global_nurbs_robust 内（非 depth 路径未走）"}),
+        );
+    }
     if let Ok(s) = &fit_res {
         crate::trace::stage_json(
             "step_18_fused",
-            serde_json::json!({"n_points": pts.len(), "model_id": s.model_id, "note": "加权拟合结果（from_points_weighted）"}),
+            serde_json::json!({"n_points": pts.len(), "model_id": s.model_id, "note": "最终面（融合完成），rms 见打印的 [面] 行"}),
         );
     }
     fit_res
@@ -490,50 +524,10 @@ pub fn detect_layer_blocks(
     let Ok(mut fr) = crate::public::geom::pose7_to_iso(&t_b_p) else { return Vec::new() };
     fr.translation.vector *= 0.001;
     let inv = fr.inverse();
-    // (层号,符号) → 格点 → 点索引列表
-    let mut cell_points: std::collections::HashMap<(i32, i32, i32), Vec<usize>> = std::collections::HashMap::new();
-    for (i, &e) in residuals_mm.iter().enumerate() {
-        let a = e.abs();
-        if !(a >= 0.5 * L && a.is_finite()) {
-            continue;
-        }
-        let k = (a / L).round();
-        if k < 1.0 || (a - k * L).abs() > 0.30 * L {
-            continue;
-        }
-        let sign = if e > 0.0 { 1i8 } else { -1i8 };
-        let l = inv.transform_point(&na::Point3::from(pts[i])).coords * 1000.0;
-        let gx = (l.x / CELL).floor() as i32;
-        let gy = (l.y / CELL).floor() as i32;
-        cell_points.entry((sign as i32, k as i32, gy * 100000 + gx)).or_default().push(i);
-    }
-    // 按 (layer,sign) 分组做 BFS
-    let cell_count: std::collections::HashMap<(i32, i32), Vec<usize>> = {
-        let mut m: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
-        for (i, &e) in residuals_mm.iter().enumerate() {
-            let a = e.abs();
-            if !(a >= 0.5 * L && a.is_finite()) {
-                continue;
-            }
-            let k = (a / L).round();
-            if k < 1.0 || (a - k * L).abs() > 0.30 * L {
-                continue;
-            }
-            let sign = if e > 0.0 { 1i32 } else { -1i32 };
-            let l = inv.transform_point(&na::Point3::from(pts[i])).coords * 1000.0;
-            let gx = (l.x / CELL).floor() as i32;
-            let gy = (l.y / CELL).floor() as i32;
-            let key = (sign, k as i32);
-            m.entry(key).or_default().push(0);
-            let _ = gx;
-            let _ = gy;
-        }
-        m
-    };
-    let _ = cell_points;
-    let _ = cell_count;
     let mut blocks: Vec<LayerBlock> = Vec::new();
-    // 逐标签构建格点图
+    // 按 (符号, 层号) 分组的格点图：`(gx, gy) → 落在该格的点的下标`。
+    // 每层的格数/点数统计都在下面 BFS 里从这张表直接数出来（`LayerBlock::cells/points`），
+    // 不再单独维护一张按层计数的表。
     let mut labels: std::collections::HashMap<(i32, i32), std::collections::HashMap<(i32, i32), Vec<usize>>> =
         std::collections::HashMap::new();
     for (i, &e) in residuals_mm.iter().enumerate() {
@@ -625,7 +619,7 @@ fn depth_fit_compete(
     let rq0 = q0.as_ref().and_then(|f| quadric_residuals_mm(f, pts, t_b_p));
     let sn = rn0.as_ref().and_then(|r| resid_score(r));
     let sq = rq0.as_ref().and_then(|r| resid_score(r));
-    let (best_is_quad, mut baseline_score) = match (sq, sn) {
+    let (best_is_quad, baseline_score) = match (sq, sn) {
         (Some(q), Some(n)) => {
             // 二次面只有在**全部点**上满足原接受尺度（全场 rms≤0.5mm 且离群≤5%）才有资格作为基线；
             // 否则即使其综合评分略低也强制 NURBS，避免“主体紧、全场被拉偏”的二次面压过 NURBS。
@@ -761,7 +755,8 @@ fn depth_fit_compete(
     for round in 0..2 {
         // 在当前点集上重新拟合两模型
         let q = fit_quadric_tukey(&cur, t_b_p, source);
-        let n = from_global_nurbs(&cur, t_b_p, plane_id, model_id, ctrl_mm, source, None).ok();
+        // 与基线同一个口径：稳健版（内部先按残差剔点再重拟），不是 k_eff 封顶的初拟面
+        let n = from_global_nurbs_robust(&cur, t_b_p, plane_id, model_id, ctrl_mm, source, None).ok();
         let rq = q.as_ref().and_then(|f| quadric_residuals_mm(f, &cur, t_b_p));
         let rn = n.as_ref().and_then(|s| nurbs_residuals(s, &cur, t_b_p));
         let sq = rq.as_ref().and_then(|r| resid_score(r));
@@ -811,19 +806,42 @@ fn depth_fit_compete(
             baseline_n(&n0)
         };
     };
-    let cand_score = if cand.patches.first().map(|p| p.nurbs.is_some()).unwrap_or(false) {
-        nurbs_residuals(&cand, pts, t_b_p).as_ref().and_then(|r| resid_score(r)).map(|s| s.0)
-    } else {
-        None
+    // 候选可能是 NURBS 也可能是二次面（精炼阶段哪个模型更优就选哪个），两种都要能在
+    // **原始点云**上评分，否则"接受/不接受"无从判断。
+    let cand_kind = cand
+        .patches
+        .first()
+        .map(|p| if p.nurbs.is_some() { "NURBS" } else { "二次面" })
+        .unwrap_or("（无面片）");
+    let cand_score = match cand.patches.first() {
+        Some(p) if p.nurbs.is_some() => nurbs_residuals(&cand, pts, t_b_p)
+            .as_ref()
+            .and_then(|r| resid_score(r))
+            .map(|s| s.0),
+        // 二次面候选：用它的隐式参数在原始点云上重算残差（与上面 `rq0` 同一算法、同一口径）
+        Some(p) => {
+            let f = crate::planning::surface::Fitted { params: p.params, fit: p.fit.clone() };
+            quadric_residuals_mm(&f, pts, t_b_p).as_ref().and_then(|r| resid_score(r)).map(|s| s.0)
+        }
+        None => None,
     };
-    if let Some(cs) = cand_score {
-        if cs + 1e-9 < baseline_score {
-            println!("[面] 交叉剔点精炼被接受：原始点云综合评分 {:.3} → {:.3}", baseline_score, cs);
+    match cand_score {
+        Some(cs) if cs + 1e-9 < baseline_score => {
+            println!(
+                "[面] 交叉剔点精炼被接受（候选是{cand_kind}）：原始点云综合评分 {:.3} → {:.3}",
+                baseline_score, cs
+            );
             return Ok(cand);
         }
-        println!("[面] 交叉剔点精炼未优于基线（{:.3} vs {:.3}），保留基线结果", cs, baseline_score);
+        Some(cs) => println!(
+            "[面] 交叉剔点精炼未优于基线（候选是{cand_kind}，{:.3} vs {:.3}），保留基线结果",
+            cs, baseline_score
+        ),
+        None => println!(
+            "[面] 交叉剔点精炼候选（{cand_kind}）在原始点云上算不出残差（无面片或参数退化），\
+             无法与基线评分比较，保留基线结果"
+        ),
     }
-    let _ = (best_is_quad, &mut baseline_score);
     if best_is_quad {
         Ok(build_quadric(q0.unwrap(), pts, t_b_p, plane_id, model_id, source))
     } else {
@@ -841,8 +859,13 @@ fn depth_fit_compete(
 /// 按 `step` 抽稀、丢掉 `0`（无效）与量程外的点，并在终端报有效率。
 /// `3.2` 深度建面的产物：点云 + 建面时的相机位姿。
 pub struct DepthScan {
-    /// 点云（`b` 系，米；已按粗识别的圆掩膜挖过洞）
+    /// 点云（**`p` 系**，基准面系，米；已按粗识别的圆掩膜挖过洞）。
+    ///
+    /// 识别链（融合分格、一致性门、剔除、拟合）与落盘（离线 CSV）统一用它；
+    /// 需要基座系坐标时用 `t_b_p` 换算（`b` 系只保留给执行链）。
     pub points: Vec<na::Vector3<f64>>,
+    /// 构建本点云时的基准面位姿（`b ← p`，mm + 四元数）：`points = t_b_p⁻¹ · (b 系点云)`。
+    pub t_b_p: [f64; 7],
     /// 建面时的相机位姿（`b` 系，mm）
     pub t_b_ci: crate::vision::Iso,
     /// **同一批帧**上跑出的粗识别结果（`3.3` 的流程，面用 `2.4` 的基准面）。
@@ -884,6 +907,81 @@ pub struct DepthQuality {
     pub frame_std_z_mm: Vec<f32>,
 }
 
+/// 一段（`frames_per_segment` 帧）的逐像素时域统计。
+struct SegmentStats {
+    /// 段内鲁棒均值（mm，0 = 该像素本段无效）
+    map: Vec<f64>,
+    /// 段内时域尺度（mm）
+    sigma: Vec<f32>,
+    /// 段内内点数（MAD/Huber 截尾后留下的帧数）
+    kept: Vec<u16>,
+    /// 段内有效帧数（量程内的帧）
+    valid: Vec<u16>,
+    /// 段内飞点数（落在段内门限外的帧）
+    fly: Vec<u16>,
+}
+
+/// 阶段"采集帧序列 + 时域中值/Huber"的产物：分辨率、各段统计、缓存帧与帧级质量。
+struct CapturedFrames {
+    /// **工作**分辨率（深度图是 2×2 复制放大时这里是真实独立样本数）
+    dw: usize,
+    dh: usize,
+    /// 彩色分辨率（反投影用彩色内参，工作像素按比例映射过去）
+    fw: u32,
+    fh: u32,
+    /// **源**深度分辨率（相机实际吐出的尺寸）
+    fdw: u32,
+    fdh: u32,
+    /// 实际用到的段数（首帧没取到时该段整段跳过）
+    n_seg: usize,
+    seg_maps: Vec<Vec<f64>>,
+    seg_sigmas: Vec<Vec<f32>>,
+    seg_kept: Vec<Vec<u16>>,
+    seg_valid: Vec<Vec<u16>>,
+    seg_fly: Vec<Vec<u16>>,
+    /// 前 `CACHE_N` 帧整帧（gray + depth），供同批次的粗识别
+    cached_frames: Vec<crate::vision::Frame>,
+    frame_valid_px: Vec<u32>,
+    frame_mean_z_mm: Vec<f32>,
+    frame_std_z_mm: Vec<f32>,
+}
+
+/// 阶段"射线取域 + 域内分层"的工作域：标签图 + 定案那次的墙图与调参诊断量。
+struct WorkDomain {
+    /// 像素标签；`best_label` 那一片就是工作面
+    label: Vec<u32>,
+    best_label: u32,
+    /// 工作面像素数
+    best_n: usize,
+    /// 定案那次的**全量**墙图（分层判据看的是它，不是早停的边界）
+    wall: Vec<bool>,
+    /// 实际使用的跳变量
+    jump_used: f64,
+    /// 跳变量初值（用来判断有没有回退过）
+    jump0: f64,
+    /// 配置里的跳变量上限
+    jump_cap: f64,
+    /// 窗口累积差的窗口（px）
+    win: usize,
+    /// 定案那次的墙像素数
+    n_wall: usize,
+}
+
+/// 阶段"掩膜挖洞"的产物：挖洞掩膜与同一批帧上的粗识别结果。
+struct FeatureMask {
+    /// 被挖掉的像素：**只在反投影阶段跳过**，不改原始深度与高度图
+    muted: Vec<bool>,
+    /// 挖掉的像素数（已打印；留在结构里便于调用方复核）
+    #[allow(dead_code)]
+    masked_px: usize,
+    /// 粗识别结果（按旧面投影到 `p` 系）
+    rough: Vec<crate::vision::obs_session::LandedObs>,
+    /// 像素域检出（不过面；多视位融合后按新面重投影用它）
+    pixel_dets: Vec<crate::vision::feature_detect::FeatureObs>,
+    /// 粗识别那一步的 `t_ci_p`
+    t_ci_p: crate::vision::Iso,
+}
+
 /// **纯计算入口**：吃"按调用顺序给帧"的闭包，产出建面用的点云。
 ///
 /// 与 [`depth_cloud_from_camera`] 的关系：本函数**不碰相机、不碰机器人**（相机位姿由调用方
@@ -902,6 +1000,11 @@ pub struct DepthQuality {
 ///
 /// `grab` 返回 `None` 表示这一帧没取到（相机没起来 / 丢帧），与现场路径的"跳过该帧"一致。
 /// `release` 在"帧取齐、段内鲁棒均值压完"那一刻调用一次——现场用它把相机源还回去，离线传 `|| {}`。
+///
+/// 本体只做编排与错误包装（`?` / `ensure!`），各阶段是紧随其后的私有函数：
+/// `capture_depth_segments`（取帧 + 时域）→ `temporal_average` → `spatial_denoise` →
+/// `plane_height_field` → `find_work_domain` → `apply_domain_layers` → `mask_feature_circles` →
+/// `pick_sigma_min_pixels` + `unproject_picked` → `report_roi_efficiency` → `build_depth_quality`。
 pub fn depth_cloud_from_frames<F, R>(
     cfg: &crate::config::AppConfig,
     t_b_ci: crate::vision::Iso,
@@ -924,6 +1027,10 @@ where
     );
     // 曲率惩罚是 `from_global_nurbs` 的内部开关（`&self` 之外没有配置通道，见
     // `NURBS_CURV_K` 的说明），在这里按本次调用的配置设一次。
+    //
+    // 这里**不加锁**：写进去的是配置值，各线程相同，重复写是幂等的；真正的临界区是
+    // "临时改写 → 拟合 → 恢复"，它由 `fit_depth_chain` 里的 `LAMBDA_LOCK` 覆盖。
+    // 所以"设置与使用之间"的窗口即使被别的线程覆盖，覆盖进去的也是同一份配置值。
     set_nurbs_curv_lambda(cfg.vision.camera.depth.nurbs_curv_k);
     set_nurbs_curv_factor_cap(cfg.vision.camera.depth.curv_factor_cap);
     let intr = cfg
@@ -932,13 +1039,108 @@ where
         .intrinsics
         .as_ref()
         .context("内参未标定（先做 2.1 内参标定）")?;
+    // 阶段顺序就是数据流顺序：取帧 → 时域合并 → 空间降噪 → 高度场 → 取域 → 域内分层
+    // → 掩膜挖洞 → 选点/反投影 → 有效率 → 质量图。各阶段的实现是紧随其后的私有函数，
+    // 这里只做编排与错误包装（`?` 与 `ensure!` 的报错文字属于对应阶段）。
+    let cap = capture_depth_segments(cfg, t_b_ci, intr, &mut grab, release)?;
+    let (dw, dh) = (cap.dw, cap.dh);
+    let (z_mm, valid_n) = temporal_average(&cap.seg_maps, cap.n_seg, dw, dh)?;
+    let (z_median, z_smooth) = spatial_denoise(&z_mm, dw, dh);
+    dump_smooth_depth_png(cfg, &z_smooth, dw, dh);
+    let (h_plane, below) = plane_height_field(&z_smooth, dw, dh, cap.fw, cap.fh, &t_b_ci, &t_b_p, intr);
+    trace_depth_stages(
+        &cap.seg_maps,
+        &z_mm,
+        &z_median,
+        &z_smooth,
+        dw,
+        dh,
+        cap.fw,
+        cap.fh,
+        &t_b_ci,
+        intr,
+    );
+    let dom = find_work_domain(cfg, &h_plane, &z_smooth, dw, dh)?;
+    let dom = apply_domain_layers(cfg, &z_mm, &z_smooth, dom, dw, dh);
+    let mask = mask_feature_circles(
+        cfg,
+        robot,
+        &z_smooth,
+        dw,
+        dh,
+        cap.fw,
+        cap.fh,
+        intr,
+        &cap.cached_frames,
+        t_b_ci,
+    );
+    let (picks, sampled) = pick_sigma_min_pixels(
+        &dom.label,
+        dom.best_label,
+        &z_mm,
+        &mask.muted,
+        &below,
+        &cap.seg_maps,
+        &cap.seg_sigmas,
+        dw,
+        dh,
+    );
+    let (out, out_sigma, samp_mask) =
+        unproject_picked(&picks, &z_mm, dw, dh, cap.fw, cap.fh, &t_b_ci, &t_b_p, intr);
+    report_roi_efficiency(
+        &out,
+        &samp_mask,
+        &mask.muted,
+        &dom.label,
+        dom.best_label,
+        dom.best_n,
+        sampled,
+        dw,
+        dh,
+        cap.fw,
+        cap.fh,
+        cap.fdw,
+        cap.fdh,
+        valid_n,
+    );
+    ensure!(
+        out.len() >= 3,
+        "最大连通面抽稀后只剩 {} 个点，拟合不了面：把相机正对工件、避开反光/超量程区再试",
+        out.len()
+    );
+    let quality = build_depth_quality(&cap, &z_mm, &z_smooth, dw, dh);
+    // `unproject_picked` 已直接产出 `p` 系点云（识别链的唯一坐标系）
+    Ok(DepthScan {
+        points: out,
+        t_b_p,
+        t_b_ci,
+        rough: mask.rough,
+        pixel_dets: mask.pixel_dets,
+        t_ci_p: mask.t_ci_p,
+        quality,
+        point_sigma_mm: out_sigma,
+    })
+}
+
+/// 阶段 1：取帧 + 段内鲁棒均值（**流式**：一段取完就压成一张图）。
+///
+/// 白色板面的单帧深度噪声大（诊断图上的云状纹理）。降噪分两级，都在时域：
+/// **段内鲁棒均值**剔飞点（MAD 剔离群后再平均），**段间平均**压随机噪声（√n）。
+/// 帧数与分段数取 `vision.camera.depth.temporal_segments / frames_per_segment`。
+fn capture_depth_segments<F, R>(
+    cfg: &crate::config::AppConfig,
+    t_b_ci: crate::vision::Iso,
+    intr: &crate::config::CameraIntrinsics,
+    grab: &mut F,
+    release: R,
+) -> Result<CapturedFrames>
+where
+    F: FnMut() -> Option<crate::vision::Frame>,
+    R: FnOnce(),
+{
     // ---- 取帧 + 段内鲁棒均值（**流式**：一段取完就压成一张图）----
     //
-    // 白色板面的单帧深度噪声大（诊断图上的云状纹理）。降噪分两级，都在时域：
-    // **段内鲁棒均值**剔飞点（MAD 剔离群后再平均），**段间平均**压随机噪声（√n）。
-    // 帧数与分段数取 `vision.camera.depth.temporal_segments / frames_per_segment`（默认 3×5）。
-    //
-    // **流式**：不在内存里攒 n×m 帧（默认 15 帧 ≈ 120MB），而是一段 m 帧取完就地做逐像素鲁棒均值，
+    // **流式**：不在内存里攒 n×m 帧，而是一段 m 帧取完就地做逐像素鲁棒均值，
     // 只保留这一张段结果图（约 8MB），原始帧随作用域释放。峰值内存从 `n×m` 帧降到 `m+n` 帧，
     // 帧数上限因此只受"取帧耗时"约束，不受内存约束。
     // 相机源按需打开，取完立刻还回去（预览线程还要用）。
@@ -950,10 +1152,7 @@ where
     } else {
         3.0
     };
-    // 硬上限：一帧深度按 640×480×f64 ≈ 2.5MB（若深度流给 1280×800 则约 8MB），
-    // 取帧耗时也正比于帧数（30fps 下 32 帧约 1s）。
-    // 配置写错（比如 100×100）按上限截断，段数一起截，保证每段至少 1 帧。
-    const MAX_TOTAL_FRAMES: usize = 32;
+    // 配置写错（比如 100×100）按 `MAX_TOTAL_FRAMES` 上限截断，段数一起截，保证每段至少 1 帧。
     let total_want_cfg = n_seg_want * m_seg_want;
     if total_want_cfg > MAX_TOTAL_FRAMES {
         println!(
@@ -965,9 +1164,9 @@ where
     // 段数、每段帧数：段数不超过总帧数，每段至少 1 帧（`m=1` 时段内没有中值，退化成单帧取样）
     let n_seg = n_seg_want.min(total_want).max(1);
     let m_seg = (total_want / n_seg).max(1);
-    // 缓存前 `CACHE_N` 帧（整帧：gray + depth），供同批次的粗识别用。
-    // `15` = 深度降噪默认帧数（3 段 × 5）；超过它的帧只服务降噪，不缓存（流式）。
-    const CACHE_N: usize = 15;
+    // 缓存前 `CACHE_N` 帧（整帧：gray + depth），供同批次的粗识别用；
+    // 超过它的帧只服务降噪，不缓存（流式）。`CACHE_N` 不是降噪帧数——降噪帧数由
+    // `temporal_segments × frames_per_segment` 决定（默认 3×10 = 30 帧）。
     let mut cached_frames: Vec<crate::vision::Frame> = Vec::with_capacity(CACHE_N);
     let mut meta: Option<(u32, u32, u32, u32)> = None; // w,h,dw,dh
     let mut dw = 0usize;
@@ -1076,38 +1275,13 @@ where
         }
         // 段内逐像素**鲁棒均值**（MAD 剔除离群后再平均）。**过半判据用计划帧数 `m_seg`**
         // （不是实际取到的帧数）：丢帧时这一段的可信度就该先掉下来，而不是"只取到两帧也照样算"。
-        let mut seg_map = vec![0.0f64; dw * dh];
-        let mut seg_sigma = vec![0.0f32; dw * dh];
-        let mut seg_kept_v = vec![0u16; dw * dh];
-        let mut seg_valid_v = vec![0u16; dw * dh];
-        let mut seg_fly_v = vec![0u16; dw * dh];
-        {
-            let mut buf: Vec<f64> = Vec::with_capacity(frames.len());
-            for idx in 0..dw * dh {
-                buf.clear();
-                for f in &frames {
-                    let v = f[idx];
-                    if v > 0.0 {
-                        buf.push(v);
-                    }
-                }
-                seg_valid_v[idx] = buf.len() as u16;
-                if buf.len() * 2 >= m_seg {
-                    // 生产中位/MAD 定尺度 → Huber IRLS 位置估计；同时输出内点尺度、内点数、飞点数
-                    let est = robust_estimate(&mut buf, mad_k, crate::vision::frame::DEPTH_UNIT_MM, true);
-                    seg_map[idx] = est.mean;
-                    seg_sigma[idx] = est.sigma as f32;
-                    seg_kept_v[idx] = est.n_kept as u16;
-                    seg_fly_v[idx] = est.n_fly as u16;
-                }
-            }
-        }
-    crate::trace::stage_raw_u16("step_02_seg", &seg_map, dw, dh, true);
-        seg_maps.push(seg_map);
-        seg_sigmas.push(seg_sigma);
-        seg_kept.push(seg_kept_v);
-        seg_valid.push(seg_valid_v);
-        seg_fly.push(seg_fly_v);
+        let seg = segment_robust_stats(&frames, m_seg, mad_k, dw, dh);
+        crate::trace::stage_raw_u16("step_02_seg", &seg.map, dw, dh, true);
+        seg_maps.push(seg.map);
+        seg_sigmas.push(seg.sigma);
+        seg_kept.push(seg.kept);
+        seg_valid.push(seg.valid);
+        seg_fly.push(seg.fly);
         // `frames` 在这里离开作用域 —— 本段 m 帧原始深度立刻释放，不累积到整条链路
     }
     // 帧取齐、段内鲁棒均值压完 → 立刻把相机源还回去（后面全是纯计算，不占相机；
@@ -1134,6 +1308,73 @@ where
         seg_maps.len(),
         n_seg
     );
+    Ok(CapturedFrames {
+        dw,
+        dh,
+        fw,
+        fh,
+        fdw,
+        fdh,
+        n_seg,
+        seg_maps,
+        seg_sigmas,
+        seg_kept,
+        seg_valid,
+        seg_fly,
+        cached_frames,
+        frame_valid_px,
+        frame_mean_z_mm: frame_mean_z,
+        frame_std_z_mm: frame_std_z,
+    })
+}
+
+/// 阶段 1 的一半：**段内**逐像素时域统计（中位/MAD 定尺度 → Huber IRLS 位置估计）。
+///
+/// 过半判据用**计划帧数** `m_seg` 而不是实际取到的帧数：丢帧时这一段的可信度就该先掉下来，
+/// 而不是"只取到两帧也照样算"。`map` 为 0 表示该像素本段无效。
+fn segment_robust_stats(
+    frames: &[Vec<f64>],
+    m_seg: usize,
+    mad_k: f64,
+    dw: usize,
+    dh: usize,
+) -> SegmentStats {
+    let mut seg = SegmentStats {
+        map: vec![0.0f64; dw * dh],
+        sigma: vec![0.0f32; dw * dh],
+        kept: vec![0u16; dw * dh],
+        valid: vec![0u16; dw * dh],
+        fly: vec![0u16; dw * dh],
+    };
+    let mut buf: Vec<f64> = Vec::with_capacity(frames.len());
+    for idx in 0..dw * dh {
+        buf.clear();
+        for f in frames {
+            let v = f[idx];
+            if v > 0.0 {
+                buf.push(v);
+            }
+        }
+        seg.valid[idx] = buf.len() as u16;
+        if buf.len() * 2 >= m_seg {
+            // 生产中位/MAD 定尺度 → Huber IRLS 位置估计；同时输出内点尺度、内点数、飞点数
+            let est = robust_estimate(&mut buf, mad_k, crate::vision::frame::DEPTH_UNIT_MM, true);
+            seg.map[idx] = est.mean;
+            seg.sigma[idx] = est.sigma as f32;
+            seg.kept[idx] = est.n_kept as u16;
+            seg.fly[idx] = est.n_fly as u16;
+        }
+    }
+    seg
+}
+
+/// 阶段 2：段间逐像素平均 → 基础深度图（`0` = 无效 / 超量程）。
+fn temporal_average(
+    seg_maps: &[Vec<f64>],
+    n_seg: usize,
+    dw: usize,
+    dh: usize,
+) -> Result<(Vec<f64>, usize)> {
     // ---- 1.4) 段间逐像素平均 → 基础深度图（`0` = 无效 / 超量程）----
     //
     // 段内鲁棒均值只留下"每段一个代表值"，随机噪声已经在段内压过 √m；把 n 段代表值平均
@@ -1144,7 +1385,7 @@ where
     let mut buf: Vec<f64> = Vec::with_capacity(seg_maps.len());
     for idx in 0..dw * dh {
         buf.clear();
-        for m in &seg_maps {
+        for m in seg_maps {
             let v = m[idx];
             if v > 0.0 {
                 buf.push(v);
@@ -1160,18 +1401,26 @@ where
         "这一帧没有任何有效深度（检查 `vision.camera.depth`、视距与反光）"
     );
     crate::trace::stage_raw_u16("step_03_avg", &z_mm, dw, dh, true);
+    Ok((z_mm, valid_n))
+}
 
+/// 阶段 3：**空间**降噪——中值去孤立飞点 + 半径 2px 的保边双边。
+fn spatial_denoise(z_mm: &[f64], dw: usize, dh: usize) -> (Vec<f64>, Vec<f64>) {
     // ---- 1.5) 只做 3×3 中值去噪（**不补洞**）----
     //
     // 顺序很重要：先补洞再判边缘，等于拿"填出来的高度"去判断边界——背景会被填成工件面高度、
     // 整幅画面连成一片（现场网格铺满全屏就是这么来的）。补洞放到最大域确定之后（第 3 步）。
     // 先 3×3 中值去孤立飞点，再做半径 2px 的保边双边加权（空间 σ=1.5px、值域 σ=2.5mm），
     // 对跨台阶边界用值域核截断，避免把背景/桌面深度混到工件面上。
-    let z_median = median_fill(&z_mm, dw, dh);
+    let z_median = median_fill(z_mm, dw, dh);
     crate::trace::stage_raw_u16("step_04_median", &z_median, dw, dh, true);
     let z_smooth = depth_bilateral(&z_median, dw, dh);
     crate::trace::stage_raw_u16("step_05_bilateral", &z_smooth, dw, dh, true);
+    (z_median, z_smooth)
+}
 
+/// 阶段 3 的收尾：写一张"时域降噪后、边缘判断前"的诊断灰度 PNG。
+fn dump_smooth_depth_png(cfg: &crate::config::AppConfig, z_smooth: &[f64], dw: usize, dh: usize) {
     // ---- 1.6) 诊断落盘：只存一张"时域降噪后、边缘判断前"的灰度 PNG ----
     //
     // 现场定位"边缘/分带判据为什么不对"时看这张：暗=近、亮=远、全黑=无深度。
@@ -1216,29 +1465,59 @@ where
             };
             (qc(0.02), qc(0.98))
         };
-        match dump_depth_png(&z_smooth, dw, dh, z_lo, z_hi, &p_smooth) {
+        match dump_depth_png(z_smooth, dw, dh, z_lo, z_hi, &p_smooth) {
             Ok(()) => println!(
                 "[深度] 诊断图（时域降噪后、边缘判断前）：{p_smooth}（灰度 {z_lo:.1}~{z_hi:.1}mm）"
             ),
             Err(e) => println!("[深度] 诊断图写失败：{e:#}"),
         }
     }
+}
+
+/// 基准面下超过该值（mm）的像素/点视为"不可能属于工件"（地面、远处背景、负向飞点）：
+/// 高度场用 `plane_height_field` 置 0（不参与台阶/域识别），点云用 `unproject_picked` 剔除
+/// （不进入融合）。留 10mm 余量给基准面拟合误差与工件负向起伏。
+const BELOW_BASE_EXCLUDE_MM: f64 = -10.0;
+
+/// 单位位姿的 7 元写法（`x,y,z,qx,qy,qz,qw`）：点云已在 `p` 系时，拟合链用它在 `p` 系里建参数域，
+/// `Surface.t_b_p` 由调用方覆写成真实基准面位姿。
+pub const IDENTITY_POSE7: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+/// 阶段 4：把平滑深度图转到基准面——`h` = 到基准面的有符号高度（mm，0 = 无深度）。
+///
+/// 返回 `(h_plane, below)`：`h_plane` 是高度场（基准面下 >10mm 的像素已置 0，供台阶墙/域识别用）；
+/// `below[i] == true` 表示该像素原始高度 `h < −10mm`（地面、远处背景、负向飞点），
+/// 下游**点云反投影**用它把这批像素排除（`pick_sigma_min_pixels`），否则 `z_mm` 仍有效，
+/// 会以 b 系 z≈−16mm 的形态混进融合点云。
+#[allow(clippy::too_many_arguments)]
+fn plane_height_field(
+    z_smooth: &[f64],
+    dw: usize,
+    dh: usize,
+    fw: u32,
+    fh: u32,
+    t_b_ci: &crate::vision::Iso,
+    t_b_p: &[f64; 7],
+    intr: &crate::config::CameraIntrinsics,
+) -> (Vec<f64>, Vec<bool>) {
 
     // ---- 2) 转到基准面：`h` = 到基准面的有符号高度 ----
     //
     // 分带与选域一律在 `h` 上做，不在相机深度上做：斜视时深度图里那条线性倾斜被基准面
     // 吸收掉，判据的单位也变成物理毫米（与视距、分辨率无关）。反投影仍用原始相机深度。
-    let mut h_plane = height_above_plane(&z_smooth, dw, dh, fw, fh, &t_b_ci, &t_b_p, intr);
+    let mut h_plane = height_above_plane(z_smooth, dw, dh, fw, fh, t_b_ci, t_b_p, intr);
     // **工件不可能低于基准面**：h < −10mm 的点（地面、远处背景、负向飞点）先当无效，
     // 不进入后面的台阶/域识别。它们会把自适应跳变量里的 P2 拉到几百毫米外，
     // `0.4×跨度` 直接撞配置上限，自适应等于失效（R33-13 实测 h P2=−679mm → jump 永远是 15mm）。
     // 留 10mm 余量给基准面噪声与工件负向起伏；置 0 即"无深度"，`adaptive_jump_traced`
     // 与 `depth_step_wall` 都会跳过它。
-    const BELOW_BASE_EXCLUDE_MM: f64 = -10.0;
-    let below_n = h_plane.iter().filter(|&&v| v < BELOW_BASE_EXCLUDE_MM).count();
-    for v in h_plane.iter_mut() {
+    let mut below = vec![false; dw * dh];
+    let mut below_n = 0usize;
+    for (i, v) in h_plane.iter_mut().enumerate() {
         if *v < BELOW_BASE_EXCLUDE_MM {
             *v = 0.0;
+            below[i] = true;
+            below_n += 1;
         }
     }
     if below_n > 0 {
@@ -1264,15 +1543,42 @@ where
     }
 
     crate::trace::stage_raw_u16("step_06_height", &h_plane, dw, dh, true);
+    (h_plane, below)
+}
+
+/// 阶段 4 的收尾：02–06 每步的 3D 点云埋点（同 4 px 网格反投影到 `b` 系米；
+/// 06 高度图不是深度值，沿用 `z_smooth` 反投影）。
+#[allow(clippy::too_many_arguments)]
+fn trace_depth_stages(
+    seg_maps: &[Vec<f64>],
+    z_mm: &[f64],
+    z_median: &[f64],
+    z_smooth: &[f64],
+    dw: usize,
+    dh: usize,
+    fw: u32,
+    fh: u32,
+    t_b_ci: &crate::vision::Iso,
+    intr: &crate::config::CameraIntrinsics,
+) {
     // 02–06 每步的 3D 点云（同 4 px 网格反投影到 b 系米；06 高度图不是深度值，沿用 z_smooth 反投影）
     if let Some(last_seg) = seg_maps.last() {
-        trace_cloud_from_depth("step_02_seg", last_seg, dw, dh, fw, fh, &t_b_ci, intr);
+        trace_cloud_from_depth("step_02_seg", last_seg, dw, dh, fw, fh, t_b_ci, intr);
     }
-    trace_cloud_from_depth("step_03_avg", &z_mm, dw, dh, fw, fh, &t_b_ci, intr);
-    trace_cloud_from_depth("step_04_median", &z_median, dw, dh, fw, fh, &t_b_ci, intr);
-    trace_cloud_from_depth("step_05_bilateral", &z_smooth, dw, dh, fw, fh, &t_b_ci, intr);
-    trace_cloud_from_depth("step_06_height", &z_smooth, dw, dh, fw, fh, &t_b_ci, intr);
+    trace_cloud_from_depth("step_03_avg", z_mm, dw, dh, fw, fh, t_b_ci, intr);
+    trace_cloud_from_depth("step_04_median", z_median, dw, dh, fw, fh, t_b_ci, intr);
+    trace_cloud_from_depth("step_05_bilateral", z_smooth, dw, dh, fw, fh, t_b_ci, intr);
+    trace_cloud_from_depth("step_06_height", z_smooth, dw, dh, fw, fh, t_b_ci, intr);
+}
 
+/// 阶段 5：台阶墙 + 四方向射线扫描取域（域选不出来时用 `jump × 3/4` 回退一次）。
+fn find_work_domain(
+    cfg: &crate::config::AppConfig,
+    h_plane: &[f64],
+    z_smooth: &[f64],
+    dw: usize,
+    dh: usize,
+) -> Result<WorkDomain> {
     // ---- 2.3) 窗口累积差找台阶（墙）----
     //
     // 判据是 `|h(i+W) − h(i)| > 跳变量`，不是相邻像素差：深度边缘的过渡被相机飞点与
@@ -1289,7 +1595,7 @@ where
     let win = cfg.vision.camera.depth.scan_step_window_px.max(1);
     let jump_cap = cfg.vision.camera.depth.scan_step_jump_mm;
     let (jump0, jump_how) = if cfg.vision.camera.depth.scan_step_jump_auto {
-        adaptive_jump_traced(&h_plane, jump_cap)
+        adaptive_jump_traced(h_plane, jump_cap)
     } else {
         (jump_cap, format!("自适应已关（`scan_step_jump_auto=false`），固定取配置值 {jump_cap:.1}mm"))
     };
@@ -1333,13 +1639,13 @@ where
         if k > 0 && (jump_try - jump0).abs() <= 1e-9 {
             break;
         }
-        let wall = dilate(&depth_step_wall(&h_plane, dw, dh, win, jump_try), dw, dh);
+        let wall = dilate(&depth_step_wall(h_plane, dw, dh, win, jump_try), dw, dh);
         let n_wall = wall.iter().filter(|&&b| b).count();
         let (inside, margin) = ray_scan_domain(&wall, dw, dh, shrink);
         let n_inside = inside.iter().filter(|&&b| b).count();
         let (label, _max_label, _max_n) = label_components(&inside, dw, dh);
         let n_dom = label.iter().copied().max().unwrap_or(0);
-        let (best_label, best_n) = pick_work_domain(&label, &z_smooth, dw * dh, n_dom);
+        let (best_label, best_n) = pick_work_domain(&label, z_smooth, dw * dh, n_dom);
         let ok = n_inside > 0 && best_n >= 9;
         println!(
             "[深度] 台阶/域（第 {} 次）：窗口 {win}px、跳变 >{jump_try:.1}mm、收缩 {shrink_pct:.1}%\
@@ -1375,7 +1681,7 @@ where
             println!("[深度] 跳变 {jump_try:.1}mm 选不出工作面 → 回退到 {:.1}mm（× 3/4）再扫一次", jump0 * 0.75);
         }
     }
-    let mut picked = match picked {
+    let picked = match picked {
         Some(p) => p,
         None => {
             // 两次都失败：把两次的四个指标并排打出来，这样才能判断往哪个方向调。
@@ -1406,19 +1712,53 @@ where
         }
     };
     let n_wall = tries.last().map(|t| t.n_wall).unwrap_or(0);
+    Ok(WorkDomain {
+        label: picked.label,
+        best_label: picked.best_label,
+        best_n: picked.best_n,
+        wall: wall_used.unwrap_or_else(|| vec![false; dw * dh]),
+        jump_used,
+        jump0,
+        jump_cap,
+        win,
+        n_wall,
+    })
+}
+
+/// 阶段 6：域内分层（剔掉混进域内的背景/桌面）+ 细缝补齐，并打印"外轮廓定案"。
+fn apply_domain_layers(
+    cfg: &crate::config::AppConfig,
+    z_mm: &[f64],
+    z_smooth: &[f64],
+    dom: WorkDomain,
+    dw: usize,
+    dh: usize,
+) -> WorkDomain {
+    let WorkDomain {
+        mut label,
+        mut best_label,
+        wall,
+        jump_used,
+        jump0,
+        jump_cap,
+        win,
+        n_wall,
+        ..
+    } = dom;
     // 域内分层：域选择只保证"墙之间"，不保证"墙之间只有工件"。这里把混进来的
     // 背景/桌面按 z 分层剔掉（判据与取舍见 `split_domain_layers` 的函数头）。
-    let wall_used = wall_used.unwrap_or_else(|| vec![false; dw * dh]);
-    let (best_label, best_n, n_dom, layer_note) = split_domain_layers(
-        &z_smooth,
+    let wall_used = wall;
+    let (bl, best_n, n_dom, layer_note) = split_domain_layers(
+        z_smooth,
         &wall_used,
-        &mut picked.label,
-        picked.best_label,
+        &mut label,
+        best_label,
         dw,
         dh,
         cfg.vision.camera.depth.domain_layer_gap_mm,
         cfg.vision.camera.depth.domain_layer_min_keep,
     );
+    best_label = bl;
     if let Some(note) = &layer_note {
         println!("[深度] 域内分层：{note}");
     }
@@ -1431,12 +1771,8 @@ where
             "note": "域内分层后的最终域（label==best_label，掩膜见 step_09_layers.png）",
         }),
     );
-    picked.best_label = best_label;
-    picked.best_n = best_n;
     // 内部仍可能有 1~2 像素的窄缝，按 8 邻域再补一遍
-    let filled_seam = fill_domain_holes(&z_mm, &mut picked.label, picked.best_label, dw, dh);
-    let (best_label, best_n) = (picked.best_label, picked.best_n);
-    let label = picked.label;
+    let filled_seam = fill_domain_holes(z_mm, &mut label, best_label, dw, dh);
     // 真正用于抽稀/反投影的域掩膜（`label == best_label`，分层与补缝之后）
     {
         let m: Vec<bool> = label.iter().map(|&v| v == best_label).collect();
@@ -1452,7 +1788,33 @@ where
             String::new()
         }
     );
+    WorkDomain {
+        label,
+        best_label,
+        best_n,
+        wall: wall_used,
+        jump_used,
+        jump0,
+        jump_cap,
+        win,
+        n_wall,
+    }
+}
 
+/// 阶段 7：用**同一批帧**的粗识别结果做像素域掩膜，把螺钉头/凸台整圈挖掉。
+#[allow(clippy::too_many_arguments)]
+fn mask_feature_circles(
+    cfg: &crate::config::AppConfig,
+    robot: Option<&std::sync::Arc<std::sync::Mutex<libjaka::JakaA5>>>,
+    z_smooth: &[f64],
+    dw: usize,
+    dh: usize,
+    fw: u32,
+    fh: u32,
+    intr: &crate::config::CameraIntrinsics,
+    cached_frames: &[crate::vision::Frame],
+    t_b_ci: crate::vision::Iso,
+) -> FeatureMask {
     // ---- 2.5) RGB 特征掩膜：检出的小块整块挖掉 ----
     //
     // 螺钉头/凸台比工作面近 ~3mm，但**现有判据拦不住**：台阶判据的跳变量远大于 3mm，
@@ -1493,7 +1855,7 @@ where
             crate::vision::obs_session::DetectMode::DryRun,
             // 3.2 用 `config.vision.detect.backend` 的默认后端（默认神经网络）
             None,
-            Some(&cached_frames),
+            Some(cached_frames),
             // 位姿与深度点云同一个（取帧时刻），不再让 `run_detect` 另读一次：
             // 降噪/诊断图/扫描要几十~几百毫秒，臂在动时两次读会错位。
             Some(t_b_ci),
@@ -1561,7 +1923,25 @@ where
             circles.len()
         );
     }
+    FeatureMask { muted, masked_px, rough, pixel_dets, t_ci_p }
+}
 
+/// 阶段 8：4×4 块内按 σ̂ 最小选一个代表像素（覆盖优先，质量择优）。
+///
+/// 返回 `(选中的像素下标, 采样块数)`；`sampled` 是**块数**（每个 4×4 块都计一个，
+/// 无论块内有没有合格像素），用于报告"抽稀 N → 反投影 M"。
+#[allow(clippy::too_many_arguments)]
+fn pick_sigma_min_pixels(
+    label: &[u32],
+    best_label: u32,
+    z_mm: &[f64],
+    muted: &[bool],
+    below_base: &[bool],
+    seg_maps: &[Vec<f64>],
+    seg_sigmas: &[Vec<f32>],
+    dw: usize,
+    dh: usize,
+) -> (Vec<(usize, f32)>, usize) {
     // ---- 3) 只反投影外轮廓内的真实深度点（保覆盖的质量优先抽稀）----
     // 4×4 块覆盖不变（640×400 上最多约 1.6 万个采样块），但块内不再固定取左上角：
     // 在该块属于最大连通域、有真实深度且未被掩膜的像素里，取时域尺度 σ̂ 最小的那个点。
@@ -1588,9 +1968,7 @@ where
         (within / n_ok as f64 + between).sqrt() as f32
     };
     const STEP: usize = 4;
-    let mut out: Vec<na::Vector3<f64>> = Vec::new();
-    let mut out_sigma: Vec<f32> = Vec::new();
-    let mut samp_mask = vec![false; dw * dh];
+    let mut picks: Vec<(usize, f32)> = Vec::new();
     let mut sampled = 0usize;
     for dv in (0..dh).step_by(STEP) {
         for du in (0..dw).step_by(STEP) {
@@ -1600,8 +1978,9 @@ where
             for yy in dv..(dv + STEP).min(dh) {
                 for xx in du..(du + STEP).min(dw) {
                     let idx = yy * dw + xx;
-                    // 只取真实深度点：孔洞填充进来的像素（无深度）与被掩膜挖掉的点都不反投影
-                    if label[idx] != best_label || z_mm[idx] <= 0.0 || muted[idx] {
+                    // 只取真实深度点：孔洞填充进来的像素（无深度）、被掩膜挖掉的点、
+                    // 以及基准面下 >10mm 的点（`below_base`，h 已被置 0 但 z_mm 仍有效）都不反投影
+                    if label[idx] != best_label || z_mm[idx] <= 0.0 || muted[idx] || below_base[idx] {
                         continue;
                     }
                     let sig = pix_sigma(idx);
@@ -1610,21 +1989,80 @@ where
                     }
                 }
             }
-            let Some((bx, by, _)) = best else { continue };
-            let idx = by * dw + bx;
-            // 工作像素 → 彩色像素：`dw`/`dh` 是**工作**分辨率，`fw`/`fh` 是彩色。
-            // 两者相等（无复制、深度=彩色）时系数为 1；归一化后为 2，仍落在彩色坐标系上，
-            // 所以下面的 `unproject` 用彩色内参是对的，不需要缩放 `intr`。
-            let u = bx as f64 * fw as f64 / dw as f64;
-            let v = by as f64 * fh as f64 / dh as f64;
-            let p_cam_mm = crate::vision::pnp::unproject(u, v, z_mm[idx], intr);
-            let p_b_mm = t_b_ci.transform_point(&na::Point3::from(p_cam_mm)).coords;
-        out.push(p_b_mm * 0.001); // 毫米 → 米（`from_points` 吃米）
-        samp_mask[by * dw + bx] = true;
-        out_sigma.push(best.map(|b| b.2).unwrap_or(f32::INFINITY));
+            let Some((bx, by, sig)) = best else { continue };
+            picks.push((by * dw + bx, sig));
         }
     }
+    (picks, sampled)
+}
 
+/// 阶段 9：把选中的工作像素反投影到 `p` 系（基准面系，米），顺带产出抽样掩膜与逐点 σ̂。
+fn unproject_picked(
+    picks: &[(usize, f32)],
+    z_mm: &[f64],
+    dw: usize,
+    dh: usize,
+    fw: u32,
+    fh: u32,
+    t_b_ci: &crate::vision::Iso,
+    t_b_p: &[f64; 7],
+    intr: &crate::config::CameraIntrinsics,
+) -> (Vec<na::Vector3<f64>>, Vec<f32>, Vec<bool>) {
+    let mut out: Vec<na::Vector3<f64>> = Vec::with_capacity(picks.len());
+    let mut out_sigma: Vec<f32> = Vec::with_capacity(picks.len());
+    let mut samp_mask = vec![false; dw * dh];
+    // `b` 系 → `p` 系（米）：反投影直接落到基准面系，`p` 系 z 就是到基准面的有符号高度 `h`，
+    // 省掉"先算 b 系点、再点乘平面法向判 h"的二次换算。
+    let b_to_p_m = match crate::public::geom::pose7_to_iso(t_b_p) {
+        Ok(iso) => {
+            let mut m = iso.inverse();
+            m.translation.vector *= 0.001;
+            m
+        }
+        Err(_) => na::Isometry3::identity(),
+    };
+    for &(idx, sig) in picks {
+        let (bx, by) = (idx % dw, idx / dw);
+        // 工作像素 → 彩色像素：`dw`/`dh` 是**工作**分辨率，`fw`/`fh` 是彩色。
+        // 两者相等（无复制、深度=彩色）时系数为 1；归一化后为 2，仍落在彩色坐标系上，
+        // 所以下面的 `unproject` 用彩色内参是对的，不需要缩放 `intr`。
+        let u = bx as f64 * fw as f64 / dw as f64;
+        let v = by as f64 * fh as f64 / dh as f64;
+        let p_cam_mm = crate::vision::pnp::unproject(u, v, z_mm[idx], intr);
+        let p_b_mm = t_b_ci.transform_point(&na::Point3::from(p_cam_mm)).coords;
+        let p_p_m = b_to_p_m.transform_point(&na::Point3::from(p_b_mm * 0.001)).coords;
+        // 两层判据的第二层：点云自身的 `z_mm` 反投影后仍在基准面下 >10mm 的不进点云
+        if p_p_m.z * 1000.0 < BELOW_BASE_EXCLUDE_MM {
+            continue;
+        }
+        out.push(p_p_m);
+        samp_mask[by * dw + bx] = true;
+        out_sigma.push(sig);
+    }
+    (out, out_sigma, samp_mask)
+}
+
+/// 阶段 9 的报告：抽稀点云/掩膜落盘 + ROI（最大连通域外接矩形）内有效率。
+///
+/// 整帧有效率会被大面积的台面/背景稀释：视野里工件只占 1/4 时，"全帧 39%" 并不代表
+/// 工作面质量，所以按外接矩形算相对有效率，孔洞/反光/超量程造成的缺失都会如实反映出来。
+#[allow(clippy::too_many_arguments)]
+fn report_roi_efficiency(
+    out: &[na::Vector3<f64>],
+    samp_mask: &[bool],
+    muted: &[bool],
+    label: &[u32],
+    best_label: u32,
+    best_n: usize,
+    sampled: usize,
+    dw: usize,
+    dh: usize,
+    fw: u32,
+    fh: u32,
+    fdw: u32,
+    fdh: u32,
+    valid_n: usize,
+) {
     // ---- 4) 有效率在**工作面 ROI 内**算（不是整帧）----
     {
         let pts3: Vec<[f64; 3]> = out.iter().map(|p| [p.x, p.y, p.z]).collect();
@@ -1632,8 +2070,8 @@ where
         // step_12（送进拟合的同一份抽稀点云）也落点云，便于单独查看该阶段
         crate::trace::stage_cloud("step_12_thin", &pts3);
         // 抽稀实际选中的像素位置（诊断：它是否铺满 2D 域）
-        crate::trace::stage_mask_raw("step_10_sampled", &samp_mask, dw, dh);
-        crate::trace::stage_mask_raw("step_11_muted", &muted, dw, dh);
+        crate::trace::stage_mask_raw("step_10_sampled", samp_mask, dw, dh);
+        crate::trace::stage_mask_raw("step_11_muted", muted, dw, dh);
         crate::trace::stage_json(
             "step_10_sampled",
             serde_json::json!({"n_sampled_pixels": samp_mask.iter().filter(|&&b| b).count(), "width": dw, "height": dh, "note": "抽稀实际选中的像素（0/1 u8 见同名 .u8）"}),
@@ -1690,11 +2128,24 @@ where
              拟合残差可能偏大；可调整视角或补光后重来"
         );
     }
-    ensure!(
-        out.len() >= 3,
-        "最大连通面抽稀后只剩 {} 个点，拟合不了面：把相机正对工件、避开反光/超量程区再试",
-        out.len()
-    );
+}
+
+/// 阶段 10：逐像素质量图（有效帧数 / 被拒帧数 / 飞点比例 / 合成尺度 σ̂ / 滤波后深度）。
+fn build_depth_quality(
+    cap: &CapturedFrames,
+    z_mm: &[f64],
+    z_smooth: &[f64],
+    dw: usize,
+    dh: usize,
+) -> DepthQuality {
+    let seg_maps = &cap.seg_maps;
+    let seg_sigmas = &cap.seg_sigmas;
+    let seg_kept = &cap.seg_kept;
+    let seg_valid = &cap.seg_valid;
+    let seg_fly = &cap.seg_fly;
+    let frame_valid_px = cap.frame_valid_px.clone();
+    let frame_mean_z = cap.frame_mean_z_mm.clone();
+    let frame_std_z = cap.frame_std_z_mm.clone();
     // ---- 5) 逐像素质量图：有效帧数 / 被拒帧数 / 飞点比例 / 合成尺度 σ̂ / 滤波后深度 ----
     let npix = dw * dh;
     let mut q_sigma = vec![0.0f32; npix];
@@ -1733,7 +2184,7 @@ where
         q_fly[idx] = if n_valid > 0 { n_fly as f32 / n_valid as f32 } else { 0.0 };
         q_temporal[idx] = z_mm[idx] as f32;
     }
-    let quality = DepthQuality {
+    DepthQuality {
         width: dw,
         height: dh,
         sigma_mm: q_sigma,
@@ -1745,16 +2196,7 @@ where
         frame_valid_px,
         frame_mean_z_mm: frame_mean_z,
         frame_std_z_mm: frame_std_z,
-    };
-    Ok(DepthScan {
-        points: out,
-        t_b_ci,
-        rough,
-        pixel_dets,
-        t_ci_p,
-        quality,
-        point_sigma_mm: out_sigma,
-    })
+    }
 }
 
 /// 现场入口：读机械臂当前位姿 → 打开相机 → 交给 [`depth_cloud_from_frames`]。
@@ -1954,36 +2396,6 @@ fn robust_estimate(buf: &mut [f64], k_mad: f64, floor: f64, use_huber: bool) -> 
         inlier_mean
     };
     RobustEstimate { mean, sigma, n_kept: n_kept as u32, n_fly }
-}
-
-#[cfg(test)]
-fn robust_mean(buf: &mut [f64], k_mad: f64, floor: f64) -> f64 {
-    if buf.is_empty() {
-        return 0.0;
-    }
-    if buf.len() < 3 {
-        return buf.iter().sum::<f64>() / buf.len() as f64;
-    }
-    buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let med = buf[buf.len() / 2];
-    let mut dev: Vec<f64> = buf.iter().map(|v| (v - med).abs()).collect();
-    dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    // 1.4826：正态分布下让 MAD 等于标准差
-    let mad = (dev[dev.len() / 2] * 1.4826).max(floor);
-    let lim = k_mad * mad;
-    let (mut sum, mut n) = (0.0f64, 0usize);
-    for &v in buf.iter() {
-        if (v - med).abs() <= lim {
-            sum += v;
-            n += 1;
-        }
-    }
-    // 兜底：理论上至少中值本身落在 `lim` 内，这里仍防一手除零
-    if n == 0 {
-        med
-    } else {
-        sum / n as f64
-    }
 }
 
 /// 5×5 中值去噪（返回的数组只用于**判连通**，不参与反投影）。
@@ -2706,6 +3118,9 @@ fn otsu_threshold(vals: &[f64]) -> f64 {
 ///    **这一条是必须的**：马鞍面工件 z 跨度 19mm、Otsu 两层差 12.6mm，只按 1+2 判
 ///    就会把工件的远侧一半当成"桌面"剔掉——域从 200×200 缩成 200×130，点云缺一块，
 ///    配准后误差凭空翻倍。离线实测踩过这个坑。
+///
+///    统计交界时**无深度像素（`z <= 0`）不参与**：域是按墙几何圈的，里面的空洞/反光
+///    失效像素同样属于本域，但它们既不在近层也不在远层，算进分母只会把比例稀释掉。
 /// 4. 近层面积 ≥ `min_keep_frac` × 原面积，且只保留**最大连通域**（防反光把工件切碎）。
 ///
 /// # 为什么取"离相机近"的那层
@@ -2780,7 +3195,13 @@ fn split_domain_layers(
     let near: Vec<bool> = (0..label.len())
         .map(|i| label[i] == best && z[i] > 0.0 && z[i] <= thr)
         .collect();
-    // 交界处有多少落在台阶墙上——真两层 vs 连续曲面的分水岭
+    // 交界处有多少落在台阶墙上——真两层 vs 连续曲面的分水岭。
+    //
+    // **无深度像素不参与交界统计**：`label` 是墙几何圈出来的域，域内的空洞、反光失效、
+    // 超量程像素（`z <= 0`）同样是 `label == best`，但它们既不在近层也不在远层，只是
+    // 没测到。把它们算进分母会让 `frac_on_wall` 按"域内有效率"直接打折（现场有效率
+    // 40%~60% → 分母翻倍），0.35 这道门几乎不可能通过，域内分层事实上是关着的。
+    // 所以只统计**两端都有深度**的相邻对（近层像素本身已由 `near` 保证 `z > 0`）。
     let (mut n_border, mut n_on_wall) = (0usize, 0usize);
     for y in 0..h {
         for x in 0..w {
@@ -2794,7 +3215,7 @@ fn split_domain_layers(
                     continue;
                 }
                 let j = ny as usize * w + nx as usize;
-                if label[j] != best || near[j] {
+                if label[j] != best || near[j] || z[j] <= 0.0 {
                     continue;
                 }
                 n_border += 1;
@@ -2925,7 +3346,8 @@ fn build_quadric(
     let mut s = Surface::plane(t_b_p, 0.0, &new_surface_id(), plane_id);
     s.model_id = model_id.to_string();
     s.basis = source.to_string();
-    s.stats.frames = pts.len();
+    // 单片二次面没有"帧"的概念（点数在 `patches[].fit.n` 里），帧数写 0
+    s.stats.frames = 0;
     s.patches = vec![patch];
     s
 }
@@ -3072,7 +3494,8 @@ pub fn from_nurbs(
     let mut s = Surface::plane(t_b_p, 0.0, &new_surface_id(), plane_id);
     s.model_id = model_id.to_string();
     s.basis = "cad".to_string();
-    s.stats.frames = patch.nurbs.as_ref().map(|n| n.ctrl.len()).unwrap_or(0);
+    // CAD NURBS 是文件导入，没有"帧"的概念；控制点数在 `patches[].nurbs.ctrl` 里，帧数写 0
+    s.stats.frames = 0;
     s.patches = vec![patch];
     Ok(s)
 }
@@ -3132,9 +3555,13 @@ pub fn from_global_nurbs(
     weights: Option<&[f64]>,
 ) -> Result<Surface> {
     const DEG: usize = 3;
+    // 16 = (DEG+1)²，是全局双三次 NURBS 控制网（4×4）能定出初值的下限。
+    // 这是**降级路径**的下限，不是整面入口的下限：`from_points` 只要 3 点（单片二次面），
+    // 示教只给 8~12 点时二次面描述不了就会卡在这里——那种场合请改用平面/二次面来源。
     ensure!(
         points_w_m.len() >= (DEG + 1) * (DEG + 1),
-        "全局 NURBS 至少要 {} 个点（给了 {}）",
+        "全局 NURBS 至少要 {} 个点（4×4 控制网，给了 {}）：这是降级路径的下限，\
+         示教 8~12 点的场合请改用平面/二次面来源（`from_points` 只要 3 点）",
         (DEG + 1) * (DEG + 1),
         points_w_m.len()
     );
@@ -3405,19 +3832,22 @@ pub fn from_global_nurbs(
     let mut s = Surface::plane(t_b_p, 0.0, &new_surface_id(), plane_id);
     s.model_id = model_id.to_string();
     s.basis = source.to_string();
-    s.stats.frames = points_w_m.len();
+    // 全局 NURBS 拟合没有"帧"的概念（点数在 `patches[].fit.n` 里），帧数写 0
+    s.stats.frames = 0;
     s.patches = vec![patch];
     Ok(s)
 }
 
 /// NURBS 全局拟合的**曲率惩罚系数**（相对正规方程对角均值的倍数）。
 ///
-/// **默认 0 = 关闭**，此时拟合路径与加入本项之前逐位一致。
+/// **默认 3.0**（配置项 `vision.camera.depth.nurbs_curv_k`），由取帧入口
+/// （`depth_cloud_from_frames`）每次按本次配置写入——拟合函数本身没有配置通道，
+/// 所以这一项是进程级 `static` 而不是参数。
 ///
-/// 用全局 `static` 而不是加参数，是因为生产路径的 `ctrl_mm` 本身就是硬编码在
-/// [`from_points`] 里的常量（`20.0`），整条链路不接配置；而本项目前只有离线实验
-/// （`_stl_icp_check --curv`）会打开。**仅供离线实验**：它是进程级状态，
-/// 并发调用 `from_points` 时会互相影响。
+/// `0` 即关闭本项，拟合路径退化到只含零阶 Tikhonov 的形式。平面件上会被
+/// [`planarity_lambda_guard`] 临时改成 `planar_curv_k`（guard 离开作用域即恢复），
+/// 离线实验也可以用 [`set_nurbs_curv_lambda`] 直接改。静态量自身的初值是 `0`，
+/// 只有经过取帧入口调用时才会变成配置值——不经过入口的单测/离线工具默认是关的。
 static NURBS_CURV_K: AtomicU64 = AtomicU64::new(0);
 
 /// 设置曲率惩罚系数（0 关闭）。见 [`NURBS_CURV_K`] 的说明。
@@ -3434,7 +3864,7 @@ fn nurbs_curv_lambda() -> f64 {
 /// 自适应按初审主体残差 `σ_body` 缩放 `k`，本值限制它能抬多高：设 `1.0` 就是"噪声大时不加强、
 /// 只在干净数据上减弱"；下限 `0.15`（再低等于关掉惩罚）由读取处夹住。
 /// 与 [`NURBS_CURV_K`] 一样是进程级状态，由入口按本次调用的配置设一次（见 `depth_scan` 里
-/// `set_nurbs_curv_factor_cap` 那一行）。
+/// `depth_cloud_from_frames` 里 `set_nurbs_curv_factor_cap` 那一行）。
 static NURBS_CURV_CAP: AtomicU64 = AtomicU64::new(0x3FF8000000000000); // 1.5 的位模式
 
 /// 设置曲率自适应倍率上限（见 [`NURBS_CURV_CAP`]）。
@@ -3448,18 +3878,20 @@ fn nurbs_curv_factor_cap() -> f64 {
 
 /// **零阶 Tikhonov 系数**（相对正规方程对角均值）。默认 `1e-3`，与历史行为一致。
 ///
-/// 正则项是 `λ‖x‖²`，即**惩罚控制点坐标本身的平方和**。`x` 是齐次控制点
-/// `[xw, yw, zw, w]`，而 `zw` 是相对基准面的绝对高度（`h = z`，基准面就是 `z = 0`），
-/// 所以这一项**把曲面往基准面上拉**：工件抬得越高，被拉得越狠。
-/// 它本来的职责只是让 `AᵀA + λI` 可逆（原来用绝对量 `1e-9`，对几万量级的数据项形同
+/// 正则项加在**居中于 `z_ref`** 的位置上：`ata[k,k] += λ; atz[k] += λ·z_ref`，其中 `z_ref`
+/// 取本批点 `z` 的稳健中位（基准面局部系）。所以它惩罚的是 `(c − z_ref)`——控制点相对
+/// **数据高度**的偏离，而不是相对基准面原点的绝对高度。
+///
+/// 这一点决定了它的偏置性质：整面的常数平移**不再有偏**（原点平移不变），抬得高的工件
+/// 不会被"拉得越狠"；它只收缩偏离数据中位的**高频起伏**。偏置量级约
+/// `λ / (AᵀA 的特征值 + λ)`，对角方向约 `1e-3`，但 `AᵀA` 的最小特征值可远小于对角均值，
+/// 那些弱约束方向（边缘、覆盖不足处）仍会被压得更狠。
+///
+/// 它本来的职责是让 `AᵀA + λI` 可逆（原来用绝对量 `1e-9`，对几万量级的数据项形同
 /// 虚设，边缘覆盖不足时 SVD 解会爆炸——现场控制点 z 出现过 −5.3m ~ +24.8m）。
 ///
-/// **对曲面确实有偏**：平面件被整体压向基准面、鞍形件被压平一部分。偏置量级约
-/// `λ / (AᵀA 的特征值 + λ)`，对角方向约 `1e-3`，但 `AᵀA` 的最小特征值可远小于对角均值，
-/// 那些弱约束方向（边缘、覆盖不足处）会被压得更狠。
-///
-/// **不要随便调大**：它和曲率惩罚 [`NURBS_CURV_K`] 是两回事，后者对常数/线性项无偏。
-/// 调大只会让面整体贴回基准面，不解决过拟合。
+/// **不要随便调大**：它和曲率惩罚 [`NURBS_CURV_K`] 是两回事，后者对常数/线性项严格无偏。
+/// 调大只会让面整体向数据中位收缩，不解决过拟合。
 static NURBS_TIK0: AtomicU64 = AtomicU64::new(0x3F50624DD2F1A9FC); // 1e-3 的位模式
 
 /// 设置零阶 Tikhonov 系数（相对对角均值）。见 [`NURBS_TIK0`] 的说明。
@@ -3526,7 +3958,8 @@ fn pick_ctrl_mm(points: &[na::Vector3<f64>]) -> f64 {
 /// 参数化与 [`from_global_nurbs`] 内部完全一致（`s`/`t` 由 `patch.domain` 归一并夹到 `[0,1]`），
 /// 否则重算出来的残差与拟合时用的不是一回事，剔除依据就错了。
 ///
-/// 对外可见是给离线工具用的：`_stl_icp_check` 要拿"干净点"去跟 STL 配准——
+/// 对外可见是给离线工具用的（`_stl_icp_check`，现已归档到
+/// `_test_artifacts/oneoff_scripts/r33_probes_20261219/`）：它要拿"干净点"去跟 STL 配准——
 /// 用原始反投影点配准等于让坏点参与姿态估计，实测会把误差从 1.7mm 抬到 4.8mm。
 pub fn nurbs_residuals(
     s: &Surface,
@@ -3823,13 +4256,23 @@ fn local_basis(knots: &[f64], deg: usize, span: usize, u: f64) -> Vec<f64> {
 
 /// `(控制点下标, 基函数值)`，只返回非零项。
 ///
-/// 对外可见是给离线工具用的：`_stl_icp_check` 要在**拟合曲面上**（而不是只在数据点上）
+/// 对外可见是给离线工具用的（`_stl_icp_check`，现已归档）：它要在**拟合曲面上**（而不是只在数据点上）
 /// 均匀采样来评估绝对精度。只在数据点上评估会漏掉过拟合——NURBS 在数据点之间摆动时，
 /// 数据点上的残差完全看不出来。
 pub fn basis_at(knots: &[f64], deg: usize, n_ctrl: usize, u: f64) -> Vec<(usize, f64)> {
     let span = find_span(knots, deg, n_ctrl, u);
     let vals = local_basis(knots, deg, span, u);
     (0..=deg).map(|r| (span - deg + r, vals[r])).collect()
+}
+
+/// 分块面的一块：控制网（9 个齐次控制点，`p` 系米）、块范围（mm）与**本块自己的**拟合统计。
+///
+/// 统计必须按块给：`print_fit` 逐片打印"片N：X 点"，把全局统计塞进每一片会让分块
+/// 面的逐片精度诊断退化成同一串数字。
+struct CloudBlock {
+    ctrl: Vec<[f64; 4]>,
+    dom: [f64; 4],
+    fit: FitStat,
 }
 
 fn from_cloud_impl(
@@ -3875,11 +4318,9 @@ fn from_cloud_impl(
     let block = block_mm.max(2.0) * 0.001; // 毫米域给下限（2 mm），再统一换米
     let nx = (((x1 - x0) / block).ceil() as usize).max(1);
     let ny = (((y1 - y0) / block).ceil() as usize).max(1);
-    // 每块：控制网（9 个齐次点，米）+ 块范围（mm）；保留行列位置，便于判连通
-    let mut grid: Vec<Option<(Vec<[f64; 4]>, [f64; 4])>> = vec![None; nx * ny];
+    // 每块：控制网（9 个齐次点，米）+ 块范围（mm）+ **本块自己的**拟合统计；保留行列位置，便于判连通
+    let mut grid: Vec<Option<CloudBlock>> = (0..nx * ny).map(|_| None).collect();
     let (mut sum2, mut cnt, mut zmax) = (0.0_f64, 0usize, 0.0_f64);
-    // 逐点残差（mm），供 `ResidSummary` 出主体 rms / 分位 / 离群率
-    let mut res_mm: Vec<f64> = Vec::new();
     for j in 0..ny {
         for i in 0..nx {
             let bx0 = x0 + (x1 - x0) * i as f64 / nx as f64;
@@ -3898,13 +4339,20 @@ fn from_cloud_impl(
                 continue;
             }
             let Some(c) = fit_bez_quad(&smp) else { continue };
+            // 逐点残差（mm，带符号），只在本块内概括——分块面的精度必须按片给，
+            // 拿全局统计塞进每一片会让 `print_fit` 打印出一串相同的数字
+            let mut block_res: Vec<f64> = Vec::with_capacity(smp.len());
             for &(s, t, z) in &smp {
                 let e = (eval_bez_quad(&c, s, t) - z).abs();
-                res_mm.push((eval_bez_quad(&c, s, t) - z) * 1000.0); // 米 → mm，带符号
+                block_res.push((eval_bez_quad(&c, s, t) - z) * 1000.0); // 米 → mm，带符号
                 sum2 += e * e;
                 zmax = zmax.max(e);
                 cnt += 1;
             }
+            let blk = crate::planning::surface::ResidSummary::from_signed(
+                block_res,
+                crate::planning::surface::REJECT_MM,
+            );
             let mut ctrl = Vec::with_capacity(9);
             for jj in 0..3 {
                 for ii in 0..3 {
@@ -3913,7 +4361,23 @@ fn from_cloud_impl(
                     ctrl.push([px, py, c[jj * 3 + ii], 1.0]);
                 }
             }
-            grid[j * nx + i] = Some((ctrl, [bx0 * 1000.0, bx1 * 1000.0, by0 * 1000.0, by1 * 1000.0]));
+            grid[j * nx + i] = Some(CloudBlock {
+                ctrl,
+                dom: [bx0 * 1000.0, bx1 * 1000.0, by0 * 1000.0, by1 * 1000.0],
+                fit: FitStat {
+                    rms_mm: blk.rms_mm,
+                    max_mm: blk.max_mm,
+                    n: smp.len(),
+                    cond: 0.0,
+                    source: source.to_string(),
+                    fitted: true,
+                    rms_body_mm: blk.rms_body_mm,
+                    p50_mm: blk.p50_mm,
+                    p95_mm: blk.p95_mm,
+                    mean_signed_mm: blk.mean_signed_mm,
+                    outlier_frac: blk.outlier_frac,
+                },
+            });
         }
     }
 
@@ -3971,10 +4435,13 @@ fn from_cloud_impl(
                 let Some(ctrl) = idw_ctrl(&local, bx0, bx1, by0, by1, block) else {
                     continue;
                 };
-                grid[idx] = Some((
+                // 补洞块没有实测点：统计全 0（`n = 0`）。它不是"拟合出来的片"，
+                // 质量只能由周围被 IDW 借用的块代表
+                grid[idx] = Some(CloudBlock {
                     ctrl,
-                    [bx0 * 1000.0, bx1 * 1000.0, by0 * 1000.0, by1 * 1000.0],
-                ));
+                    dom: [bx0 * 1000.0, bx1 * 1000.0, by0 * 1000.0, by1 * 1000.0],
+                    fit: FitStat { source: source.to_string(), ..Default::default() },
+                });
                 filled += 1;
             }
         }
@@ -3983,31 +4450,15 @@ fn from_cloud_impl(
         }
     }
 
-    let blocks: Vec<(Vec<[f64; 4]>, [f64; 4])> = grid.into_iter().flatten().collect();
+    let blocks: Vec<CloudBlock> = grid.into_iter().flatten().collect();
     ensure!(
         !blocks.is_empty(),
         "分块曲面没拟出任何片：每块至少 9 个点——把 `block_mm` 调大或补采点"
     );
+    // 全局 rms / max 只用于这一行汇总打印；逐片精度在 `patches[].fit` 里，按片各自统计
     let rms = if cnt > 0 { (sum2 / cnt as f64).sqrt() * 1000.0 } else { 0.0 };
-    let summary = crate::planning::surface::ResidSummary::from_signed(
-        std::mem::take(&mut res_mm),
-        crate::planning::surface::REJECT_MM,
-    );
-    let stat = FitStat {
-        rms_mm: rms,
-        max_mm: zmax * 1000.0,
-        n: cnt,
-        cond: 0.0,
-        source: source.to_string(),
-        fitted: true,
-        rms_body_mm: summary.rms_body_mm,
-        p50_mm: summary.p50_mm,
-        p95_mm: summary.p95_mm,
-        mean_signed_mm: summary.mean_signed_mm,
-        outlier_frac: summary.outlier_frac,
-    };
     let mut patches: Vec<SurfPatch> = Vec::with_capacity(blocks.len());
-    for (ctrl, dom) in blocks {
+    for CloudBlock { ctrl, dom, fit } in blocks {
         let mut p = SurfPatch {
             params: [0.0; crate::planning::surface::PARAM_LEN],
             frame: t_b_p,
@@ -4019,7 +4470,7 @@ fn from_cloud_impl(
                 ctrl: ctrl.clone(),
             }),
             bezier: Vec::new(),
-            fit: stat.clone(),
+            fit,
         };
         if store_nurbs {
             p.compile()?; // NURBS → 1 段 Bézier（`(u,v)` 用 mm 口径）
@@ -4042,7 +4493,8 @@ fn from_cloud_impl(
     let mut s = Surface::plane(t_b_p, 0.0, &new_surface_id(), plane_id);
     s.model_id = model_id.to_string();
     s.basis = source.to_string();
-    s.stats.frames = points_w_m.len();
+    // 分块面没有"帧"的概念（这一层是点云/网格采样，不是多帧重解），帧数写 0
+    s.stats.frames = 0;
     s.patches = patches;
     Ok(s)
 }
@@ -4216,6 +4668,9 @@ fn thin(points: &[na::Vector3<f64>], max: usize) -> Vec<na::Vector3<f64>> {
 
 /// **迭代剔除**：拟合一次 → 按残差剔掉不可信点 → 返回剩下的点（供正式拟合用）。
 ///
+/// 第二个返回值是**保留点在入参里的下标**（升序）。调用方有点权重要同步裁时按它取子集，
+/// 这样一次剔除同时决定"哪些点、哪些权重"，不会出现点剔了权重没剔的对齐错位。
+///
 /// 这是全链路上**唯一**按残差剔点的地方。上游只做"量程过滤"（`z` 必须落在 100~3000mm）
 /// 与"掩膜跳过"（特征圆 / 静默的 `muted`），那两类都拦不住"在量程内、位置也对，
 /// 但深度值偏了几十毫米"的反光飞点——它们会被台阶判据的窗口累积差骗过，
@@ -4246,9 +4701,14 @@ fn thin(points: &[na::Vector3<f64>], max: usize) -> Vec<na::Vector3<f64>> {
 /// ① 剔除后剩余 < 50%（那种"面本身就碎"的场合，剔了反而只剩一块）；
 /// ② 剩余 < 9 点（拟合不出来）；
 /// ③ 重拟合的 rms **反而变大**（说明被剔掉的是真实形状，不是坏点）。
-fn reject_residual_outliers(points: &[na::Vector3<f64>], t_b_p: [f64; 7]) -> Vec<na::Vector3<f64>> {
+fn reject_residual_outliers(
+    points: &[na::Vector3<f64>],
+    t_b_p: [f64; 7],
+) -> (Vec<na::Vector3<f64>>, Vec<usize>) {
     use crate::planning::surface::{REJECT_MM, signed_distance};
     const MIN_KEEP_FRAC: f64 = 0.5;
+    // 放弃剔除时原样返回：点不动，下标就是全体
+    let all = || (0..points.len()).collect::<Vec<usize>>();
     /// 二次面"贴得住数据"的门限（mm）。超过它，下面这套剔除**不该用**。
     ///
     /// 剔除的基准是 `first.params`——那是 SVD 代数初值 + GN 精修出来的最小二乘解，
@@ -4261,10 +4721,10 @@ fn reject_residual_outliers(points: &[na::Vector3<f64>], t_b_p: [f64; 7]) -> Vec
 
     // 点太少时先验拟合本身不可靠，剔除没有意义
     if points.len() < 20 {
-        return points.to_vec();
+        return (points.to_vec(), all());
     }
     let Ok(first) = fit_patch(points, t_b_p, "depth") else {
-        return points.to_vec();
+        return (points.to_vec(), all());
     };
     if first.fit.rms_mm > TRUST_MM {
         println!(
@@ -4272,10 +4732,10 @@ fn reject_residual_outliers(points: &[na::Vector3<f64>], t_b_p: [f64; 7]) -> Vec
              拿它算残差会筛错点。交给 NURBS 路径（正则化 + 局部支撑，对坏点更鲁棒）",
             first.fit.rms_mm
         );
-        return points.to_vec();
+        return (points.to_vec(), all());
     }
     let Ok(mut se3) = crate::public::geom::pose7_to_iso(&t_b_p) else {
-        return points.to_vec();
+        return (points.to_vec(), all());
     };
     // 与 `fit_patch` 内部同一换系（`frame` 是 mm、点是米）
     se3.translation.vector *= 0.001;
@@ -4289,7 +4749,7 @@ fn reject_residual_outliers(points: &[na::Vector3<f64>], t_b_p: [f64; 7]) -> Vec
         }
     }
     if res.len() < 20 {
-        return points.to_vec();
+        return (points.to_vec(), all());
     }
     // 固定阈值（见函数头"# 阈值"）：不做 3σ 自适应，否则坏点过半时门槛被撑到
     // 十几毫米，剔除等于没做。残差分布顺带打出来，便于核对阈值选得合不合适。
@@ -4299,11 +4759,12 @@ fn reject_residual_outliers(points: &[na::Vector3<f64>], t_b_p: [f64; 7]) -> Vec
     let med_e = abs_e[abs_e.len() / 2];
     let p90_e = abs_e[((abs_e.len() - 1) as f64 * 0.90) as usize];
 
-    let keep: Vec<na::Vector3<f64>> = res
+    let keep_idx: Vec<usize> = res
         .iter()
         .filter(|&&(_, e)| e <= lim)
-        .map(|&(i, _)| points[i])
+        .map(|&(i, _)| i)
         .collect();
+    let keep: Vec<na::Vector3<f64>> = keep_idx.iter().map(|&i| points[i]).collect();
     let kept_frac = keep.len() as f64 / points.len() as f64;
     if keep.len() < 9 || kept_frac < MIN_KEEP_FRAC {
         println!(
@@ -4315,7 +4776,7 @@ fn reject_residual_outliers(points: &[na::Vector3<f64>], t_b_p: [f64; 7]) -> Vec
             100.0 * kept_frac,
             100.0 * MIN_KEEP_FRAC
         );
-        return points.to_vec();
+        return (points.to_vec(), all());
     }
     // 核验必须比"**同一批点**上两个面谁更贴"，不能比"全场 rms 有没有下降"：
     // 全场 rms 由新点集重算，点少了、坏点没了，它自然会变小——那不说明模型变好。
@@ -4340,7 +4801,7 @@ fn reject_residual_outliers(points: &[na::Vector3<f64>], t_b_p: [f64; 7]) -> Vec
                 100.0 * first.fit.outlier_frac,
                 100.0 * f2.fit.outlier_frac
             );
-            keep
+            (keep, keep_idx)
         }
         Ok(f2) => {
             // 重拟合在保留点上反而更差：说明剔掉的那批点承担了模型的形状，
@@ -4352,11 +4813,11 @@ fn reject_residual_outliers(points: &[na::Vector3<f64>], t_b_p: [f64; 7]) -> Vec
                 rms_old_on_keep,
                 f2.fit.rms_mm
             );
-            points.to_vec()
+            (points.to_vec(), all())
         }
         Err(e) => {
             println!("[面] 残差剔除已撤销：剔除后重拟合失败（{e}），按原始点云继续");
-            points.to_vec()
+            (points.to_vec(), all())
         }
     }
 }
@@ -4751,7 +5212,10 @@ pub fn run_menu(
             let scan = depth_cloud_from_camera(cfg, &rb, t_b_p)?;
             // P1-9：单视位深度拟合把逐点时域 σ̂ 作为逆方差权重（归一到均值 1）交给加权 NURBS；
             // 权重长度异常时由 from_points_weighted 内部回退普通 from_points。
-            let s = if scan.point_sigma_mm.len() == scan.points.len() && !scan.points.is_empty() {
+            // 识别链统一在 `p` 系：点云用 `scan.points`，拟合参数域取单位位姿（点已在 p 系）；
+            // `Surface.t_b_p` 仍写真实基准面位姿，下游据此把面片搬回 b 系。
+            let id = IDENTITY_POSE7;
+            let mut s = if scan.point_sigma_mm.len() == scan.points.len() && !scan.points.is_empty() {
                 let raw_w: Vec<f64> = scan
                     .point_sigma_mm
                     .iter()
@@ -4762,10 +5226,11 @@ pub fn run_menu(
                     .collect();
                 let mean_w = raw_w.iter().sum::<f64>() / raw_w.len() as f64;
                 let w: Vec<f64> = raw_w.iter().map(|x| x / mean_w.max(1e-12)).collect();
-                from_points_weighted(&scan.points, Some(&w), t_b_p, &plane_id, &model_id, "depth")?
+                from_points_weighted(&scan.points, Some(&w), id, &plane_id, &model_id, "depth")?
             } else {
-                from_points(&scan.points, t_b_p, &plane_id, &model_id, "depth")?
+                from_points(&scan.points, id, &plane_id, &model_id, "depth")?
             };
+            s.t_b_p = t_b_p;
             print_fit(&s);
             // ---- 第二遍：同一批像素，换**新面**重投影 → 精确 (u,v) ----
             landed = refine_landed(cfg, &scan.rough, &s, &scan.t_ci_p)?;
@@ -5198,13 +5663,17 @@ mod tests {
         assert!(!inside[1 * w + 1], "外框之外不算内部");
         assert!(!inside[2 * w + 2], "最外侧墙本身不算内部（边界内缩 1px）");
 
-        // 某一行完全没有墙 → 该行整行判为外部（工件没被覆盖到）
+        // 某一行**连同它的 5px 射线带**都没有墙 → 该行整行判为外部（工件没被覆盖到）。
+        // 注意不能只清这一行：射线带覆盖 y±2，上下行还有外框墙时该行仍会被判成内部
+        // （这正是 5px 带宽要吸收单行锯齿的副作用，见 `ray_scan_domain` 的注释）。
         let mut partial = wall.clone();
-        for x in 0..w {
-            partial[3 * w + x] = false;
+        for y in 1..=5 {
+            for x in 0..w {
+                partial[y * w + x] = false;
+            }
         }
         let (inside2, _) = ray_scan_domain(&partial, w, h, 0.0);
-        assert!(!inside2[3 * w + 4], "该行无墙，不能凭空判成内部");
+        assert!(!inside2[3 * w + 4], "该行连同射线带都没有墙，不能凭空判成内部");
     }
 
     /// 域收缩：按墙 bbox 边长内缩，收缩后原边缘带必须落在域外；
@@ -5368,24 +5837,24 @@ mod tests {
         assert_eq!(label[1 * w], 0, "掩膜外不标记");
     }
 
-    /// 鲁棒均值：飞点被 MAD 剔掉，剩下的样本按平均降噪。
+    /// 鲁棒均值：飞点被 MAD 剔掉，剩下的样本按平均降噪（`use_huber = false` 走的就是这条）。
     #[test]
-    fn robust_mean_drops_outlier() {
+    fn robust_estimate_drops_outlier() {
         // 4 帧在 240 附近 + 1 帧飞点在 260：飞点应被剔除
         let mut v = vec![240.0, 239.8, 260.0, 240.2, 240.1];
-        let r = robust_mean(&mut v, 3.0, 1.0);
+        let r = robust_estimate(&mut v, 3.0, 1.0, false).mean;
         assert!(r < 241.0, "飞点 260 应被剔除，实际得到 {r}");
         assert!((r - 240.025).abs() < 1e-6, "剩下 4 帧的平均应为 240.025，得到 {r}");
 
         // 全部相同：MAD = 0，靠尺度下限兜底，不能把样本剔光
         let mut same = vec![240.0; 5];
-        assert!((robust_mean(&mut same, 3.0, 1.0) - 240.0).abs() < 1e-9);
+        assert!((robust_estimate(&mut same, 3.0, 1.0, false).mean - 240.0).abs() < 1e-9);
 
         // 少于 3 帧：无从估计尺度，直接平均
         let mut two = vec![240.0, 250.0];
-        assert!((robust_mean(&mut two, 3.0, 1.0) - 245.0).abs() < 1e-9);
+        assert!((robust_estimate(&mut two, 3.0, 1.0, false).mean - 245.0).abs() < 1e-9);
 
         // 空输入：返回 0（调用方用 0 表示"这一段该像素无效"）
-        assert_eq!(robust_mean(&mut [], 3.0, 1.0), 0.0);
+        assert_eq!(robust_estimate(&mut [], 3.0, 1.0, false).mean, 0.0);
     }
 }

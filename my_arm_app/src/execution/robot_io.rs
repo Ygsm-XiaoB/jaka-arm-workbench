@@ -10,14 +10,32 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use libjaka::JakaA5;
+use libjaka::types::RobotState;
 use robot_behavior::behavior::*;
 
 use super::cmd_channel::set_cmd;
 use crate::config::ExecutionConfig;
+use crate::public::utils::{SAMPLE_FRESH_MS, max_joint_diff};
 
 // `LockExt`（容错加锁）已下沉到 `public::utils`：`public::session` 也要用它，
 // 而 public 不能反过来依赖执行端。这里只做一次转出，历史写法 `crate::execution::LockExt` 不变。
 pub use crate::public::utils::LockExt;
+
+/// 从 10000 推送的快照里取 6 轴关节角（**rad**）。
+///
+/// 三个消费点（到位轮询、队列背压、记录线程）共用这一份：判据是"推送新鲜 + 数值可用"，
+/// 两条都在驱动层判（`is_fresh` / `has_valid_joints`）；不满足时返回 `None`，
+/// 调用方自己决定降级（改用 TCP 或跳过这一拍），**不在这里兜底成旧值**。
+///
+/// 新鲜度只看 `recv_at`，不看数值：J1≈J2≈0 是合法姿态，按"关节角全 0"判无效会把
+/// 零位附近的真实推送当成坏包丢掉。
+pub fn push_joints_rad(state: &RobotState, max_age: Duration) -> Option<[f64; 6]> {
+    if !state.is_fresh(max_age) || !state.has_valid_joints() {
+        return None;
+    }
+    let q_deg: [f64; 6] = state.joint_actual_position[..6].try_into().ok()?;
+    Some(q_deg.map(|f| f.to_radians()))
+}
 
 /// 读取关节角，返回 q:[f64; 6]，失败则返回错误（TCP 通道）。
 pub fn read_robot_state(robot: &Arc<Mutex<JakaA5>>) -> anyhow::Result<[f64; 6]> {
@@ -252,6 +270,25 @@ pub fn wait_until_target_reached(robot: &Arc<Mutex<JakaA5>>, start: [f64; 6], cf
     poll_until_arrived(robot, &start, cfg, true)
 }
 
+/// 方案 1~3 共用的收尾：打印 → 闭环等待到位 → 打印完成。
+///
+/// `strict` 决定"没到位"的语义（与 [`poll_until_arrived`] 同义，**各方案保留自己的口径**）：
+/// `true` = 报错终止（方案 2/3：中途点都是实打实下发的，没到位说明有问题）；
+/// `false` = 只告警（方案 1：结构上只保证段末点，卡在公差边缘不该判整条失败）。
+/// `label` 是打印前缀（如 `[PTP终点模式]`），让三处输出仍是各自方案的文案。
+pub fn finish_and_wait(
+    robot: &Arc<Mutex<JakaA5>>,
+    last: [f64; 6],
+    cfg: &ExecutionConfig,
+    strict: bool,
+    label: &str,
+) -> anyhow::Result<()> {
+    println!("{} 等待控制器执行完剩余轨迹...", label);
+    poll_until_arrived(robot, &last, cfg, strict)?;
+    println!("{} 轨迹执行完毕。", label);
+    Ok(())
+}
+
 /// 纯粹的关节角闭环轮询，到达目标点前持续等待。
 /// 核心逻辑：机械臂还在动（位置有变化）则等待；完全停止后，开始超时计算。
 ///
@@ -311,19 +348,11 @@ pub fn poll_until_arrived(robot: &Arc<Mutex<JakaA5>>, target: &[f64; 6], cfg: &E
             // 用"新鲜度 + 数值可用性"判断 UDP 是否有效，判为无效就计入失败次数
             match state_arc.read() {
                 Ok(state) => {
-                    // 新鲜度只看 recv_at/is_fresh，不看数值：J1≈J2≈0 是合法姿态，
-                    // 按"关节角全 0"判无效会把零位附近的真实推送当成坏包丢掉。
-                    // 这组数能不能用由驱动层判（非有限数才算坏），这一处不再自己写判据。
-                    let fresh = state.is_fresh(Duration::from_millis(50))
-                        && state.has_valid_joints();
-                    if fresh {
+                    if let Some(q_rad) = push_joints_rad(&state, Duration::from_millis(SAMPLE_FRESH_MS)) {
                         udp_fail_count = 0;
-                        let q_deg: [f64; 6] = state.joint_actual_position[..6]
-                            .try_into()
-                            .expect("[关节角轮询] joint_actual_position 至少 6 维");
-                        Some(q_deg.map(|f| f.to_radians()))
+                        Some(q_rad)
                     } else {
-                        udp_fail_count += 1;    
+                        udp_fail_count += 1;
                         if udp_fail_count >= 5 {
                             println!("[关节角轮询] UDP 状态失效累计{} 次，自动降级 TCP...", udp_fail_count);
                             use_tcp = true;
@@ -344,14 +373,12 @@ pub fn poll_until_arrived(robot: &Arc<Mutex<JakaA5>>, target: &[f64; 6], cfg: &E
             std::thread::sleep(Duration::from_millis(poll_interval));
             continue;
         };
-        let mut max_diff = 0.0;
+        let max_diff = max_joint_diff(&current_q, target);
         let mut all_diff = [0.0; 6];
         // 到位判断
         for j in 0..6 {
-            let diff = (current_q[j] - target[j]).abs();
-            all_diff[j] = diff;
-            if diff > max_diff { max_diff = diff; }
-        } 
+            all_diff[j] = (current_q[j] - target[j]).abs();
+        }
         if max_diff < tolerance {
             println!("[关节角轮询] 已到达目标点 (最大误差: {:.4} rad)", max_diff);
             return Ok(());

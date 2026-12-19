@@ -12,9 +12,9 @@ use robot_behavior::RobotException;
 use super::super::backpressure::wait_until_queue_ready;
 use super::super::cmd_channel::set_cmd;
 use super::super::fk::calc_cartesian_for_jaka;
-use super::super::robot_io::{LockExt, poll_until_arrived};
+use super::super::robot_io::{LockExt, finish_and_wait};
 
-use crate::public::utils::{calc_cart_dist, pose_from_mm_deg};
+use crate::public::utils::{calc_cart_dist, max_joint_diff, pose_jaka_from_mm_deg};
 use crate::config::ExecutionConfig;
 
 /// 【方案2】：带过渡半径（tol）的笛卡尔直线指令背压控流下发
@@ -137,13 +137,11 @@ pub fn exec_cartesian_blending(
         // **首点没有"上一个点"**：单关键点段（`total_wps == 1`，例如工序文件只有一个目标
         // 且抽稀后只剩 1 个键点）会走到 `i == 0`，此时 Δq 记 0 —— 下面的等待在 `i > 1` 才执行，
         // 不会用 0 窗口去等；不做 `i - 1` 会让 usize 下溢直接 panic。
-        let mut delta_q: f64 = 0.0;
-        if i > 0 {
-            for j in 0..6 {
-                let diff = (wp[j] - traj_joints[i - 1][j]).abs();
-                if diff > delta_q { delta_q = diff; }
-            }
-        }
+        let delta_q: f64 = if i > 0 {
+            max_joint_diff(wp, &traj_joints[i - 1])
+        } else {
+            0.0
+        };
         // 窗口必须小于段长
         let scale = cfg.window_scale_factor;
         let upper = cfg
@@ -168,7 +166,7 @@ pub fn exec_cartesian_blending(
         }
 
         // 下发轨迹点
-        let target_pose = pose_from_mm_deg(&pose_array);
+        let target_pose = pose_jaka_from_mm_deg(&pose_array);
         set_cmd(*wp); // 记录 q_cmd（该点目标关节角）
         {
             let mut r = robot.lock_ok(); //加锁
@@ -182,10 +180,6 @@ pub fn exec_cartesian_blending(
         prev_pose_array = pose_array;
     }
 
-    println!("[笛卡尔平滑模式] 等待控制器执行完剩余轨迹...");
-    let final_target = *traj_joints.last().unwrap();
-    poll_until_arrived(robot, &final_target, cfg, true)?;
-    
-    println!("[笛卡尔平滑模式] 轨迹执行完毕。");
-    Ok(())
+    // 方案 2 每个点都是实打实下发的，没到位即为异常 → strict=true。
+    finish_and_wait(robot, *traj_joints.last().unwrap(), cfg, true, "[笛卡尔平滑模式]")
 }

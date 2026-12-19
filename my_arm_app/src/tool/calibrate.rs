@@ -54,17 +54,18 @@ impl CalibMethod {
     }
 }
 
-/// 一个标定/校验样本：关节角（度）+ 由它 FK 出的法兰位姿（mm / 度）。
+/// 一个标定/校验样本：由实测关节角 FK 出的法兰位姿（mm / 度）。
+///
+/// 只留法兰位姿：标定/校验的方程全部建立在法兰位姿上，关节角本身没有读取点。
 #[derive(Debug, Clone)]
 pub struct CalibSample {
-    pub joint_deg: [f64; 6],
     pub flange_mm_deg: [f64; 6],
 }
 
 impl CalibSample {
     /// 法兰位姿（**米**，`IsoM`）：`ToolFrame` 的内核口径。
     pub fn flange(&self) -> crate::public::geom::IsoM {
-        ToolFrame::pose_from_mm_deg(self.flange_mm_deg)
+        ToolFrame::tool_pose_from_mm_deg(self.flange_mm_deg)
     }
 }
 
@@ -360,8 +361,7 @@ mod tests {
                 let tool_iso = na::Isometry3::from_parts(na::Translation3::from(fixed), *r);
                 let flange = tool.to_flange(&crate::public::geom::IsoM(tool_iso));
                 CalibSample {
-                    joint_deg: [0.0; 6],
-                    flange_mm_deg: ToolFrame::pose_to_mm_deg(&flange),
+                    flange_mm_deg: ToolFrame::tool_pose_to_mm_deg(&flange),
                 }
             })
             .collect()
@@ -420,8 +420,7 @@ mod tests {
                     na::Isometry3::from_parts(na::Translation3::from(fixed), *r),
                 ));
                 CalibSample {
-                    joint_deg: [0.0; 6],
-                    flange_mm_deg: ToolFrame::pose_to_mm_deg(&flange),
+                    flange_mm_deg: ToolFrame::tool_pose_to_mm_deg(&flange),
                 }
             })
             .collect();
@@ -437,8 +436,7 @@ mod tests {
             last.rotation(),
         );
         samples.push(CalibSample {
-            joint_deg: [0.0; 6],
-            flange_mm_deg: ToolFrame::pose_to_mm_deg(&crate::public::geom::IsoM(f5)),
+            flange_mm_deg: ToolFrame::tool_pose_to_mm_deg(&crate::public::geom::IsoM(f5)),
         });
 
         // 第 6 点：从第 5 点保持姿态，沿工具 X 轴平移
@@ -448,15 +446,14 @@ mod tests {
             f5.rotation,
         );
         samples.push(CalibSample {
-            joint_deg: [0.0; 6],
-            flange_mm_deg: ToolFrame::pose_to_mm_deg(&crate::public::geom::IsoM(f6)),
+            flange_mm_deg: ToolFrame::tool_pose_to_mm_deg(&crate::public::geom::IsoM(f6)),
         });
 
         let outcome = solve(&samples, CalibMethod::SixPoint, 9, "合成工具").unwrap();
         let got = outcome.tool.offset_mm_deg();
         assert!((got[2] - 100.0).abs() < 1e-6, "z = {}", got[2]);
         // 绕 Z 转 90°：欧拉角可能给出 (0,0,90) 或等价表示，用旋转矩阵比较
-        let expect = ToolFrame::pose_from_mm_deg(offset).rotation();
+        let expect = ToolFrame::tool_pose_from_mm_deg(offset).rotation();
         let actual = outcome.tool.transform().rotation();
         assert!(
             (expect.angle_to(&actual)).abs() < 1e-6,
