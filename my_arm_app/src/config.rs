@@ -216,10 +216,11 @@ pub struct VisionHoleConfig {
     pub threshold: u8,
     pub min_area_px: usize,
     pub max_area_px: usize,
-    /// **当前未接线（改了不生效）**：圆度 4πA/P² 下限（1.0 = 完美圆）。
+    /// 圆度 4πA/P² 下限（1.0 = 完美圆），**已接线**：`obs_session` 把它塞进
+    /// `feature_detect::KindCfg.min_roundness`，手写检测器的"圆孔"判据读它。
     ///
-    /// 手写检测器的圆度门槛硬编码在 `vision/feature_detect.rs::classify`（`roundness > 0.82`
-    /// 才算孔）；这个字段没有任何读取点（`validate()` 也没校验它），保留只为不动现场配置。
+    /// 0.82 是现场调出来的值；调低会把椭圆/六边形标记也算成孔（孔是最严判据，
+    /// 一旦判成孔就不会再落到别的类型上）。神经网络后端不用这个门槛（它按分割面积/质量分筛）。
     pub min_roundness: f64,
     /// 连拍帧数（多帧平均 + 极差过滤）
     pub frames: usize,
@@ -237,7 +238,7 @@ impl Default for VisionHoleConfig {
             threshold: 0,
             min_area_px: 30,
             max_area_px: 200_000,
-            min_roundness: 0.55,
+            min_roundness: 0.82,
             frames: 10,
             min_frames: 3,
             min_quality: 0.5,
@@ -532,6 +533,13 @@ pub struct CameraDepthConfig {
     /// **当前未接线（改了不生效）**：孔周围局部法向与工作面法向的夹角允许值（°）；
     /// 超了说明孔在斜面/倒角上。同样只留档，未参与判据。
     pub hole_tilt_tol_deg: f64,
+    /// **基准面下多深算"不属于工件"**（mm，负数）：高度场低于它的像素置 0（不参与台阶/
+    /// 域识别），点云反投影也剔除它们（不进入融合）。
+    ///
+    /// 默认 `-5.0`：地面、远处背景、负向飞点都在这以下，留 5mm 余量给基准面拟合误差与
+    /// 工件负向起伏。调小（接近 0）会连工件本身的负向起伏一起剔；调大（−20 附近）会让
+    /// 地面混进点云，把自适应跳变量的 P2 拉到几百毫米外（R33-13 实测 jump 永远撞上限）。
+    pub below_base_exclude_mm: f64,
     /// `3.2` 相机深度建面的**时域降噪段数** `n`：把取到的帧按观测时间切成 `n` 段。
     ///
     /// 两级时域的**后一级**：段内先做鲁棒均值（[`Self::frames_per_segment`]），再把 `n` 段的
@@ -1050,6 +1058,7 @@ impl Default for CameraDepthConfig {
             min_ring_points: 24,
             hole_z_tol_mm: 2.0,
             hole_tilt_tol_deg: 10.0,
+            below_base_exclude_mm: -5.0,
             // 3 段 × 10 帧 = 30 帧（默认）。离线对比 3×5：单视位 rms 10.2604→7.8779，
             // 融合 1.7119→1.6568；多视位绝对精度改善并首次两口径都优于单视位。
             temporal_segments: 3,
@@ -1773,6 +1782,13 @@ impl AppConfig {
                         v.camera.depth.hole_z_tol_mm, v.camera.depth.hole_tilt_tol_deg
                     ));
                 }
+                if !(v.camera.depth.below_base_exclude_mm < 0.0) {
+                    warnings.push(format!(
+                        "vision.camera.depth.below_base_exclude_mm={} 必须为负（低于基准面才剔），\
+                         改成 0 或正数会把工件本体的低处一起剔掉",
+                        v.camera.depth.below_base_exclude_mm
+                    ));
+                }
             }
         }
         // 3.2 的台阶判据与域收缩**不受 `depth.enable` 控制**（`3.2` 是独立的建面入口），
@@ -1879,23 +1895,26 @@ impl AppConfig {
                 v.chase.trigger_frac, v.chase.target_frac
             ));
         }
-        // 未接线字段：校验照常跑，但改这些键**不会改变任何行为**。逐项说一句，
-        // 免得现场照着 `validate()` 的通过结果以为"已经生效"。
-        for key in [
-            "vision.fov.half_width_mm_at_nominal",
-            "vision.fov.nominal_dist_mm",
-            "vision.hole.min_roundness",
-            "vision.limits.min_radius_mm",
-            "vision.screw.table_path",
-            "vision.screw.mask_inflate_mm",
-            "vision.screw.radius_scale",
-            "vision.screw.height_margin_mm",
-            "vision.screw.stud_nut_factor",
-        ] {
-            warnings.push(format!("{key} 当前未生效：实现尚未读取该字段"));
+        if !(0.0..=1.0).contains(&v.hole.min_roundness) {
+            warnings.push(format!(
+                "vision.hole.min_roundness={} 不在 0~1：这是圆度 4πA/P² 的下限（1.0 = 完美圆），\
+                 0.82 是现场口径；调低会让椭圆/六边形标记也判成孔",
+                v.hole.min_roundness
+            ));
         }
+        // 未接线字段：校验照常跑，但改这些键**不会改变任何行为**。
+        //
+        // 只在启动时打**一条**汇总（不逐键刷屏）：现场看到一堆 `[配置告警]` 会以为程序出错，
+        // 而这些字段是**故意留档**的——结构体是 `deny_unknown_fields`，删字段会让现场旧
+        // config.json 直接读不进来，所以只能留。逐键细节在各字段的文档注释里。
         warnings.push(
-            "vision.camera.depth.hole_z_tol_mm / hole_tilt_tol_deg 当前未生效：仅留档，未参与判据"
+            "有 9 个留档字段当前实现不读（改它们不生效，**不是错误**）：\
+             vision.fov.half_width_mm_at_nominal / nominal_dist_mm（录制链没有 FOV 软限）、\
+             vision.limits.min_radius_mm（只随 policy::Limits 传递，无判据）、\
+             vision.screw.table_path / mask_inflate_mm / radius_scale / height_margin_mm / \
+             stud_nut_factor（screw_table.rs 只被自身单测调用）、\
+             vision.camera.depth.hole_z_tol_mm / hole_tilt_tol_deg（仅留档）。\
+             字段无法删除：`deny_unknown_fields` 会让含这些键的旧配置读不进来"
                 .to_string(),
         );
         if let Some(p) = v.default_rel_pose {

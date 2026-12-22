@@ -125,7 +125,7 @@ pub fn reach(_out: &Path) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("config 里没有内参"))?;
     let board = board_points();
     let board_y_mm = 9.0 * SQ_MM;
-    let (cw, ch) = (1280.0, 800.0);
+    let ch = 800.0;
     let (cx, cy) = (intr.cx, intr.cy);
 
     let mut rows: Vec<Row> = Vec::new();

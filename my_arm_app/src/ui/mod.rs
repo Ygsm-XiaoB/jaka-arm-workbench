@@ -300,17 +300,29 @@ impl ArmView {
                                 }
                             }
                         }
-                if h.file && pick_button(ui, "选择文件").clicked() {
-                            let mut dlg = rfd::FileDialog::new();
-                            if self.ops.cwd.is_dir() {
-                                dlg = dlg.set_directory(&self.ops.cwd);
-                            }
+                // 目录与文件互斥：目录提示（"离线数据目录…"）给「选择目录」+ `pick_folder`，
+                // 其余文件提示给「选择文件」+ `pick_file`。
+                if h.dir && pick_button(ui, "选择目录").clicked() {
+                    let mut dlg = rfd::FileDialog::new();
+                    if self.ops.cwd.is_dir() {
+                        dlg = dlg.set_directory(&self.ops.cwd);
+                    }
+                    if let Some(p) = dlg.pick_folder() {
+                        let s = p.display().to_string();
+                        self.cmd_input = s.clone();
+                        self.picked = Some(s);
+                    }
+                } else if h.file && pick_button(ui, "选择文件").clicked() {
+                    let mut dlg = rfd::FileDialog::new();
+                    if self.ops.cwd.is_dir() {
+                        dlg = dlg.set_directory(&self.ops.cwd);
+                    }
                     if let Some(p) = dlg.pick_file() {
                         let s = p.display().to_string();
                         self.cmd_input = s.clone();
                         self.picked = Some(s);
                     }
-                        }
+                }
                     }
                 }
             });
@@ -468,17 +480,27 @@ impl ArmView {
             });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
-                self.trace.ui(ui, &self.ops.run_dir, &self.ops.cwd);
+            let act = self.trace.ui(ui, &self.ops.run_dir, &self.ops.cwd, self.ops.running);
+            match act {
+                trace_view::Action::NewSession => {
+                    if let Err(e) = self.ops.new_session() {
+                        let msg = format!("[前端] 新建目录失败：{e:#}");
+                        self.ops.last_error = Some(msg.clone());
+                        self.ops.log(msg);
+                    }
+                }
+                trace_view::Action::None => {}
+            }
         });
     }
 }
 
-/// 几处「选文件」按钮统一宽度（原来 small_button 太窄，文字显示不全、几处也不齐）。
-pub const PICK_BTN_W: f32 = 96.0;
-
-/// 固定宽度的「选文件」按钮：顶栏 / 交互条 / 仿真页签共用。
+/// 「选择文件 / 选择目录」按钮：顶栏 / 交互条 / 仿真页签共用。
+///
+/// **尺寸与普通 `ui.button` 完全一致**（不设固定宽高）：同一行里其它按钮都是默认尺寸，
+/// 单独给选择按钮套 96×24 会高出一截、基线也对不齐。
 pub fn pick_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add_sized([PICK_BTN_W, 24.0], egui::Button::new(label))
+    ui.button(label)
 }
 
 fn line_matches(line: &str, filter: usize) -> bool {
@@ -493,6 +515,9 @@ struct Hints {
     /// 提示里出现 `[1/2/3]` 或 `1 xxx / 2 xxx` 这种枚举时，给出的数字按钮
     choice: Vec<u8>,
     file: bool,
+    /// 提示要的是**目录**（"离线数据目录…"）而不是文件：按钮走 `pick_folder`，
+    /// 两者互斥——目录提示里通常也带"路径"二字，不先判目录会错出"选择文件"。
+    dir: bool,
 }
 
 /// 提示文本是唯一信号：`prompt::line` 把提示 `print!` 出来再 `flush`，
@@ -503,12 +528,14 @@ fn prompt_hints(prompt: &str) -> Hints {
         || low.contains("y 或 n")
         || low.contains("是否")
         || low.contains("确认");
-    let file = low.contains("文件") || low.contains("路径") || low.contains(".json");
+    let dir = low.contains("目录") || low.contains("文件夹");
+    let file = !dir && (low.contains("文件") || low.contains("路径") || low.contains(".json"));
     Hints {
         yes_no,
         numbers: parse_range(&low),
         choice: choice_numbers(&low),
         file,
+        dir,
     }
 }
 
@@ -666,5 +693,19 @@ mod tests {
         assert!(prompt_hints("输入轨迹文件路径: ").file);
         assert!(prompt_hints("work_traj.json").file);
         assert!(!prompt_hints("请选择方案 (1-5): ").yes_no);
+    }
+
+    /// "目录"提示必须走「选择目录」而不是「选择文件」。
+    ///
+    /// `3 离线：读本地 mv_raw_* 目录` 的第二问是 `离线数据目录（回车 = …）：`，里面
+    /// 同时出现"目录"和"路径"两个字——不先判目录，前端会给一个只能选文件的按钮，
+    /// 选了 `.bin` 也没用（后端要的是批量目录）。
+    #[test]
+    fn hints_prefer_dir_over_file() {
+        let h = prompt_hints("离线数据目录（回车 = E:\\x\\mv_raw_1）: ");
+        assert!(h.dir, "含「目录」要认成目录提示");
+        assert!(!h.file, "目录提示不应再出「选择文件」");
+        let h = prompt_hints("输入轨迹文件路径: ");
+        assert!(!h.dir && h.file, "文件提示保持原样");
     }
 }

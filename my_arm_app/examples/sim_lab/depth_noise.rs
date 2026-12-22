@@ -120,7 +120,9 @@ pub struct Render {
     /// 0=无表面；1=桌面；2=工件上表面
     pub kind: Vec<u8>,
     /// 工件局部坐标（p 系 x/y，mm；仅 kind=2 有意义）
+    #[allow(dead_code)] // 渲染时已算好并留着，当前实验没有消费方
     pub px: Vec<f32>,
+    #[allow(dead_code)]
     pub py: Vec<f32>,
 }
 
@@ -665,10 +667,6 @@ impl NoiseEngine {
         }
     }
 
-    pub fn risk_of(&self, idx: usize) -> f32 {
-        self.risk[idx]
-    }
-
     /// 生成下一帧 640×400 原始深度码（0=无效，0.1mm 单位）；内部按实机口径量化。
     pub fn next_depth(&mut self) -> Vec<u16> {
         let m = &self.model;
@@ -987,8 +985,6 @@ pub fn r33depthimg(out: &Path) -> Result<()> {
     let cfg = (*cfg_arc).clone();
     let intr = Intr640::from_cfg(&cfg)?;
     std::fs::create_dir_all(out)?;
-    let diag = out.join("diag");
-    std::fs::create_dir_all(&diag)?;
     // 与 r33fusion 的 S4 正面视位同一随机流（si=4, vi=0）
     let pose = pose_of(ViewSpec::new(0.0, 0.0));
     let render = render_saddle(&pose, &intr);
@@ -996,7 +992,6 @@ pub fn r33depthimg(out: &Path) -> Result<()> {
     let mut eng = NoiseEngine::new(NoiseModel::for_mode(NoiseMode::SevereV3), &render, seed);
     let frames: Vec<Vec<u16>> = (0..15).map(|_| eng.next_depth()).collect();
     let mut cfg2 = cfg.clone();
-    cfg2.paths.vision_calib_dir = diag.to_string_lossy().to_string();
     cfg2.vision.screw.mask_enable = false;
     let t_b_p = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
     let iso = pose_to_iso(&pose);

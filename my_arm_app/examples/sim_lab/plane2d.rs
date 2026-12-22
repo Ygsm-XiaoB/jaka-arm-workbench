@@ -348,7 +348,7 @@ fn run_image(
         let blocks = detect::detect_board(&gray, BW, BH, &cfg.vision.target)
             .map(|r| r.blocks)
             .unwrap_or(0);
-        let Some((tc, _n, rms)) = (detect::detect_and_solve(&frame, cfg)?) else {
+        let Some((tc, _n, rms)) = detect::detect_and_solve(&frame, cfg)? else {
             println!(
                 "[plane2d] 图像级 tilt={:.0}° off={:.0}px 检出失败（blocks={blocks}）",
                 vp.tilt_deg, vp.off_px

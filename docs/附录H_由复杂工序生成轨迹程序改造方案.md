@@ -1,4 +1,4 @@
-# 附录 I：由复杂工序生成轨迹的程序改造方案
+# 附录 H：由复杂工序生成轨迹的程序改造方案
 
 > **文档定位**：本附录是"把工序文件从'点位表 + 两段式'升级成'显式工序序列 + 可表达形状/速度的段'"的**唯一设计依据**。
 > 与现有文档的关系：
@@ -8,7 +8,7 @@
 > | 附录 F §5.3 / §5.4（工序文件 schema 2、每目标两段式） | **被本文 §2 取代**（schema 3：`points[]` + `steps[]`） |
 > | 附录 F §5.5（后处理与手工规划同一套） | **保留并扩展**：从"后处理同一套"扩到"段循环同一套"（§3） |
 > | 附录 F §5.6（孔的面高 `z_mm` + 局部法向进目标位姿） | **保留并加强**：工作面口径见 §2.2，`z_mm`/`normal` 必须参与 |
-> | 附录 H §10.11（尺度误差） | 与本文 §1.3 的"路径精度不是短板"结论互证 |
+> | 附录 G §10.11（尺度误差） | 与本文 §1.3 的"路径精度不是短板"结论互证 |
 > | HANDOFF §2.2 第 9 条（工序/视觉单测缺失） | 由本文 §8.4 的单测矩阵补上 |
 >
 > **文档日期**：2026-11-25（DOC-20261125）。**状态**：设计定稿，代码未实施。
@@ -105,7 +105,7 @@
 
 三条结论：
 
-1. **几何插值不是瓶颈**：偏差已被压到 0.1~0.5mm，而绝对误差头号项是尺度 4.7%（400mm 处 19mm，附录 H §10.11）——差 1~2 个数量级。
+1. **几何插值不是瓶颈**：偏差已被压到 0.1~0.5mm，而绝对误差头号项是尺度 4.7%（400mm 处 19mm，附录 G §10.11）——差 1~2 个数量级。
 2. **节拍瓶颈在停留**：304s/524s。改造插值最多影响 0.4%。
 3. **方案推荐不稳定**：同一物理动作，因键点数从 6 变 65 就换方案——这是"键点层没有语义"的直接后果。
 
@@ -358,7 +358,7 @@ pub fn execute_segments(
 | 1 | 表达力错配（速度/时间律/采样不是"问题"） | `build_steps` 逐题对齐 |
 | 2 | **EOF 语义不统一**：`select_plan_mode`→Quit、`select_mode`→free_pose、**`ask_next`→Finish（保存）**、方程→取消 | §9.2 |
 | 3 | 错误只回 `Ok(false)`；`Menu::run` 把 Err 吞成 `[失败]` | `menu.rs:80` |
-| 4 | 产物路径/`source` 写死 | `interactive.rs:287` |
+| 4 | 产物路径/`source` 写死 | `src/planning/interactive.rs:269` |
 | 5 | 拼接失败静默降级 + 1.0s 假停顿 | R26-30/31 |
 | 6 | 单段失败 → 批处理 `bail!`，228 段全废 | `interactive.rs:202-208` |
 | 7 | 无进度、无超时（`child.wait()` 干等） | `spec_import.rs:357` |
@@ -482,7 +482,7 @@ ensure!((fk(q_end).rotation * target.rotation.inverse()).angle() < 0.01f64.to_ra
 
 ### 5.1 现有 S 曲线的三处缺陷（已复刻验证）
 
-`ScalarSCurveProfile::plan`（`robot_behavior-main/src/utils/path_generate.rs:281`）的三段判据：
+`ScalarSCurveProfile::plan`（外部 crate `robot_behavior`（不在本仓库））的三段判据：
 
 ```
 d2 = 2a³/j² ；d1 = v(a/j + v/a)
@@ -507,7 +507,7 @@ d2 = 2a³/j² ；d1 = v(a/j + v/a)
 
 ### 5.2 自建 `SCurve`（替换 `robot_behavior::joint_s_curve`）
 
-**依赖面**：`joint_s_curve` 全仓只有 **2 个调用点**——`resample.rs:7`（全局重采样）与 `interactive.rs:20`（`plan_joint` 的 20 点）。`robot_behavior` 这个 crate **删不掉**（`libjaka` 依赖它；执行端用 `behavior::*`；`FkSolver` 用 `AddRobot`/`EntityBuilder`），但**规划端的时间律可以完全脱离它**。
+**依赖面**：`joint_s_curve` 全仓只有 **2 个调用点**——`src/planning/resample.rs`（全局重采样）与 `src/planning/interactive.rs:418`（`plan_joint` 的 20 点）；R33 后 `joint_s_curve` 已由 `src/planning/scurve.rs` 整体替换。`robot_behavior` 这个 crate **删不掉**（`libjaka` 依赖它；执行端用 `behavior::*`；`FkSolver` 用 `AddRobot`/`EntityBuilder`），但**规划端的时间律可以完全脱离它**。
 
 ```rust
 pub struct SCurve { delta: f64, v: f64, a: f64, j: f64, phase: Phase }
@@ -521,7 +521,7 @@ impl SCurve {
     pub fn plan(delta: f64, v: f64, a: f64, j: f64) -> Self;
     pub fn duration(&self) -> f64;
     pub fn at(&self, t: f64) -> f64;    // 位移（弧长）
-    pub fn vel(&self, t: f64) -> f64;   // 单测断言用（旧实现是闭包，测不了）
+    pub fn vel(&self, t: f64) -> f64;   // 单测断言用（闭包形式无法断言）
     pub fn acc(&self, t: f64) -> f64;
 }
 ```
@@ -539,7 +539,7 @@ else:                                    // 先到 v_max（低速区正解）
     else            → JerkOnly { t1' = (δ/(2j))^(1/3) }      // 4 相各 t1'
 ```
 
-相内解析式沿用旧实现里的 `path_1..path_5`（它们是对的），只把**相位边界**换成上面的 `t1 / t2 / tc`。
+相内解析式沿用原来的 `path_1..path_5`（它们是对的），只把**相位边界**换成上面的 `t1 / t2 / tc`。
 
 **为什么它能同时支撑两种弧长**：`SCurve` 只认 δ 与 v/a/j 的**数值**，与单位无关。
 
@@ -757,7 +757,7 @@ A ──line── E1 ──arc(90°,R)── C1 ──line(在 s=clear)── C
   `spec_import` 把 `build_steps()` 的结果直接塞进去、进程内调 `interactive::run`，
   **不起子进程、不落 spec 文件**；
 - 它与 stdin **不是替代关系而是上下游**：队列空时照旧读 stdin，所以"保持 stdin"不受影响；
-- 只改 [`public/input.rs`](../my_arm_app/src/public/input.rs) 一处（约 **25 行**），
+- 只改 [`public/input.rs`](../robot_control/my_arm_app/src/public/input.rs) 一处（约 **25 行**），
   不动 40 个问询点——这就是 R22 建议 7 的"最小版本"；
 - 代价：全局状态、`stdin_is_interactive()` 要扩成"tty **或** 队列非空"、答案必须**回显**才能进日志。
 
@@ -801,18 +801,18 @@ pub fn pick<T: Copy>(prompt: &str, opts: &[(&str, T)], on_empty: T, eof: PickEof
 2. 只有 `next ∈ {separate, finish}` 才问停顿，`merge` 不问；
 3. 定稿时**末段 wait 强制 0**。
 
-执行端完全支持任意秒（`execution/run.rs:127` `if seg.wait > 0.0 { sleep_interruptible(seg.wait) }`，`types.rs:167` 只要求 `>= 0`）。
+执行端完全支持任意秒（`src/execution/run.rs:169-174` `if seg.wait > 0.0 { sleep_interruptible(seg.wait) }`，`types.rs:167` 只要求 `>= 0`）。
 **改法**：下限改 `0.0`，默认值仍 1.0（回车不变），`0 < t < 0.05` 打印一次提示。
 
 ### 9.3 日志导出：现有脚本可用性
 
 | 脚本 | 实际职责 | 对 op 链可用性 |
 |---|---|---|
-| `_ai_handoff/tools/run_arm_app_logged.py` | **透明启动器 + 全量日志**（`OUT` / `OUT>` / `IN` 三标记 + 毫秒时间戳，未换行提示单独成行） | 取证可用，**不产生答案** |
-| `_ai_handoff/tools/drive_arm_app.py` | 自动应答，但只内置 4 个标定阶段，且必须"看到提示再送" | **不可用**（2500 行要 2500 条规则） |
-| [`spec_import.rs`](../my_arm_app/src/planning/spec_import.rs) | 一次性全灌 stdin + 子进程 | 可用（P0 过渡），错误只回 `Ok(false)` |
+| [`run_arm_app_logged.py`](../_ai_handoff/tools/run_arm_app_logged.py) | **透明启动器 + 全量日志**（`OUT` / `OUT>` / `IN` 三标记 + 毫秒时间戳，未换行提示单独成行） | 取证可用，**不产生答案** |
+| [`drive_arm_app.py`](../_ai_handoff/tools/drive_arm_app.py) | 自动应答，但只内置 4 个标定阶段，且必须"看到提示再送" | **不可用**（2500 行要 2500 条规则） |
+| [`spec_import.rs`](../robot_control/my_arm_app/src/planning/spec_import.rs) | 一次性全灌 stdin + 子进程 | 可用（P0 过渡），错误只回 `Ok(false)` |
 
-**为什么 `drive_arm_app.py` 必须"见提示再送"**：`input_hub` 在读线程里，`busy_guard()` 生效期间读到的行**直接丢弃**并置中止位（`input.rs:48-51`）。
+**为什么 `drive_arm_app.py` 必须"见提示再送"**：`input_hub` 在读线程里，`busy_guard()` 生效期间读到的行**直接丢弃**并置中止位（`input_hub` 在 `src/public/input.rs:36`，丢弃逻辑见 :48-51）。
 **为什么 `spec_import` 能一次全灌**：`busy_guard()` 全仓库只有 2 处（`follow_menu` / `record_menu`），规划链上没人置忙。
 **隐患**：哪天给某段长计算（IK 预检、碰撞）加一个 `busy_guard`，整串答案会被当"停止信号"吞掉。
 
@@ -824,7 +824,7 @@ pub fn pick<T: Copy>(prompt: &str, opts: &[(&str, T)], on_empty: T, eof: PickEof
 
 | 阶段 | 内容 | 可独立验证 | 代码量（估算） |
 |---|---|---|---|
-| **P0-a** | `scurve.rs`（含 8 条单测）+ 2 个调用点切换 + `joint_jerk_bound > 60.3` 校验 | 三档速度峰值 = 目标；正常区间与旧实现逐位一致 | +250 / −30 |
+| **P0-a** | `scurve.rs`（含 8 条单测）+ 2 个调用点切换 + `joint_jerk_bound > 60.3` 校验 | 三档速度峰值 = 目标；正常区间数值逐位一致 | +250 / −30 |
 | **P0-b** | `ask_wait` 下限 0（默认 1.0） | `wait_s:0.3` → 落盘 0.3 | ±1 |
 | **P0-c** | 7 处循环 → `pick`；EOF 显式化 | "EOF 当结束"的用例必须报错 | **−60~80** |
 | **P1** | `SegmentPlan` + `execute_segments` + `SeamPolicy`（`interactive` 行为不变） | 同一 spec 前后产物**逐位一致** | +120 / −80 |
@@ -888,21 +888,21 @@ pub fn pick<T: Copy>(prompt: &str, opts: &[(&str, T)], on_empty: T, eof: PickEof
 |---|---|
 | 本文取代的章节 | [附录 F §5.3/§5.4](附录F_视觉伺服下工具控制.md)（§5.6 保留，口径见 §2.2） |
 | 本文保留并扩展的 | [附录 F §5.5](附录F_视觉伺服下工具控制.md)（后处理 → 执行层） |
-| 精度背景 | [附录 H §10.11](附录G_视觉伺服误差链.md)（尺度误差）、[§13](附录G_视觉伺服误差链.md)（统一框架） |
+| 精度背景 | [附录 G §10.11](附录G_视觉伺服误差链.md)（尺度误差）、[§13](附录G_视觉伺服误差链.md)（统一框架） |
 | 工序现状 | `robot_control/my_arm_app/src/planning/work.rs`（1033 行） |
 | 手工链 | `robot_control/my_arm_app/src/planning/interactive.rs`（1175 行） |
 | 方程库 | `robot_control/my_arm_app/src/planning/trajectory_lib.rs`（467 行） |
 | 采样 | `robot_control/my_arm_app/src/planning/generate.rs`、`resample.rs`、`simplify.rs` |
-| S 曲线（要替换的） | `robot_control/robot_behavior-main/src/utils/path_generate.rs:281`（`ScalarSCurveProfile::plan`） |
-| 拼接判据 | `robot_control/my_arm_app/src/planning/seam.rs:122`（`check_seam`） |
+| S 曲线（要替换的） | 外部 crate `robot_behavior`（`ScalarSCurveProfile::plan`，不在本仓库） |
+| 拼接判据 | `src/planning/seam.rs:120`（`check_seam`） |
 | 问答层 | `robot_control/my_arm_app/src/public/prompt.rs`（218 行 / 11 入口 / 1 漏斗）、`input.rs`（`busy_guard` 丢弃行） |
 | 入口 | `robot_control/my_arm_app/src/app/make.rs`、`app/mod.rs`、`examples/arm_app.rs` |
-| 工具 | `_ai_handoff/tools/run_arm_app_logged.py`、`_ai_handoff/tools/drive_arm_app.py` |
+| 工具 | [`tools/run_arm_app_logged.py`](../_ai_handoff/tools/run_arm_app_logged.py)、[`tools/drive_arm_app.py`](../_ai_handoff/tools/drive_arm_app.py) |
 | 现有数据 | `robot_control/my_arm_app/work_traj.json`（154 段）、`process_targets.json`（76 点）、`logs/log_20261121_160701.log`（生成日志） |
 
 ---
 
-## 15 实施状态（R27-01，2026-11-25）
+## 15 实施状态
 
 ### 15.1 已落地
 
@@ -919,7 +919,7 @@ pub fn pick<T: Copy>(prompt: &str, opts: &[(&str, T)], on_empty: T, eof: PickEof
 
 入口：`4.3 工序文件`（转调 `run_op`）、新增 `4.4 工序摘要`（只读）、内部参数 `--internal-op`。
 
-### 15.2 与设计的偏差（实施时决定，需知悉）
+### 15.2 与设计的偏差（实施时确定，需知悉）
 
 | 项 | 设计 | 实际 | 原因 |
 |---|---|---|---|
@@ -941,7 +941,7 @@ pub fn pick<T: Copy>(prompt: &str, opts: &[(&str, T)], on_empty: T, eof: PickEof
 | `raster` / `contour` | 已实现（采样法）：`contour` 用 `fillet_mm` 圆角、`raster` 保持尖角；**换向不减速**，速度要 ≤30mm/s 量级 |
 | **A/B 对照** | **未做**（用户明确"先不做"）：新旧 `work_traj` 的段数 / 时长 / 几何差异尚未量化 |
 
-### 15.5 三个入口的方程表达力（R27-01 收口后）
+### 15.5 三个入口的方程表达力
 
 | 入口 | 位置方程 | 姿态方程 |
 |---|---|---|

@@ -629,9 +629,22 @@ pub fn menu(
             Ok(true)
         })?;
     if c == "3" {
-        let def = r"E:\06.project_Code\_analysis\R33_analyze_20261217_04\mv_raw_indoor_daylight_20261217_200803";
-        let d = crate::public::prompt::line(&format!("离线数据目录（回车={def}）: ")).unwrap_or_default();
-        let d = if d.trim().is_empty() { def.to_string() } else { d.trim().to_string() };
+        // 默认目录不再写死：取 `Data_Warehouse` 下**最新的一批**（带 `meta.json` 的 `mv_raw_*` / `mv_sim_*`）。
+        // 直接回车用它；也可以点前端的「选择目录」或手工输入任意路径。
+        let def = crate::public::path::latest_data_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let d = crate::public::prompt::line(&format!(
+            "离线数据目录（回车 = {}）: ",
+            if def.is_empty() { "手动输入（Data_Warehouse 下没找到带 meta.json 的批次）" } else { &def }
+        ))
+        .unwrap_or_default();
+        let d = if d.trim().is_empty() { def } else { d.trim().to_string() };
+        anyhow::ensure!(
+            !d.trim().is_empty(),
+            "没有可用的离线数据目录：把 `mv_raw_*` / `mv_sim_*` 批次放进 `Data_Warehouse/`，\
+             或直接输入/选择目录"
+        );
         crate::vision::offline::run(cfg, std::path::Path::new(&d))?;
         return Ok(None);
     }

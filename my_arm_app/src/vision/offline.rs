@@ -1,4 +1,8 @@
-//! 离线多视位数据源（期 2 配套）：读 `mv_raw_*` 目录，喂给现有的 `depth_cloud_from_frames`。
+//! 离线深度数据源：读 `mv_raw_*` / `mv_sim_*` 目录，喂给现有的 `depth_cloud_from_frames`。
+//!
+//! 两个入口：[`run`] 跑**全部视位并融合**（多视位流程），[`run_single`] 只取**一个视位**
+//! （等价于在线「单视位识别」，走 σ̂ 加权拟合）。两者都只打印统计并落 trace，
+//! **不写 `process_targets.json`**——离线数据用于复算与对照。
 //!
 //! 目录格式（`_analysis/R33_analyze_20261217_04/mv_raw_indoor_daylight_20261217_200803/`）：
 //! - `meta.json`：`t_b_p_pose7_mm` + `views[]`（`dir`/`depth_w`/`depth_h`/`label`/
@@ -168,6 +172,70 @@ pub fn run(cfg: &AppConfig, dir: &Path) -> Result<()> {
         ),
         None => println!("[离线多视位] 融合未得到面"),
     }
+    Ok(())
+}
+
+/// 离线单视位：只取数据集里的**一个视位**，走生产单视位链路
+/// （时域降噪 → 取域 → 反投影 → σ̂ 逆方差加权拟合），打印与在线同口径的 `FitStat`。
+///
+/// `view` 是 1 起的视位序号（顺序即 `meta.json` 的 `views[]`）。
+/// 与 [`run`] 同一定位：**不写 `process_targets.json`**——离线数据只做复算与对照，
+/// 落盘会把现场刚标好的面与点位覆盖掉。
+pub fn run_single(cfg: &AppConfig, ds: &mut OfflineDataset, view: usize) -> Result<()> {
+    let n = ds.views.len();
+    anyhow::ensure!(n > 0, "数据集里没有视位");
+    anyhow::ensure!(
+        (1..=n).contains(&view),
+        "视位序号 {} 越界（1~{}）",
+        view,
+        n
+    );
+    let t_b_p = ds.t_b_p;
+    let label = ds.views[view - 1].label.clone();
+    // trace 目录带上"离线单视位"与视位名，和在线单视位的 `trace_视位_单视位相机` 区分开
+    crate::trace::set_tag(&format!("视位{}_单视位离线_{}", view, label));
+    let scan = scan_view(cfg, &mut ds.views[view - 1], t_b_p)?;
+    println!(
+        "[离线单视位] #{}/{} {}：点云 {} 点",
+        view,
+        n,
+        label,
+        scan.points.len()
+    );
+    // 与在线单视位同一条拟合：逐点 σ̂ 作逆方差权重（归一到均值 1）；
+    // 权重缺失或长度不符时 `from_points_weighted` 内部退回普通拟合。
+    let id = crate::vision::surface_scan::IDENTITY_POSE7;
+    let mut s = if scan.point_sigma_mm.len() == scan.points.len() && !scan.points.is_empty() {
+        let raw_w: Vec<f64> = scan
+            .point_sigma_mm
+            .iter()
+            .map(|&sg| {
+                let sg = if sg.is_finite() { sg as f64 } else { 30.0 };
+                1.0 / (sg * sg + 0.25)
+            })
+            .collect();
+        let mean_w = raw_w.iter().sum::<f64>() / raw_w.len() as f64;
+        let w: Vec<f64> = raw_w.iter().map(|x| x / mean_w.max(1e-12)).collect();
+        crate::vision::surface_scan::from_points_weighted(
+            &scan.points,
+            Some(w.as_slice()),
+            id,
+            "offline",
+            "offline_single",
+            "depth",
+        )?
+    } else {
+        crate::vision::surface_scan::from_points(
+            &scan.points,
+            id,
+            "offline",
+            "offline_single",
+            "depth",
+        )?
+    };
+    // 点云已在 p 系（与在线单视位一致），面位姿仍写真实基准面，下游据此把面片搬回 b 系
+    s.t_b_p = t_b_p;
+    crate::vision::surface_scan::print_fit(&s);
     Ok(())
 }
 

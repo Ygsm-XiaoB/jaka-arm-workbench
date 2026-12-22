@@ -31,6 +31,8 @@ pub struct SimView {
     pub log: Vec<String>,
     /// 仿真日志落盘（`<run>/sim.log`，行首带时间戳）。
     log_file: Option<std::fs::File>,
+    /// `log_file` 当前写的是哪一份合并日志：前端换会话目录后要跟着换文件。
+    log_path: PathBuf,
     traj: String,
     record: String,
     frame: usize,
@@ -67,6 +69,7 @@ impl SimView {
             rx: None,
             log: Vec::new(),
             log_file: None,
+            log_path: PathBuf::new(),
             traj: String::new(),
             record: String::new(),
             frame: 0,
@@ -253,7 +256,9 @@ impl SimView {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, log_path: &std::path::Path) {
-        if self.log_file.is_none() {
+        // 换会话目录（前端「新建目录」）后要重开文件，否则仿真日志还写在上一个目录里
+        if self.log_file.is_none() || self.log_path.as_path() != log_path {
+            self.log_path = log_path.to_path_buf();
             // 写 ops 那一份合并日志（append），与后端行按到达时刻交错
             self.log_file = std::fs::OpenOptions::new()
                 .create(true)

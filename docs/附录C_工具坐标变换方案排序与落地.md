@@ -5,7 +5,7 @@
 > 为避免 `_ai_handoff/` 根目录散落"一次性方案文档"，现回收为**附录 C**，位置与 `附录A`、`附录B` 并列。
 > **内容保持不变**（只改了标题与本段说明）；它是历史决策记录，不是待办清单——工具相关的新改动仍然只记 **附录 Z §2** 与 `程序技术说明.md` §5.2。
 
-> 输入：`<本地输入>\工具坐标变换可行性分析.md`（原思路 + 思路一~四）。
+> 输入：`C:\Users\14011\Downloads\工具坐标变换可行性分析.md`（原思路 + 思路一~四）。
 > 本文把这 5 类思路放回**当前程序**里逐条对照，给出可行性 / 实用性 / 可扩展性 / 工作量 / 风险的评估与排序。
 > 对照的代码基线：`R8-01`（`trajectory_lib` 已移入 `planning/`）。
 > 结论只基于代码与协议文本的静态核对；标注"需上机验证"的条目尚未实测。
@@ -32,7 +32,7 @@
 
 | # | 事实 | 证据 | 对方案的影响 |
 |---|---|---|---|
-| 1 | 规划/校验/分析全链都在**URDF 末端（法兰）坐标系**里算：IK/FK 用 `JakaA5::URDF`，记录位姿 `pose_mm_deg` 由记录线程逐样本 FK 算出 | `my_arm_app/src/planning/kinematics.rs`（`KinematicsSolver`）、`src/analysis/cartesian.rs:64`（`FkSolver` 用 `SimJakaA5`）、`src/execution/record.rs:9`（`pose_mm_deg` 注释） | A 只要在这条链的**入口/出口**各加一次变换即可，中间（校验、插值、控制）完全不动 |
+| 1 | 规划/校验/分析全链都在**URDF 末端（法兰）坐标系**里算：IK/FK 用 `JakaA5::URDF`，记录位姿 `pose_mm_deg` 由记录线程逐样本 FK 算出 | `my_arm_app/src/planning/kinematics.rs`（`KinematicsSolver`）、`src/public/utils.rs:248`（`FkSolver` 用 `SimJakaA5`）、`src/execution/record.rs:9`（`pose_mm_deg` 注释） | A 只要在这条链的**入口/出口**各加一次变换即可，中间（校验、插值、控制）完全不动 |
 | 2 | 执行端笛卡尔目标也是 FK 重算的法兰位姿，不是文件里存的值 | `src/execution/schemes/cartesian.rs:37` → `calc_cartesian_for_jaka(&traj_joints[idx])` | 说明"文件口径"与"下发口径"同源，A 逆变换后写回法兰即可，执行端零改动 |
 | 3 | 控制器侧位姿（`get_tcp_pos` / `get_actual_tcp_pos` / 状态推送 `actual_position`）按协议是**当前工具坐标系（`tool_id`，默认 0 = 法兰盘中心）**下的末端位姿；`current_tool_id` 已在状态结构里 | `JAKA协议_文本提取.txt:1683`（7.22 说明）、`:547`（`actual_position` = TCP 实际位置）、`libjaka-rs-main/src/robot.rs:966-984`（`flange.meas.pose` 来自 `actual_position`）、`libjaka-rs-main/src/types/robot_state.rs:88` | 现在 `tool_id=0`，两套来源重合；**一旦有人把 `tool_id` 改成非 0，`state.flange.meas.pose` 就悄悄变成工具位姿，而程序的 FK 还是法兰 → 隐性基准分裂**（见 §6.1） |
 | 4 | 控制器**原生支持工具坐标系**：`set_tool_id` / `get_curr_tool_id` / `set_tool_offsets` / `get_tool_offsets`（ID 0~15，`tool_id=0` 即法兰盘中心）；但协议里**没有任何 RTCP 选项** | `JAKA协议_文本提取.txt:1528~1590`（§7.13~7.16） | C 路线（控制器设工具）成本极低；D 路线（RTCP）在本机型上不成立 |
@@ -264,7 +264,7 @@
 
 ---
 
-## 9. R8-03 实施记录（2026-11-04）：方案 A + G 已落地
+## 9. 落地结果：方案 A + G
 
 > 本节是"实施说明书"：以后要改工具相关代码，先看这里。
 > 编号：`R8-03`；详细改动清单在 **附录 Z §2** 的 `R8-03` 行（那边只记账，这里讲设计）。
@@ -350,7 +350,7 @@ my_arm_app/src/tool/
 ```
 
 - 保存的 `pose_mm_deg` 仍是**法兰位姿**，执行端（方案 1~5、伺服、记录）**零改动**；
-- `tool = 0` 时两处变换都是恒等，数值与改造前一致（回归锚点）；
+- `tool = 0` 时两处变换都是恒等，数值与不含工具变换一致（回归锚点）；
 - 只改了 `free_pose`；`pos` / `rot` / `vector_field` 仍是法兰空间（它们本来就是法兰自检模式）。
 
 ### 9.6 配置与文件
@@ -382,7 +382,7 @@ my_arm_app/src/tool/
 4. **工具参与 IK / 奇异 / 碰撞**（方案 B）**未做**；`trajectory_lib` 的 `PoseAnchor` 仍是工具位姿锚点，
    IK 仍在法兰链路里做——这是方案 A 的边界，需要时再上 B。
 
-## 9.9 R8-04 补充：工具编号贯穿"规划 → 执行 → 分析"
+## 9.9 工具编号贯穿"规划 → 执行 → 分析"
 
 用户要求：轨迹文件带工具编号，依次传递；执行端/分析端读不到默认 0。落地如下。
 
@@ -404,15 +404,15 @@ my_arm_app/src/tool/
 
 要点：
 - **分析端不再读 `config.tool.active_id`**——以输入文件为准，避免"用 A 工具跑、用 B 工具分析"的隐性错配；
-- 旧文件没有该字段 → 0，行为与改造前一致（工具空间=法兰空间）；
+- 缺该字段 → 0，行为与不含工具变换一致（工具空间=法兰空间）；
 - 文件里出现当前程序不认识的新编号 → 告警 + 按 0，不让一次分析直接失败。
 
-## 9.10 R8-04 补充：关节空间规划（`joint`）也带工具
+## 9.10 关节空间规划（`joint`）也带工具
 
 `joint` 模式是纯关节插补（起点关节角 + 增量），没有笛卡尔轨迹可言，所以工具只影响两处：
 
 1. **抽稀弦高判据**：`dynamic_safe_rdp_cartesian` 的判据点改为工具 TCP（`chord_point`），
-   与 `free_pose` 完全同一套；工具 0 时就是法兰点（与改造前一致）。
+   与 `free_pose` 完全同一套；工具 0 时就是法兰点（与不含工具变换一致）。
 2. **轨迹文件 `tool_id`**：让分析端知道这条关节轨迹对应的工具，从而能出工具空间指标。
 
 与工具无关、也不改动的部分：关节步长保护（`rdp_safe_max_delta`）、限位/奇异检查、
@@ -468,9 +468,9 @@ my_arm_app/src/tool/
 
 | 层 | 代码位置 | 干什么 | 目的 | 缺了会怎样 |
 |---|---|---|---|---|
-| 1 工具空间位置弧长 | `src/planning/generate.rs:14` → `src/planning/resample.rs:17` | 方程等参采 `samples×8` 个稠密位姿 → 按位置累积弧长等距抽 `samples+1` 个（位置线性 + 姿态 slerp）→ 逆变换回法兰 → IK | 设计位姿的采样从"方程参数均匀"变成"几何均匀"；与方程参数化解耦；`poses` 兼作偏差评估基准 | 长段稀/短段密（折线 `t` 均分各段）；纯转手腕整段丢动作；IK 折线的几何上限下降。**精度问题** |
-| 2 关节空间 6 维弧长 | `src/planning/resample.rs:100`，调用点 `src/planning/interactive.rs:550` | IK 后按 `√ΣΔqⱼ²` 累积弧长等距重分布到同点数（相邻点线性插值，点数不变） | 每帧关节步长均匀；服务方案 2（每 key 停机）与方案 3 的平稳；让 `check_step_velocity`、RDP 的 `rdp_safe_max_delta` 有稳定判据 | 几何不变；关节步长忽大忽小 → `check_step_velocity` 更易超限、RDP 关节步长保护被触发降 ε、keys 变多；方案 2 节拍不均。**平稳性/可判性问题** |
-| 3 时间律 | `src/planning/resample.rs:158`，由 `src/planning/interactive.rs:903` 的 `finalize` 调用 | 累积关节弧长 → `joint_s_curve` 规划"0→总弧长"的时长（限位×`scale`，jerk 取 `planning.joint_jerk_bound`，默认 250）→ 按 `dt=8ms` 取时刻 → 弧长反查插值 → 步长预算闭环（≤3 次拉长重来） | 起停平滑的 8ms 伺服流；`points[].t` 与 `planned_duration`；与执行端同一套 `scale`/`step_budget` | `points` 没有时间轴 → 方案 3 不可用；起停冲击、速度不受 `scale` 约束；无预算闭环会被 `check_step_budget`/`check_step_velocity` 拒绝写出；时长无法统计。**可用性问题** |
+| 1 工具空间位置弧长 | `src/planning/generate.rs:30` → `src/planning/resample.rs:56` | 方程等参采 `samples×8` 个稠密位姿 → 按位置累积弧长等距抽 `samples+1` 个（位置线性 + 姿态 slerp）→ 逆变换回法兰 → IK | 设计位姿的采样从"方程参数均匀"变成"几何均匀"；与方程参数化解耦；`poses` 兼作偏差评估基准 | 长段稀/短段密（折线 `t` 均分各段）；纯转手腕整段丢动作；IK 折线的几何上限下降。**精度问题** |
+| 2 关节空间 6 维弧长 | `arc_resample`（`src/planning/resample.rs:142`），调用点 `src/planning/interactive.rs:593` | IK 后按 `√ΣΔqⱼ²` 累积弧长等距重分布到同点数（相邻点线性插值，点数不变） | 每帧关节步长均匀；服务方案 2（每 key 停机）与方案 3 的平稳；让 `check_step_velocity`、RDP 的 `rdp_safe_max_delta` 有稳定判据 | 几何不变；关节步长忽大忽小 → `check_step_velocity` 更易超限、RDP 关节步长保护被触发降 ε、keys 变多；方案 2 节拍不均。**平稳性/可判性问题** |
+| 3 时间律 | `global_velocity_smooth_resample`（`src/planning/resample.rs:237`），由 `src/planning/interactive.rs:974` 的 `finalize` 调用 | 累积关节弧长 → `joint_s_curve` 规划"0→总弧长"的时长（限位×`scale`，jerk 取 `planning.joint_jerk_bound`，默认 250）→ 按 `dt=8ms` 取时刻 → 弧长反查插值 → 步长预算闭环（≤3 次拉长重来） | 起停平滑的 8ms 伺服流；`points[].t` 与 `planned_duration`；与执行端同一套 `scale`/`step_budget` | `points` 没有时间轴 → 方案 3 不可用；起停冲击、速度不受 `scale` 约束；无预算闭环会被 `check_step_budget`/`check_step_velocity` 拒绝写出；时长无法统计。**可用性问题** |
 
 一句话：**层 1 决定轨迹形状与几何精度，层 2 决定关节是否均匀好走，层 3 决定能不能按 8ms 下发、节拍多长。**
 
@@ -484,7 +484,7 @@ my_arm_app/src/tool/
 
 - 输入是**原始 IK 点 `raw`，不是抽稀后的 `keys`**——用 keys 会让方案 3 的伺服流沿"关键点折线"走，抽稀越狠路径越曲。
 - 3 次拉长仍超预算时只打印警告并返回最后一次结果；随后 `finalize` 里的 `check_step_budget`
-  （`src/planning/traj_file.rs:70`，超预算 ×1.05 即 bail）与 `check_step_velocity`
+  （`check_step_budget`（`src/planning/traj_file.rs:71`，超预算 ×1.05 即 bail））与 `check_step_velocity`
   （`src/planning/limits.rs:213`，比值 >1 即 bail）会拒绝写出——不会带病下发。
 - `skip_resample = true` 是"自己已经定了时间律"的段专用（工序进给段），不是遗漏。
 
@@ -566,7 +566,7 @@ rot_s[i] = rot_s[i-1] + delta.angle() // angle() ∈ [0, π]
    IK 折线上，而 IK 折线只在层 1 的 `samples+1` 个设计位姿处有"钉点"。层 1 稀疏的地方，后续任何一步
    都无法恢复那里的几何——层 2 只重撒点、不画线，层 3 更不画线。
 2. **等参稠密替代不了，因为问题是"分配不公平"而不是"点不够"。** 折线方程的 `t` 是均分给每段的、
-   不按段长（`src/planning/trajectory_lib.rs:286` 自述"弧长均距由后续 `resample_poses_by_arc` 负责"）。
+   不按段长（`src/planning/trajectory_lib.rs:641` 自述"弧长均距由后续 `resample_poses_by_arc` 负责"）。
    8 倍稠密只把不均匀缩小 8 倍，长段点距仍是短段的 8 倍；层 1 是按实际走过的距离，把点从短段挪给长段。
 3. **成本账相反。** 层 1 的 `resample_poses_by_arc` 是 O(N) 几何计算；替代方案是 IK ×8
    （`planning.free_pose_samples = 200` → 1601 次 Bullet 迭代 + 3 次 6×6 数值雅可比精修），且 `arc_resample`

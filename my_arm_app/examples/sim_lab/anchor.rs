@@ -233,8 +233,6 @@ pub fn anchor(out: &Path) -> Result<String> {
     // 重叠孔视位（与板同视野）
     let va = View { tilt: 0.0, off_px: 0.0, dist: 272.0 };
     let tca = va.tc_true(intr_true.fx);
-    let t_b_f_a = t_b_p_true * tca.inverse() * t_f_c.inverse();
-    let t_b_c_a_fk = t_b_f_a * t_f_c_meas;
     let (tca_est, _) = solve_board(&tca, &intr_true, &intr_meas, 33)?;
     let t_b_c_a_anchor = t_b_p_true * tca_est.inverse();
 

@@ -68,6 +68,63 @@ pub fn resolve_input(
     Ok(Path::new(dir).join(name).to_string_lossy().to_string())
 }
 
+/// 数据仓库根目录（`Data_Warehouse`，见 `HANDOFF` §2）。
+///
+/// 按顺序认：
+/// 1. 环境变量 `MY_ARM_APP_DATA_WAREHOUSE`（要指到 `Data_Warehouse` 本身）；
+/// 2. `<cwd>/Data_Warehouse`；
+/// 3. `<cwd>/../Data_Warehouse`；
+/// 4. `<cwd>/../../Data_Warehouse` —— 生产 exe 的 cwd 是 `robot_control/my_arm_app`，工作区根是上两级。
+pub fn data_warehouse_root() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("MY_ARM_APP_DATA_WAREHOUSE") {
+        let p = PathBuf::from(p);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let cwd = std::env::current_dir().ok()?;
+    for rel in ["Data_Warehouse", "../Data_Warehouse", "../../Data_Warehouse"] {
+        let p = cwd.join(rel);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 数据仓库里**最新的一个数据目录**（两级：`<根>/<类别>/<批次>`）。
+///
+/// 只认带 `meta.json` 的批次目录（实机/仿真的 `mv_raw_*`、`mv_sim_*` 都有），
+/// 按 `meta.json` 的修改时间排序——目录自身的 mtime 在 Windows 上只在增删条目时变，
+/// 批次里的帧晚写进来不会更新它，用 `meta.json` 才反映"最后写完的那批"。
+pub fn latest_data_dir() -> Option<PathBuf> {
+    let root = data_warehouse_root()?;
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for kind in std::fs::read_dir(&root).ok()?.flatten() {
+        let kind_path = kind.path();
+        if !kind_path.is_dir() {
+            continue;
+        }
+        for batch in std::fs::read_dir(&kind_path).ok()?.flatten() {
+            let batch_path = batch.path();
+            if !batch_path.is_dir() {
+                continue;
+            }
+            let meta = batch_path.join("meta.json");
+            if !meta.is_file() {
+                continue;
+            }
+            let t = std::fs::metadata(&meta)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if newest.as_ref().map(|(cur, _)| t > *cur).unwrap_or(true) {
+                newest = Some((t, batch_path));
+            }
+        }
+    }
+    newest.map(|(_, p)| p)
+}
+
 /// "回车用默认值、否则用输入值"的统一问法（菜单里到处用）。
 ///
 /// `default` 为空表示"没有默认值"（由调用方在 `prompt` 里自己说清回车含义，比如
@@ -84,5 +141,39 @@ pub fn ask_file(prompt: &str, default: &str) -> String {
         default.to_string()
     } else {
         t.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 数据仓库根与"最新批次"必须能从生产 cwd（`my_arm_app`）解析出来，
+    /// 且批次一定是两级的 `<根>/<类别>/<批次>`、带 `meta.json`。
+    ///
+    /// 没有 `Data_Warehouse` 的环境（别的机器 / CI）**跳过而不失败**：这条守的是
+    /// "离线默认目录不写死"，不是"仓库一定存在"。
+    #[test]
+    fn latest_data_dir_resolves_from_project_root() {
+        let Some(root) = data_warehouse_root() else {
+            eprintln!("跳过：cwd 附近没有 Data_Warehouse");
+            return;
+        };
+        let Some(latest) = latest_data_dir() else {
+            eprintln!("跳过：{} 下没有带 meta.json 的批次", root.display());
+            return;
+        };
+        assert!(
+            latest.join("meta.json").is_file(),
+            "最新批次必须带 meta.json：{}",
+            latest.display()
+        );
+        let kind_dir = latest.parent().expect("批次一定有父目录");
+        assert_eq!(
+            kind_dir.parent(),
+            Some(root.as_path()),
+            "批次必须是 `<根>/<类别>/<批次>` 两级：{}",
+            latest.display()
+        );
     }
 }

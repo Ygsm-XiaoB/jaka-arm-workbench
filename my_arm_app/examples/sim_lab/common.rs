@@ -123,8 +123,6 @@ struct Px {
 pub struct Region {
     pub count: usize,
     pub depth_med: f64,
-    pub depth_min: f64,
-    pub depth_max: f64,
     pub gray_med: f64,
     pub gray_max: f64,
     pub gray_mean: f64,
@@ -140,8 +138,6 @@ impl Region {
             return Self {
                 count: 0,
                 depth_med: f64::NAN,
-                depth_min: f64::NAN,
-                depth_max: f64::NAN,
                 gray_med: f64::NAN,
                 gray_max: f64::NAN,
                 gray_mean: f64::NAN,
@@ -171,8 +167,6 @@ impl Region {
         Self {
             count: px.len(),
             depth_med: quantile(&ds, 0.50),
-            depth_min: ds[0],
-            depth_max: *ds.last().unwrap(),
             gray_med: quantile(&gs, 0.50),
             gray_max: gmax,
             gray_mean: gs.iter().sum::<f64>() / gs.len() as f64,

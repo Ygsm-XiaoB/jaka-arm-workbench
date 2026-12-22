@@ -47,6 +47,9 @@ fn run_main() -> anyhow::Result<u8> {
         my_arm_app::planning::op::run_op(&cfg)?;
         return Ok(0);
     }
-    my_arm_app::app::run()?;
+    // 过程快照是异步线程落盘的：退出前等队列写完，否则最后几个阶段文件会丢在队列里
+    let done = my_arm_app::app::run();
+    my_arm_app::trace::flush();
+    done?;
     Ok(my_arm_app::app::suggested_exit_code())
 }

@@ -12,6 +12,9 @@
 //! 还必须注入 `MY_ARM_APP_RUN_DIR`：过程数据与日志要落在同一个会话目录里
 //! （附录 N §4.2）。后端不认这个变量时（旧 exe）只是少建一层目录，不影响运行。
 //!
+//! 另外注入 `MY_ARM_APP_RUN_DIR_PTR`（指向 `logs/.run_dir_ptr`）：里面写当前会话目录。
+//! 「新建目录」改写这个文件就能让**正在跑的后端**换目录——环境变量在子进程里改不动。
+//!
 //! # 三条纪律
 //!
 //! 1. **日志只读不阻塞**：读线程把字节流切成行，经 channel 交给 UI；UI 侧限长 4000 行。
@@ -68,6 +71,8 @@ pub struct Backend {
     pub exe: PathBuf,
     pub cwd: PathBuf,
     pub run_dir: PathBuf,
+    /// 会话目录指针文件（`<cwd>/logs/.run_dir_ptr`）：后端每次采集前重读，用来热切换目录。
+    pub run_dir_ptr: PathBuf,
     /// 合并日志的路径：`<run>/log_<YYYYMMDD_HHMMSS>.log`（命名沿用 `run_arm_app_logged.py`）。
     /// 后端输出、输入回显、仿真子进程输出都写这一份，按到达时刻（时间戳）顺序追加。
     pub log_path: PathBuf,
@@ -92,6 +97,7 @@ impl Backend {
         let (tx, rx) = channel();
         let exe = default_exe();
         let cwd = default_cwd(&exe);
+        let run_dir_ptr = cwd.join("logs").join(".run_dir_ptr");
         Self {
             child: None,
             stdin: None,
@@ -107,6 +113,7 @@ impl Backend {
             exe,
             cwd,
             run_dir: PathBuf::new(),
+            run_dir_ptr,
             log_path: PathBuf::new(),
             auto_scroll: true,
             last_check: Instant::now(),
@@ -129,7 +136,12 @@ impl Backend {
             self.push_line(msg.clone());
             anyhow::bail!("{msg}");
         }
-        self.run_dir = make_run_dir(&self.cwd, &self.exe)?;
+        self.run_dir = make_run_dir(&self.cwd, &self.exe, "前端启动的会话目录（附录 N §4.2）")?;
+        // 指针文件先写成启动时的会话目录：后端每次采集前读它
+        if let Some(parent) = self.run_dir_ptr.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&self.run_dir_ptr, self.run_dir.display().to_string());
 
         let mut cmd = Command::new(&self.exe);
         cmd.current_dir(&self.cwd)
@@ -137,7 +149,8 @@ impl Backend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("MY_ARM_APP_INTERACTIVE", "1")
-            .env("MY_ARM_APP_RUN_DIR", &self.run_dir);
+            .env("MY_ARM_APP_RUN_DIR", &self.run_dir)
+            .env("MY_ARM_APP_RUN_DIR_PTR", &self.run_dir_ptr);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -214,6 +227,38 @@ impl Backend {
         self.running = false;
         self.menu = None;
         self.pending_menu = None;
+    }
+
+    /// 「新建目录」：在同一个后端进程里另起一个会话目录，此后的过程数据与日志都落进去。
+    ///
+    /// 做法是改写 `MY_ARM_APP_RUN_DIR_PTR` 指向的文本文件——后端的 `trace::begin` 每次采集前
+    /// 重读它，所以不用重启后端（环境变量在子进程里改不动）。前端自己的合并日志也换到新目录。
+    pub fn new_session(&mut self) -> anyhow::Result<PathBuf> {
+        if !self.running {
+            anyhow::bail!("后端未运行：新建目录只对正在跑的后端生效");
+        }
+        let dir = make_run_dir(
+            &self.cwd,
+            &self.exe,
+            "前端「新建目录」创建的会话目录：此后的过程数据与日志写入这里",
+        )?;
+        if let Err(e) = std::fs::write(&self.run_dir_ptr, dir.display().to_string()) {
+            anyhow::bail!("写会话目录指针失败（{}）：{e}", self.run_dir_ptr.display());
+        }
+        self.run_dir = dir.clone();
+        // 合并日志换新文件：每个会话目录里各有一份，回看时不会两份日志交错
+        let tsname = crate::public::utils::now_stamp();
+        self.log_path = dir.join(format!("log_{tsname}.log"));
+        self.raw_log = None;
+        self.ui_log = std::fs::File::create(&self.log_path).ok();
+        if let Some(f) = self.ui_log.as_mut() {
+            let ts = log_stamp();
+            let _ = writeln!(f, "[{ts}] # 新建会话目录（此后的数据与日志写入这里）");
+            let _ = writeln!(f, "[{ts}] # cwd={}", self.cwd.display());
+            let _ = f.flush();
+        }
+        self.push_line_impl(format!("[前端] 已新建会话目录 {}", dir.display()), false);
+        Ok(dir)
     }
 
     /// 向后端 stdin 写一行。返回是否写成功。
@@ -485,16 +530,25 @@ impl Default for Backend {
 }
 
 /// 会话目录：`<cwd>/logs/run_<YYYYMMDD_HHMMSS>/`（附录 N §4.2）。
-fn make_run_dir(cwd: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
+///
+/// 同一秒内连点两次「新建目录」会撞名：撞了就顺延 `_2`、`_3`，保证两次会话的图不会混。
+/// `note` 写进 `session.json`，用来区分"启动时建的"与"「新建目录」建的"。
+fn make_run_dir(cwd: &Path, exe: &Path, note: &str) -> anyhow::Result<PathBuf> {
     let logs = cwd.join("logs");
     std::fs::create_dir_all(&logs)?;
-    let dir = logs.join(format!("run_{}", now_stamp()));
+    let stamp = now_stamp();
+    let mut dir = logs.join(format!("run_{stamp}"));
+    let mut k = 2;
+    while dir.exists() {
+        dir = logs.join(format!("run_{stamp}_{k}"));
+        k += 1;
+    }
     std::fs::create_dir_all(&dir)?;
     let meta = serde_json::json!({
         "started": now_stamp(),
         "exe": exe.display().to_string(),
         "cwd": cwd.display().to_string(),
-        "note": "前端启动的会话目录（附录 N §4.2）",
+        "note": note,
     });
     let _ = std::fs::write(
         dir.join("session.json"),

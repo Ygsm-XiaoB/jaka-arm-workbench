@@ -26,7 +26,7 @@
 //! 若残差随图像半径单调增长，说明检测层产生了"径向型形变"。
 
 use crate::common::*;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use my_arm_app::config;
 use my_arm_app::vision::detect::{self, BoardPoint};
 use my_arm_app::vision::{pnp, Frame, Iso};

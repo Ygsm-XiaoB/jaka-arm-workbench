@@ -9,6 +9,15 @@ use std::time::Instant;
 
 use eframe::egui;
 
+/// 顶部工具栏能发出的动作：本模块只读文件、不碰后端，动作交回 `mod.rs` 执行。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// 什么都不做
+    None,
+    /// 「新建目录」：让正在跑的后端另起一个会话目录
+    NewSession,
+}
+
 pub struct TraceView {
     run_dir: PathBuf,
     /// 后端最近一次的运行目录（变了就自动跟随到这个会话）
@@ -57,6 +66,9 @@ pub struct TraceView {
     /// 对比阶段的点云（点云视图下浅绿色叠加）与其来源名
     cloud2: Option<Vec<[f64; 3]>>,
     cloud2_from: Option<String>,
+    /// 当前 trace 目录的文件指纹（文件数, 最新 mtime 纳秒）：采集是异步落盘的，
+    /// 目录先出现、阶段文件随后才写完，光看"目录集合变没变"会把界面停在半截的阶段列表上
+    fingerprint: (usize, u128),
 }
 
 struct Stage {
@@ -105,11 +117,19 @@ impl TraceView {
             cloud_from: None,
             cloud2: None,
             cloud2_from: None,
+            fingerprint: (0, 0),
         }
     }
 
-    /// 每 2 秒或会话目录变化时重扫 `trace_*`。
-    fn rescan(&mut self, run_dir: &Path) {
+    /// 重扫 `trace_*`：目录集合变了、或当前目录的文件指纹变了，就重建阶段列表并返回 `true`。
+    ///
+    /// **为什么要看文件指纹**：后端落盘是异步线程，`trace::begin` 先建目录 + 写 `meta.json`，
+    /// 各阶段文件随后陆续出现。前端如果在"目录刚建好"那一刻扫到它，只看到零星几个阶段；
+    /// 之后目录集合不再变化，光凭"集合没变"就再也不重扫——界面就永远停在半截的图上
+    /// （新建目录后立刻采集时必现）。所以这里按（文件数, 最新 mtime）判断内容是否长齐。
+    ///
+    /// `force` = 用户点了「刷新」，无视指纹强制重扫。
+    fn rescan(&mut self, run_dir: &Path, force: bool) -> bool {
         self.scan_at = Instant::now();
         self.run_dir = run_dir.to_path_buf();
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(run_dir)
@@ -131,11 +151,23 @@ impl TraceView {
         if changed {
             self.dirs = dirs;
             self.dir_idx = 0;
-            self.load_dir();
         }
+        let fp = self
+            .dirs
+            .get(self.dir_idx)
+            .map(|p| dir_fingerprint(p))
+            .unwrap_or((0, 0));
+        if force || changed || fp != self.fingerprint {
+            self.fingerprint = fp;
+            self.load_dir();
+            return true;
+        }
+        false
     }
 
     fn load_dir(&mut self) {
+        // 重扫（同一目录文件继续写入）时保住用户正在看的阶段：按阶段名找回位置
+        let keep = self.stages.get(self.stage_idx).map(|s| s.name.clone());
         self.stages.clear();
         self.stage_idx = 0;
         self.texture = None;
@@ -186,6 +218,11 @@ impl TraceView {
             }
         }
         self.stages = map.into_values().collect();
+        if let Some(name) = keep {
+            if let Some(i) = self.stages.iter().position(|s| s.name == name) {
+                self.stage_idx = i;
+            }
+        }
     }
 
     /// 取某阶段的点云：只用该阶段自己的 `.bin`（没有就 None，不回退到其它阶段）。
@@ -573,13 +610,25 @@ impl TraceView {
     /// 在页签 A 的右栏里画：会话目录下拉（可离线选）+ trace 目录 + 阶段列表 + 选中阶段的图与统计。
     ///
     /// `run_dir`：后端在跑时的会话目录（可为空——离线时不必启动后端）；
-    /// `base`：项目根，扫 `base/logs/run_*` 供离线选择。
-    pub fn ui(&mut self, ui: &mut egui::Ui, run_dir: &Path, base: &Path) {
+    /// `base`：项目根，扫 `base/logs/run_*` 供离线选择；
+    /// `running`：后端是否在跑（「新建目录」只在运行时有意义）。
+    ///
+    /// 返回顶部工具栏请求的动作，由 `mod.rs` 执行（本模块不碰后端）。
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        run_dir: &Path,
+        base: &Path,
+        running: bool,
+    ) -> Action {
         // 分块见下方各 `fn`：顶部工具栏 / trace 目录 / 连播推进 / 渲染设置 / 主体（阶段树 · 详情）
-        self.top_toolbar(ui, run_dir, base);
+        let act = self.top_toolbar(ui, run_dir, base, running);
         let cur_dir = self.run_dir.clone();
-        if self.scan_at.elapsed() >= std::time::Duration::from_secs(2) {
-            self.rescan(&cur_dir);
+        if self.scan_at.elapsed() >= std::time::Duration::from_secs(2)
+            && self.rescan(&cur_dir, false)
+        {
+            // 阶段列表重建了：详情栏的图/点云/统计要跟着重新读（否则停在上一次的内容）
+            self.load_stage(ui.ctx());
         }
         if self.dirs.is_empty() {
             ui.heading("过程点云（期 2）");
@@ -589,17 +638,25 @@ impl TraceView {
             ));
             ui.label("把 config.json 的 `ui.trace_enable` 设为 true，再跑一次 `3.2 建面`，18 阶段快照就会落在这里。");
             ui.label("（关着时生产行为逐字不变；打开后 trace 文件在 trace_* 目录里。）");
-            return;
+            return act;
         }
         self.dir_toolbar(ui);
         self.autoplay_step(ui.ctx());
         self.render_bar(ui);
         self.body(ui);
+        act
     }
 
-    /// 顶部工具栏：会话目录下拉（离线扫 `<base>/logs/run_*`，后端在跑时并入它的 run_dir 并自动跟随）、
-    /// 刷新、导出当前视图，以及右侧的阶段计数/连播/阶段滑条；导出结果提示写在这行下面。
-    fn top_toolbar(&mut self, ui: &mut egui::Ui, run_dir: &Path, base: &Path) {
+    /// 顶部工具栏：「新建目录」+ 会话目录下拉（离线扫 `<base>/logs/run_*`，后端在跑时并入它的
+    /// run_dir 并自动跟随）、刷新、导出当前视图，以及右侧的阶段计数/连播/阶段滑条；
+    /// 导出结果提示写在这行下面。
+    fn top_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        run_dir: &Path,
+        base: &Path,
+        running: bool,
+    ) -> Action {
         // 会话目录：离线扫描 `<base>/logs/run_*`（最新在前），后端在跑时并入它的 run_dir 并自动跟随
         let mut sessions: Vec<PathBuf> = std::fs::read_dir(base.join("logs"))
             .map(|rd| {
@@ -632,7 +689,19 @@ impl TraceView {
                 self.scan_at = Instant::now() - std::time::Duration::from_secs(10);
             }
         }
+        let mut act = Action::None;
         ui.horizontal(|ui| {
+            // 「新建目录」紧挨在会话目录文字前：后端运行时可点，新目录立即成为当前会话
+            let btn = ui
+                .add_enabled(running, egui::Button::new("新建目录"))
+                .on_hover_text(
+                    "让正在跑的后端新建一个会话目录（logs/run_*）：此后的过程图与日志都写进\
+                     新目录，同一后端进程多次采集不会混在一起。\n\
+                     下一次采集开始时生效：采集进行中不要点（会把一次采集切成两个目录）",
+                );
+            if btn.clicked() {
+                act = Action::NewSession;
+            }
             ui.label("会话目录");
             let names: Vec<String> = sessions
                 .iter()
@@ -691,6 +760,7 @@ impl TraceView {
         if let Some(m) = self.export_msg.clone() {
             ui.weak(m);
         }
+        act
     }
 
     /// trace 目录下拉（同一会话下的各视位/阶段目录）与重扫。
@@ -718,10 +788,17 @@ impl TraceView {
             if new_idx != self.dir_idx {
                 self.dir_idx = new_idx;
                 self.load_dir();
+                self.load_stage(ui.ctx());
             }
-            if ui.button("刷新").clicked() {
+            if ui
+                .button("刷新")
+                .on_hover_text("重扫会话目录、trace 目录与阶段文件（后端还在写时也强制刷新）")
+                .clicked()
+            {
                 let cur = self.run_dir.clone();
-                self.rescan(&cur);
+                if self.rescan(&cur, true) {
+                    self.load_stage(ui.ctx());
+                }
             }
         });
         ui.separator();
@@ -1919,6 +1996,33 @@ fn render_cloud_view_png(
     Ok((w, h, rgba))
 }
 
+/// trace 目录的文件指纹：`(文件数, 最新 mtime 纳秒)`。
+///
+/// 用来回答"这个目录里的阶段文件还在长吗"。后端一个阶段会写 2~3 个文件，
+/// 采集期间每 2 秒重扫一次就能把新出现的阶段补进列表。
+fn dir_fingerprint(dir: &Path) -> (usize, u128) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut n = 0usize;
+    let mut newest = 0u128;
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        n += 1;
+        if let Ok(md) = e.metadata() {
+            if let Ok(t) = md.modified() {
+                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                    newest = newest.max(d.as_nanos());
+                }
+            }
+        }
+    }
+    (n, newest)
+}
+
 fn load_cloud_xyz(path: &Path) -> anyhow::Result<Vec<[f64; 3]>> {
     let b = std::fs::read(path)?;
     let mut out = Vec::with_capacity(b.len() / 12);
@@ -1957,7 +2061,7 @@ mod tests {
         let mut v = TraceView::new();
         let dir = std::env::temp_dir().join(format!("tv_empty_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        v.rescan(&dir);
+        v.rescan(&dir, false);
         assert!(v.dirs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1970,12 +2074,43 @@ mod tests {
         for f in ["step_01_raw.png", "step_01_raw.json", "step_02_seg.png"] {
             std::fs::write(dir.join("trace_1_32single").join(f), b"x").unwrap();
         }
-        v.rescan(&dir);
+        v.rescan(&dir, false);
         assert_eq!(v.dirs.len(), 1);
         assert_eq!(v.stages.len(), 2);
         assert_eq!(v.stages[0].name, "step_01_raw");
         assert!(v.stages[0].png.is_some() && v.stages[0].json.is_some());
         assert_eq!(v.stages[1].name, "step_02_seg");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 后端异步落盘：目录先出现、阶段文件随后陆续写进来。
+    ///
+    /// 这条守的是"新建目录后立刻采集，界面只显示半截阶段图"那个 bug——
+    /// 目录集合没变、但文件变多时必须重扫，且没变化时不该每 2 秒白重扫一次。
+    #[test]
+    fn rescan_picks_up_files_written_later() {
+        let base = std::env::temp_dir().join(format!(
+            "tv_late_{}_{}",
+            std::process::id(),
+            crate::public::utils::now_stamp()
+        ));
+        let trace = base.join("trace_视位1_单视位离线_初始");
+        std::fs::create_dir_all(&trace).unwrap();
+        std::fs::write(trace.join("meta.json"), b"{}").unwrap();
+        let mut v = TraceView::new();
+        assert!(v.rescan(&base, false), "第一次扫到新目录要重扫");
+        assert_eq!(v.stages.len(), 0, "只有 meta.json 时还没有阶段");
+
+        std::fs::write(trace.join("step_01_raw_原始帧.json"), b"{}").unwrap();
+        assert!(
+            v.rescan(&base, false),
+            "目录集合没变、但文件变多了，也必须重扫"
+        );
+        assert_eq!(v.stages.len(), 1);
+        assert_eq!(v.stages[0].name, "step_01_raw_原始帧");
+
+        assert!(!v.rescan(&base, false), "内容没变时不该反复重扫");
+        assert!(v.rescan(&base, true), "「刷新」要强制重扫");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -256,7 +256,6 @@ fn predict(hist: &[(f64, f64)], t_now: f64, pred: Predictor, back_s: f64) -> f64
             for i in 0..4 {
                 a[i][i] += 1e-9;
             }
-            let mut x = [0.0f64; 4];
             let mut ok = true;
             for col in 0..4 {
                 let mut piv = col;
@@ -289,7 +288,7 @@ fn predict(hist: &[(f64, f64)], t_now: f64, pred: Predictor, back_s: f64) -> f64
             if !ok {
                 return hist[n - 1].1;
             }
-            x = b;
+            let x = b;
             let tau = -back_s; // 评估点回退到窗口内
             x[0] + x[1] * tau + x[2] * tau * tau + x[3] * tau * tau * tau
         }
@@ -313,7 +312,6 @@ pub fn latency(_out: &Path) -> Result<String> {
                     let mut hist: Vec<(f64, f64)> = Vec::new();
                     let mut last_obs_t = -1e9;
                     let mut errs: Vec<f64> = Vec::new();
-                    let dt = DT;
                     let n = (6.0 / DT) as usize;
                     // 让评估点回退一个采样周期（与项目 fit_delay_frames 同量级）
                     let back = 2.0 / fps;
@@ -429,4 +427,3 @@ pub fn latency(_out: &Path) -> Result<String> {
     o.push_str("但胜在无模型（不需要知道目标的动力学）。\n");
     Ok(o)
 }
-

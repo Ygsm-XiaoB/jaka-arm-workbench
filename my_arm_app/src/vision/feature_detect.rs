@@ -115,6 +115,11 @@ pub struct KindCfg {
     pub min_area_px: usize,
     /// 最大面积（像素）
     pub max_area_px: usize,
+    /// 圆孔判据的圆度下限 `4πA/P²`（1.0 = 完美圆）；取自 `vision.hole.min_roundness`。
+    ///
+    /// 0.82 是现场调出来的值（低于它会把六边形/椭圆的标记也算成孔），改它要连带看
+    /// `vision.hole` 的其余门槛——孔是"最严判据"，被误判成孔就不会再落到别的类型上。
+    pub min_roundness: f64,
     /// 最小质量分（轮廓圆度 × 填充率的几何平均）
     pub min_quality: f64,
 }
@@ -125,6 +130,7 @@ impl Default for KindCfg {
             threshold: 0,
             min_area_px: 40,
             max_area_px: 400_000,
+            min_roundness: 0.82,
             min_quality: 0.15,
         }
     }
@@ -217,7 +223,7 @@ pub fn detect(
         // 主轴：二阶中心矩的取向（atan2(2μ11, μ20−μ02)/2）
         let axis = 0.5 * (2.0 * b.mu11).atan2(b.mu20 - b.mu02);
 
-        let Some(kind) = classify(roundness, fill, aspect, &want) else { continue };
+        let Some(kind) = classify(roundness, fill, aspect, cfg.min_roundness, &want) else { continue };
         out.push(FeatureObs {
             kind: kind.token().to_string(),
             u_px,
@@ -240,10 +246,19 @@ pub fn detect(
 }
 
 /// 按矩特征归类；`want` 里没有的类型不返回。
-fn classify(roundness: f64, fill: f64, aspect: f64, want: &[FeatureKind]) -> Option<FeatureKind> {
+///
+/// `min_roundness` 只作用于圆孔（`roundness > 0.82` 那一档）：它是"最严判据"，
+/// 低于它的椭圆会被后面的矩形/六边形档接走，所以这个门槛放宽的代价是**别的类型变少**。
+fn classify(
+    roundness: f64,
+    fill: f64,
+    aspect: f64,
+    min_roundness: f64,
+    want: &[FeatureKind],
+) -> Option<FeatureKind> {
     let has = |k: FeatureKind| want.contains(&k);
     // 圆：最严的判据放最前，免得被后面的宽判据抢走
-    if has(FeatureKind::Hole) && roundness > 0.82 && aspect < 1.25 {
+    if has(FeatureKind::Hole) && roundness > min_roundness && aspect < 1.25 {
         return Some(FeatureKind::Hole);
     }
     if has(FeatureKind::Slot) && aspect > 2.0 && fill > 0.75 {

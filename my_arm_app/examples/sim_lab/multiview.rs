@@ -321,6 +321,7 @@ enum HardGate {
     SigmaQuantile { keep: f64, lo: f64, hi: f64 },
     /// 自适应局部门：先按全局分位门保覆盖率，再按 16×16 图像块统计该视位 σ̂ 的中位与 MAD，
     /// 剔除"相对本块异常高"（σ̂ > 块中位 + 3·1.4826·块MAD + 1mm）的像素。
+    #[allow(dead_code)] // 门限逻辑已在 `sigma_gate_mask` 里实现，枚举表暂未生成这一档的实例
     SigmaLocalBlock { keep: f64, lo: f64, hi: f64 },
     /// 自适应覆盖率门：在所有视位样本上扫描 τ，取"使基准面网格覆盖率达到 target_cov 的最小
     /// σ̂ 门限"。这才是可部署的形式：不假设固定 mm 门限，也不假设各视位分布相同，
@@ -499,7 +500,6 @@ fn pcts(v: &[f64], qs: &[f64]) -> Vec<f64> {
 
 /// 两种候选模型的一次拟合结果。`resid` 与输入点同序，单位 mm。
 struct ModelFit {
-    kind: &'static str,
     body_rms: f64,
     rms: f64,
     resid: Vec<f64>,
@@ -514,14 +514,14 @@ fn fit_quadric_model(pts: &[na::Vector3<f64>], t_b_p: [f64; 7]) -> Option<ModelF
         let l = inv.transform_point(&na::Point3::from(*q)).coords;
         resid.push(my_arm_app::planning::surface::signed_distance(&f.params, &l)? * 1000.0);
     }
-    Some(ModelFit { kind: "quadric", body_rms: f.fit.rms_body_mm, rms: f.fit.rms_mm, resid })
+        Some(ModelFit { body_rms: f.fit.rms_body_mm, rms: f.fit.rms_mm, resid })
 }
 
 fn fit_nurbs_model(pts: &[na::Vector3<f64>], t_b_p: [f64; 7], ctrl: f64) -> Option<ModelFit> {
     let s = surface_scan::from_global_nurbs(pts, t_b_p, "r33_cross", "r33_saddle", ctrl, "depth", None).ok()?;
     let patch = s.patches.first()?;
     let resid = surface_scan::nurbs_residuals(&s, pts, t_b_p)?;
-    Some(ModelFit { kind: "nurbs", body_rms: patch.fit.rms_body_mm, rms: patch.fit.rms_mm, resid })
+        Some(ModelFit { body_rms: patch.fit.rms_body_mm, rms: patch.fit.rms_mm, resid })
 }
 
 /// 稳健剔点阈值：τ=clamp(3·1.4826·median|e|, floor, cap)。
@@ -848,13 +848,10 @@ pub fn r33fusion(out: &Path) -> Result<String> {
         let fronto = &views[0];
         // ---------- 单一正面对照 ①：生产全链 depth_cloud_from_frames → from_points ----------
         {
-            let mut m = row_with_common(sname, *mode, "单视位-生产全链(含时域MAD降噪/域提取)", 1, fronto.label, NFRAMES);
+            let m = row_with_common(sname, *mode, "单视位-生产全链(含时域MAD降噪/域提取)", 1, fronto.label, NFRAMES);
             let res = (|| -> Result<Value> {
                 let frames = fronto_frames.as_ref().ok_or_else(|| anyhow!("缺正面帧"))?;
                 let mut cfg2 = cfg.clone();
-                let diag = dir.join("diag");
-                std::fs::create_dir_all(&diag)?;
-                cfg2.paths.vision_calib_dir = diag.to_string_lossy().to_string();
                 cfg2.vision.screw.mask_enable = false;
                 surface_scan::set_nurbs_curv_lambda(curv);
                 surface_scan::set_nurbs_ctrl_mm(ctrl);

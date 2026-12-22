@@ -41,9 +41,6 @@ pub fn r34real(out: &Path) -> Result<String> {
     let cfg_arc = config::config();
     let mut cfg = (*cfg_arc).clone();
     cfg.vision.screw.mask_enable = false;
-    let diag = out.join("diag");
-    std::fs::create_dir_all(&diag)?;
-    cfg.paths.vision_calib_dir = diag.to_string_lossy().to_string();
     let t_b_p = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
     let iso = my_arm_app::public::geom::pose7_to_iso(&t_b_p)?;
     let mut report = String::new();

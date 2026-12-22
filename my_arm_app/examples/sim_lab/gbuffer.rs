@@ -43,13 +43,15 @@ use std::path::Path;
 pub struct GBuffer {
     pub w: usize,
     pub h: usize,
-    /// 反照率近似（由 mask 映射到材质表，不用纹理）
+    /// 反照率近似（由渲染的 rgb 反推，不用纹理）
     pub albedo: Vec<f32>,
     /// 沿光轴的 z（米）；0 = 无效
     pub z_m: Vec<f32>,
     /// body id（H2 实测：值 = `create_multi_body` 的返回值）
+    #[allow(dead_code)] // 与模块契约里的 `mask` 对齐，当前只写不读
     pub mask: Vec<i32>,
     /// 场景指纹（位姿 + 内参 + 超采样 + near/far）
+    #[allow(dead_code)] // 落盘复用时要校验，当前只算不读
     pub fingerprint: u64,
 }
 
@@ -59,19 +61,6 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
-}
-
-/// 材质表：按 body id 给反照率（场景是我们自己建的，id 顺序已知）。
-/// `bg_id` 是背景台面的 id（第一个 body）。
-fn albedo_of(mask: i32, bg_id: i32) -> f32 {
-    if mask == bg_id {
-        0.48 // 背景台面
-    } else {
-        // 黑格 vs 白底：由 mask 无法区分（同一个 body 列表里逐个建），
-        // 所以这里用"反照率近似"：颜色由渲染的 rgb 给，见 `render_gbuffer`。
-        // 返回 1.0 表示"用 rgb 反推"。
-        1.0
-    }
 }
 
 /// 渲染一次，降采样成 G-buffer。`eye` 为**米**。
@@ -318,8 +307,6 @@ struct Cell {
     tilt: f64,
     psf: f64,
     noise: f64,
-    blocks: usize,
-    rms: f64,
     ang: f64,
 }
 
@@ -454,8 +441,10 @@ pub fn matrix(_out: &Path) -> Result<String> {
                         color: None,
                     };
                     let t2 = std::time::Instant::now();
-                    let blocks = detect::detect_board(&gray, BW, BH, t).map(|r| r.blocks).unwrap_or(0);
-                    let (rms, ang) = match detect::detect_and_solve(&frame, &cfg) {
+                    // 两次检测都保留：`det_ms` 统计的是"一帧从灰度到位姿"的完整耗时，
+                    // 删掉任何一次都会让这一列与历史表格不可比。
+                    let _blocks = detect::detect_board(&gray, BW, BH, t).map(|r| r.blocks).unwrap_or(0);
+                    let (_rms, ang) = match detect::detect_and_solve(&frame, &cfg) {
                         Ok(Some((est, _n, rms))) => {
                             let d = truth.inverse() * est;
                             let tr = d.rotation.to_rotation_matrix().into_inner().trace();
@@ -470,8 +459,6 @@ pub fn matrix(_out: &Path) -> Result<String> {
                         tilt,
                         psf,
                         noise,
-                        blocks,
-                        rms,
                         ang,
                     });
                 }

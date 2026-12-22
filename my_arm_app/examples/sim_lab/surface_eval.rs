@@ -1277,7 +1277,7 @@ struct CaseMeta<'a> {
 }
 
 /// 跑一个场景：解析渲染 → 噪声 → 生产链滤波 → 生产拟合 → 两套指标。
-fn run_case(meta: &CaseMeta, cfg: &config::AppConfig, intr: &Intr640, diag: &Path) -> Row {
+fn run_case(meta: &CaseMeta, cfg: &config::AppConfig, intr: &Intr640) -> Row {
     let spec = meta.shape;
     let label = spec.label();
     let res = (|| -> Result<Row> {
@@ -1292,7 +1292,6 @@ fn run_case(meta: &CaseMeta, cfg: &config::AppConfig, intr: &Intr640, diag: &Pat
         let frames: Vec<Vec<u16>> = (0..NFRAMES).map(|_| eng.next_depth()).collect();
 
         let mut cfg2 = cfg.clone();
-        cfg2.paths.vision_calib_dir = diag.to_string_lossy().to_string();
         cfg2.vision.screw.mask_enable = false;
         surface_scan::set_nurbs_curv_lambda(meta.curv);
         surface_scan::set_nurbs_ctrl_mm(20.0);
@@ -1642,8 +1641,6 @@ pub fn r36eval(out: &Path) -> Result<String> {
     let cfg_arc = config::config();
     let cfg: config::AppConfig = (*cfg_arc).clone();
     let intr = Intr640::from_cfg(&cfg)?;
-    let diag = out.join("diag");
-    std::fs::create_dir_all(&diag)?;
     let mut rows: Vec<Row> = Vec::new();
 
     // ---- 1) 形状 × 尺寸 × 噪声 ----
@@ -1682,7 +1679,7 @@ pub fn r36eval(out: &Path) -> Result<String> {
                     model: &model,
                     size_mm: size,
                 };
-                rows.push(run_case(&meta, &cfg, &intr, &diag));
+                rows.push(run_case(&meta, &cfg, &intr));
             }
         }
     }
@@ -1716,7 +1713,7 @@ pub fn r36eval(out: &Path) -> Result<String> {
                 model: &model,
                 size_mm: 200.0,
             };
-            rows.push(run_case(&meta, &cfg, &intr, &diag));
+            rows.push(run_case(&meta, &cfg, &intr));
         }
     }
 
@@ -1739,7 +1736,7 @@ pub fn r36eval(out: &Path) -> Result<String> {
                 model: &model,
                 size_mm: 200.0,
             };
-            rows.push(run_case(&meta, &cfg, &intr, &diag));
+            rows.push(run_case(&meta, &cfg, &intr));
         }
     }
 
@@ -1763,7 +1760,7 @@ pub fn r36eval(out: &Path) -> Result<String> {
                 model: &model,
                 size_mm: 200.0,
             };
-            rows.push(run_case(&meta, &cfg, &intr, &diag));
+            rows.push(run_case(&meta, &cfg, &intr));
         }
     }
 
@@ -1785,7 +1782,7 @@ pub fn r36eval(out: &Path) -> Result<String> {
             model: &model,
             size_mm: 60.0,
         };
-        rows.push(run_case(&meta, &cfg, &intr, &diag));
+        rows.push(run_case(&meta, &cfg, &intr));
     }
 
     // ---- 落盘 ----
@@ -1802,7 +1799,7 @@ fn render_report(out: &Path, rows: &[Row], scores: &[MetricScore]) -> String {
     let mut o = String::new();
     o.push_str("### R36 · 曲面滤波与拟合质量指标：多形状 / 多尺寸 / 多材质仿真评估\n\n");
     o.push_str(&format!(
-        "> 产物：`{}`（`metrics.json` 为逐行原始数；深度诊断图在 `diag/`）。\n\
+        "> 产物：`{}`（`metrics.json` 为逐行原始数）。\n\
          > 指标定义与选型依据见 `技术文档/附录L_仿真实验方法与能力边界.md` §L.5；\n\
          > 每视位 {} 帧、评估网格 {}×{}、残差块 {}×{}；高度场为单值曲面（悬垂/侧壁不在此列）。\n\n",
         out.display(), NFRAMES, GRID, GRID, BLOCKS, BLOCKS

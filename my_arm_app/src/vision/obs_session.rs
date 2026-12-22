@@ -631,6 +631,7 @@ fn declare_run(
         threshold: cfg.vision.hole.threshold,
         min_area_px: cfg.vision.hole.min_area_px,
         max_area_px: cfg.vision.hole.max_area_px,
+        min_roundness: cfg.vision.hole.min_roundness,
         min_quality: KindCfg::default().min_quality,
     };
     let want = cfg.vision.hole.frames.max(1);
