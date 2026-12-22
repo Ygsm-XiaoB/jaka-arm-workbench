@@ -8,8 +8,8 @@
 > 障碍 / 工作点）连同 A5 模型、工具一起摆进 Bullet，可播放轨迹、可暂停跳帧，用于目视检查
 > `p` 系几何与轨迹；并为 `5 仿真预览` 的升级提供已验证的实现与口径。
 >
-> 配套材料在 `../_analysis/R29_analyze_20261205_02/`：
-> [`界面文字对照清单`](../_analysis/R29_analyze_20261205_02/界面文字对照清单_20261205.md)、
+> 配套材料在 `_analysis/R29_analyze_20261205_02/`：
+> `_analysis/R29_analyze_20261205_02/界面文字对照清单_20261205.md`、
 > 截图、只读脚本与运行日志。
 
 ---
@@ -164,7 +164,7 @@ Bullet 的 debug drawer 会剔背面：只写一套索引时，从法向反侧�
    机械臂是 URDF mesh（三角形法向着色），两条渲染路径必然不一致。改成 `MeshData` 后一致。
 4. **UI 文字缺前 2~3 个字母**：Bullet 的面板用固定像素坐标，canvas 起点写死 `x = 8`，
    叠加字体左边距就被裁在 canvas 外。Rust 侧没有修改 UI 布局的接口，只能改 C++ 或接受。
-   （对照清单见 [`界面文字对照清单`](../_analysis/R29_analyze_20261205_02/界面文字对照清单_20261205.md)）
+   （对照清单见 `_analysis/R29_analyze_20261205_02/界面文字对照清单_20261205.md`）
 
 ---
 
@@ -380,7 +380,7 @@ let proj = PhysicsClient::compute_projection_matrix_fov(fov, aspect, near, far);
    **注意**：逐帧必须走位置电机（见 §4.4），否则抖。
 2. **接入合成相机**（§8）：先做手眼验证探针，再考虑 `"sim"` 取帧源。
 3. **UI 中文化**：先补字体层（TTF + fontstash），再改 30~40 处字符串 + CMake 加 `/utf-8`，
-   见 [`界面文字对照清单`](../_analysis/R29_analyze_20261205_02/界面文字对照清单_20261205.md)。
+   见 `_analysis/R29_analyze_20261205_02/界面文字对照清单_20261205.md`。
 
 ### 12.3 升级时必须守住的口径
 
@@ -427,7 +427,7 @@ WSLg 可用（`DISPLAY=:0`，无 `/dev/dri`，OpenGL 走 D3D12 核显），`.wsl
 | 文件 | 内容 |
 | --- | --- |
 | 本文 `附录K_仿真功能升级方案.md` | 定稿配置 + 合成相机 + 升级入口（正本在 `技术文档/`） |
-| [`界面文字对照清单`](../_analysis/R29_analyze_20261205_02/界面文字对照清单_20261205.md) | Bullet 界面英文 → 中文对照（含源码行号） |
+| `_analysis/R29_analyze_20261205_02/界面文字对照清单_20261205.md` | Bullet 界面英文 → 中文对照（含源码行号） |
 | `check_joint_jump.py` | 只读：统计 `work_traj.json` 相邻帧关节跳变（证明抖动不是数据问题） |
 | `extract_ui_strings.py` | 只读：从 bullet3 源码提取 UI 字符串 |
 | `scene_shot*.png` | 各阶段截图（`scene_shot_wire.png` 是线框密集版、`scene_shot_max.png` 是最大化版） |

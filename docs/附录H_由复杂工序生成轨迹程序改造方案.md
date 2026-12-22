@@ -757,7 +757,7 @@ A ──line── E1 ──arc(90°,R)── C1 ──line(在 s=clear)── C
   `spec_import` 把 `build_steps()` 的结果直接塞进去、进程内调 `interactive::run`，
   **不起子进程、不落 spec 文件**；
 - 它与 stdin **不是替代关系而是上下游**：队列空时照旧读 stdin，所以"保持 stdin"不受影响；
-- 只改 [`public/input.rs`](../robot_control/my_arm_app/src/public/input.rs) 一处（约 **25 行**），
+- 只改 [`public/input.rs`](../my_arm_app/src/public/input.rs) 一处（约 **25 行**），
   不动 40 个问询点——这就是 R22 建议 7 的"最小版本"；
 - 代价：全局状态、`stdin_is_interactive()` 要扩成"tty **或** 队列非空"、答案必须**回显**才能进日志。
 
@@ -808,9 +808,9 @@ pub fn pick<T: Copy>(prompt: &str, opts: &[(&str, T)], on_empty: T, eof: PickEof
 
 | 脚本 | 实际职责 | 对 op 链可用性 |
 |---|---|---|
-| [`run_arm_app_logged.py`](../_ai_handoff/tools/run_arm_app_logged.py) | **透明启动器 + 全量日志**（`OUT` / `OUT>` / `IN` 三标记 + 毫秒时间戳，未换行提示单独成行） | 取证可用，**不产生答案** |
-| [`drive_arm_app.py`](../_ai_handoff/tools/drive_arm_app.py) | 自动应答，但只内置 4 个标定阶段，且必须"看到提示再送" | **不可用**（2500 行要 2500 条规则） |
-| [`spec_import.rs`](../robot_control/my_arm_app/src/planning/spec_import.rs) | 一次性全灌 stdin + 子进程 | 可用（P0 过渡），错误只回 `Ok(false)` |
+| `_ai_handoff/tools/run_arm_app_logged.py` | **透明启动器 + 全量日志**（`OUT` / `OUT>` / `IN` 三标记 + 毫秒时间戳，未换行提示单独成行） | 取证可用，**不产生答案** |
+| `_ai_handoff/tools/drive_arm_app.py` | 自动应答，但只内置 4 个标定阶段，且必须"看到提示再送" | **不可用**（2500 行要 2500 条规则） |
+| [`spec_import.rs`](../my_arm_app/src/planning/spec_import.rs) | 一次性全灌 stdin + 子进程 | 可用（P0 过渡），错误只回 `Ok(false)` |
 
 **为什么 `drive_arm_app.py` 必须"见提示再送"**：`input_hub` 在读线程里，`busy_guard()` 生效期间读到的行**直接丢弃**并置中止位（`input_hub` 在 `src/public/input.rs:36`，丢弃逻辑见 :48-51）。
 **为什么 `spec_import` 能一次全灌**：`busy_guard()` 全仓库只有 2 处（`follow_menu` / `record_menu`），规划链上没人置忙。
@@ -897,7 +897,7 @@ pub fn pick<T: Copy>(prompt: &str, opts: &[(&str, T)], on_empty: T, eof: PickEof
 | 拼接判据 | `src/planning/seam.rs:120`（`check_seam`） |
 | 问答层 | `robot_control/my_arm_app/src/public/prompt.rs`（218 行 / 11 入口 / 1 漏斗）、`input.rs`（`busy_guard` 丢弃行） |
 | 入口 | `robot_control/my_arm_app/src/app/make.rs`、`app/mod.rs`、`examples/arm_app.rs` |
-| 工具 | [`tools/run_arm_app_logged.py`](../_ai_handoff/tools/run_arm_app_logged.py)、[`tools/drive_arm_app.py`](../_ai_handoff/tools/drive_arm_app.py) |
+| 工具 | `_ai_handoff/tools/run_arm_app_logged.py`、`_ai_handoff/tools/drive_arm_app.py` |
 | 现有数据 | `robot_control/my_arm_app/work_traj.json`（154 段）、`process_targets.json`（76 点）、`logs/log_20261121_160701.log`（生成日志） |
 
 ---

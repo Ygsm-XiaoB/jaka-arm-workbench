@@ -658,7 +658,7 @@ Bullet 场景 → get_camera_image（TinyRenderer）→ 2× 超采样降采样
 ### L.8.3 复跑与产物
 
 ```powershell
-cd E:\06.project_Code\robot_control\my_arm_app
+cd <仓库根>\my_arm_app
 cargo +nightly run --release --example sim_lab -- all <产物目录>
 # 单跑：all / h1..h6 / offline / reach / imaging / stats / plant / source / matrix / psf / fixed / defocus / asym
 #       latency / scale / surface / plane2d / compensate / anchor / conj / gate / carry / carry3d / symmetry
