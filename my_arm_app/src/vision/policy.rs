@@ -271,7 +271,7 @@ impl Default for StopThresholds {
 }
 
 /// 六条停车条件。返回第一条命中的原因（顺序 = 危险程度从高到低）。
-pub fn should_stop(
+pub(crate) fn should_stop(
     st: &FollowState,
     th: &StopThresholds,
     limits: &Limits,
@@ -319,7 +319,7 @@ pub fn should_stop(
 }
 
 /// 关节到限位的最小裕度（rad）。
-pub fn joint_margin(q: &[f64; 6]) -> f64 {
+pub(crate) fn joint_margin(q: &[f64; 6]) -> f64 {
     let mut m = f64::INFINITY;
     for i in 0..6 {
         let lo = q[i] - crate::config::A5_JOINT_MIN[i];
@@ -332,7 +332,7 @@ pub fn joint_margin(q: &[f64; 6]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vision::iso_from_parts;
+    use crate::public::geom::iso_from_parts;
 
     fn limits() -> Limits {
         Limits {

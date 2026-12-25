@@ -77,7 +77,7 @@ fn arr7(v: &serde_json::Value) -> Result<[f64; 7]> {
 }
 
 /// 读 `meta.json` + 各视位 `frame_*.bin` 列表。
-pub fn load(dir: &Path) -> Result<OfflineDataset> {
+pub(crate) fn load(dir: &Path) -> Result<OfflineDataset> {
     let meta: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(dir.join("meta.json"))
             .with_context(|| format!("读不到 {}/meta.json", dir.display()))?,
@@ -116,7 +116,7 @@ pub fn load(dir: &Path) -> Result<OfflineDataset> {
 
 /// 用 meta 里该视位的实测 `t_b_ci` 跑一次 `depth_cloud_from_frames`
 /// （不连机械臂：`robot = None`，粗识别掩膜跳过）。
-pub fn scan_view(cfg: &AppConfig, view: &mut OfflineView, t_b_p: [f64; 7]) -> Result<DepthScan> {
+pub(crate) fn scan_view(cfg: &AppConfig, view: &mut OfflineView, t_b_p: [f64; 7]) -> Result<DepthScan> {
     let t_b_ci = crate::vision::pose7_to_iso(&view.t_b_ci)?;
     depth_cloud_from_frames(
         cfg,
@@ -129,7 +129,7 @@ pub fn scan_view(cfg: &AppConfig, view: &mut OfflineView, t_b_p: [f64; 7]) -> Re
 }
 
 /// 离线跑整个多视位数据集：逐视位建面并打印结果。返回每个视位的 `DepthScan` 数量。
-pub fn run(cfg: &AppConfig, dir: &Path) -> Result<()> {
+pub(crate) fn run(cfg: &AppConfig, dir: &Path) -> Result<()> {
     let mut ds = load(dir)?;
     println!(
         "[离线多视位] {}：{} 个视位，t_b_p=({:.1},{:.1},{:.1})",
@@ -181,7 +181,7 @@ pub fn run(cfg: &AppConfig, dir: &Path) -> Result<()> {
 /// `view` 是 1 起的视位序号（顺序即 `meta.json` 的 `views[]`）。
 /// 与 [`run`] 同一定位：**不写 `process_targets.json`**——离线数据只做复算与对照，
 /// 落盘会把现场刚标好的面与点位覆盖掉。
-pub fn run_single(cfg: &AppConfig, ds: &mut OfflineDataset, view: usize) -> Result<()> {
+pub(crate) fn run_single(cfg: &AppConfig, ds: &mut OfflineDataset, view: usize) -> Result<()> {
     let n = ds.views.len();
     anyhow::ensure!(n > 0, "数据集里没有视位");
     anyhow::ensure!(
@@ -243,17 +243,53 @@ pub fn run_single(cfg: &AppConfig, ds: &mut OfflineDataset, view: usize) -> Resu
 mod tests {
     use super::*;
 
+    /// 数据仓库里最新的 `mv_raw_*` 批次（带 `meta.json`，按目录名排序取最后一个）。
+    ///
+    /// 目录名自带时间戳（`mv_raw_<场景>_<YYYYMMDD>_<HHMMSS>`），按名字排就是按时间排；
+    /// 根目录解析复用 `public::path::data_warehouse_root()`，不再写死本机绝对路径。
+    fn latest_mv_raw() -> Option<PathBuf> {
+        let root = crate::public::path::data_warehouse_root()?.join("实机深度图像");
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.join("meta.json").is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("mv_raw_"))
+            })
+            .collect();
+        dirs.sort();
+        dirs.pop()
+    }
+
     #[test]
     #[ignore = "需要真实 mv_raw_* 目录"]
     fn load_real_dataset() {
-        let d = Path::new(
-            r"E:\06.project_Code\_analysis\R33_analyze_20261217_04\mv_raw_indoor_daylight_20261217_200803",
-        );
-        if !d.exists() {
-            println!("目录不存在，跳过");
+        // 优先数据仓库里最新的 `mv_raw_*` 批次；仓库被清过时回落到采集当天的那个批次名。
+        // 原来只打一句"目录不存在，跳过"：路径一迁就长期空转，还看不出到底找了哪儿。
+        let candidates: Vec<PathBuf> = [
+            latest_mv_raw(),
+            crate::public::path::data_warehouse_root()
+                .map(|r| r.join("实机深度图像").join("mv_raw_indoor_daylight_20261217_200803")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let Some(d) = candidates.iter().find(|p| p.join("meta.json").is_file()) else {
+            println!("找不到可用的 mv_raw_* 批次，已尝试：");
+            for c in &candidates {
+                println!("  {}", c.display());
+            }
+            if candidates.is_empty() {
+                println!("  （数据仓库根未找到：MY_ARM_APP_DATA_WAREHOUSE 与 cwd 及其上两级都试过）");
+            }
             return;
-        }
+        };
         let ds = load(d).unwrap();
+        println!("目录：{}", d.display());
         println!("views={} t_b_p={:?}", ds.views.len(), ds.t_b_p);
         assert_eq!(ds.views.len(), 9);
         for v in &ds.views {

@@ -1,12 +1,12 @@
 //! 实机菜单里的「工具标定」交互流程。
 //!
-//! 入口是一级菜单 `2 基础标定` → `3 工具标定`（`app::calib::tool_calib` → [`run`]）。
+//! 入口是一级菜单 `2 基础标定` → `3 工具标定`（`app::calib::tool_calib` → [`menu`]）。
 //! 选 4/6 点标定 → 依次把工具尖端移动到标定点并读状态 → 求解 → 可选独立校验 →
 //! 回菜单（再次进入即"重新标定"，选 0 返回即"结束"）。
 //!
 //! 约定：
 //! - 标定点由**操作员手动**把机械臂/TCP 移到位置，程序只负责"读状态"；
-//! - 读到的关节角经 FK 转成法兰位姿（`execution::calc_cartesian_for_jaka`，与执行端同源）；
+//! - 读到的关节角经 FK 转成法兰位姿（`public::utils::calc_cartesian_for_jaka`，与执行端同源）；
 //! - 标定结果默认先算出来给现场看，问过之后才写 `tool_calibration.json`。
 
 use std::sync::{Arc, Mutex};
@@ -17,11 +17,16 @@ use libjaka::JakaA5;
 use super::calibrate::{self, CalibMethod, CalibSample, CalibrationRecord};
 use super::frame::{self, ToolFrame};
 use crate::config::config;
-use crate::execution::{calc_cartesian_for_jaka, read_robot_state};
+use crate::execution::read_robot_state;
+use crate::public::utils::calc_cartesian_for_jaka;
 use crate::public::prompt::{self, Eof};
 
 /// 进入「工具标定」子菜单。
-pub fn run(robot: &Arc<Mutex<JakaA5>>) -> anyhow::Result<()> {
+///
+/// 命名约定与其余各端一致：**一条菜单流程的入口叫 `menu`**，单条命令才叫 `cmd_*`
+/// （见 `vision::calib_menu`）。模块名已经是 `calib_menu`，所以外部读作
+/// `tool::calib_menu::menu`，不会与"模块叫 menu、函数也叫 menu"的重复混淆。
+pub fn menu(robot: &Arc<Mutex<JakaA5>>) -> anyhow::Result<()> {
     let cfg = config();
     let active = frame::active_tool(&cfg)
         .map(|t| format!("{}（{}）", t.id, t.name))

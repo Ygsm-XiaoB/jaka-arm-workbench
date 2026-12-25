@@ -16,7 +16,7 @@
 
 use anyhow::{Context, ensure};
 
-use super::kinematics::KinematicsSolver;
+use crate::kernel::kinematics::KinematicsSolver;
 use super::traj_file::SeamRecord;
 
 /// 拼接判据参数（全部来自 `config.json` 的 `planning.*`）。

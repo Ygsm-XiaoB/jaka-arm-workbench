@@ -1,0 +1,358 @@
+//! 自绘 3D 画布：正交投影 + 轨道相机，用来画轨迹折线 / 工作面网格 / 工作点。
+//!
+//! # 为什么不复用「仿真」页签的 Bullet 窗口
+//!
+//! Bullet 是**外部进程 + 自带渲染器**：它整份加载场景（URDF 机器人、地面、障碍、工作面），
+//! 刷新只能重启子进程，也没法只画某几样东西。规划页签要的是"看完轨迹长什么样"，
+//! 以及在同一画面里叠加工作面与工作点——这些数据都在 JSON 里，用 egui 直接画更轻，
+//! 而且能跟着文件变化即时重画（不必重启任何进程）。
+//!
+//! # 投影口径
+//!
+//! 与「视觉过程」页签的点云 3D 一致：绕 Z 轴偏航 → 绕 X 轴俯仰的**正交投影**。
+//! `pitch = 0` 是俯视（屏幕纵轴 = 世界 y），`pitch = π/2` 是前视（屏幕纵轴 = 世界 z）。
+//! 正交投影没有近大远小，所以绘制顺序就是遮挡顺序：面 → 线 → 点 → 坐标轴。
+//!
+//! # 定标由调用方给
+//!
+//! `center` / `radius` 不由这里算：轨迹只占工作面的一小块，用整份数据的包围球会把
+//! 轨迹缩成一团。调用方按"以轨迹为主、没有轨迹才用面"的口径定标，这里只负责画。
+
+use eframe::egui;
+
+/// 世界坐标轴的臂长（mm）：固定值，不随定标半径缩放。
+const WORLD_AXIS_MM: f32 = 120.0;
+
+/// 一条折线（基座系，mm）。
+pub struct Polyline {
+    pub pts: Vec<[f32; 3]>,
+    pub color: egui::Color32,
+    pub width: f32,
+}
+
+/// 网格面：行优先 `nx × ny`（基座系 mm），`NaN` 表示该格无效（域外或求面失败）。
+pub struct MeshGrid {
+    pub nx: usize,
+    pub ny: usize,
+    pub pts: Vec<[f32; 3]>,
+    pub color: egui::Color32,
+}
+
+/// 一个标记点（基座系，mm）。
+pub struct Marker {
+    pub p: [f32; 3],
+    pub color: egui::Color32,
+    pub radius: f32,
+    pub label: Option<String>,
+}
+
+/// 轨道相机：偏航 / 俯仰 / 缩放。拖动改前两个、滚轮改第三个、双击复位。
+pub struct View3d {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub zoom: f32,
+}
+
+impl Default for View3d {
+    fn default() -> Self {
+        // 斜俯视：既能看出轨迹走向，也能看出它在工作面上的高低
+        Self {
+            yaw: 0.6,
+            pitch: 0.55,
+            zoom: 1.0,
+        }
+    }
+}
+
+impl View3d {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 画一帧。返回画布响应（调用方用它判断是否被点过）。
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        center: [f32; 3],
+        radius: f32,
+        polylines: &[Polyline],
+        mesh: Option<&MeshGrid>,
+        markers: &[Marker],
+    ) -> egui::Response {
+        let size = ui.available_size().max(egui::vec2(80.0, 80.0));
+        let (rect, resp) =
+            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(18, 20, 24));
+
+        // ---- 交互 ----
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            self.yaw -= d.x * 0.008;
+            // 俯仰不夹持：上下可以连续转满 360°（sin/cos 天然周期，越过顶底会翻面，
+            // 这是有意的——看工件的底部与背面不必再绕偏航）
+            self.pitch += d.y * 0.008;
+            if self.pitch > std::f32::consts::TAU {
+                self.pitch -= std::f32::consts::TAU;
+            } else if self.pitch < -std::f32::consts::TAU {
+                self.pitch += std::f32::consts::TAU;
+            }
+        }
+        if resp.double_clicked() {
+            self.reset();
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.0 {
+                self.zoom = (self.zoom * (1.0 + scroll * 0.0015)).clamp(0.05, 60.0);
+            }
+        }
+
+        // ---- 定标与投影 ----
+        let (sy_, cy_) = (self.yaw.sin(), self.yaw.cos());
+        let (sp, cp) = (self.pitch.sin(), self.pitch.cos());
+        let scale = rect.width().min(rect.height()) * 0.45 / radius.max(1e-3) * self.zoom;
+        let c = rect.center();
+        let project = |p: [f32; 3]| -> Option<egui::Pos2> {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                return None;
+            }
+            let dx = p[0] - center[0];
+            let dy = p[1] - center[1];
+            let dz = p[2] - center[2];
+            // 绕 Z 偏航 → 绕 X 俯仰
+            let x1 = dx * cy_ - dy * sy_;
+            let y1 = dx * sy_ + dy * cy_;
+            let z2 = dz * sp - y1 * cp;
+            Some(egui::pos2(c.x + x1 * scale, c.y - z2 * scale))
+        };
+
+        // ---- 面（线框：每行一条、每列一条） ----
+        if let Some(m) = mesh {
+            if m.nx >= 2 && m.ny >= 2 && m.pts.len() == m.nx * m.ny {
+                let stroke =
+                    egui::Stroke::new(1.0f32, m.color.gamma_multiply(0.55));
+                for j in 0..m.ny {
+                    let mut run: Vec<egui::Pos2> = Vec::new();
+                    for i in 0..m.nx {
+                        push_run(&mut run, project(m.pts[j * m.nx + i]));
+                    }
+                    stroke_run(&painter, &mut run, stroke);
+                }
+                for i in 0..m.nx {
+                    let mut run: Vec<egui::Pos2> = Vec::new();
+                    for j in 0..m.ny {
+                        push_run(&mut run, project(m.pts[j * m.nx + i]));
+                    }
+                    stroke_run(&painter, &mut run, stroke);
+                }
+            }
+        }
+
+        // ---- 轨迹折线 ----
+        for line in polylines {
+            if line.pts.len() < 2 {
+                continue;
+            }
+            let stroke = egui::Stroke::new(line.width, line.color);
+            let mut run: Vec<egui::Pos2> = Vec::new();
+            for p in &line.pts {
+                push_run(&mut run, project(*p));
+            }
+            stroke_run(&painter, &mut run, stroke);
+        }
+
+        // ---- 标记点 ----
+        for m in markers {
+            if let Some(s) = project(m.p) {
+                painter.circle_filled(s, m.radius, m.color);
+                painter.circle_stroke(
+                    s,
+                    m.radius,
+                    egui::Stroke::new(1.0f32, egui::Color32::BLACK),
+                );
+                if let Some(label) = &m.label {
+                    painter.text(
+                        s + egui::vec2(m.radius + 3.0, -m.radius - 3.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        label,
+                        egui::FontId::monospace(11.0),
+                        egui::Color32::from_gray(210),
+                    );
+                }
+            }
+        }
+
+        // ---- 世界坐标轴（基座系原点，固定长度，不随定标缩放） ----
+        // 位置与长度都不跟着 `center` / `radius` 走：它表示的是机器人基座系本身，
+        // 缩放它会让"这轴有多长"变成一个随数据变化的量。
+        let origin = [0.0f32, 0.0, 0.0];
+        if let Some(o) = project(origin) {
+            for (dir, color, label) in [
+                (
+                    [WORLD_AXIS_MM, 0.0, 0.0],
+                    egui::Color32::from_rgb(235, 90, 90),
+                    "X",
+                ),
+                (
+                    [0.0, WORLD_AXIS_MM, 0.0],
+                    egui::Color32::from_rgb(90, 210, 130),
+                    "Y",
+                ),
+                (
+                    [0.0, 0.0, WORLD_AXIS_MM],
+                    egui::Color32::from_rgb(100, 160, 245),
+                    "Z",
+                ),
+            ] {
+                if let Some(b) = project([origin[0] + dir[0], origin[1] + dir[1], origin[2] + dir[2]])
+                {
+                    painter.line_segment([o, b], egui::Stroke::new(1.8f32, color));
+                    painter.text(
+                        b + egui::vec2(2.0, -2.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        label,
+                        egui::FontId::monospace(11.0),
+                        color,
+                    );
+                }
+            }
+            painter.circle_filled(o, 2.0, egui::Color32::from_gray(200));
+        }
+
+        // ---- 提示 ----
+        painter.text(
+            rect.right_bottom() + egui::vec2(-6.0, -4.0),
+            egui::Align2::RIGHT_BOTTOM,
+            "拖动旋转 · 滚轮缩放 · 双击复位",
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_gray(120),
+        );
+        resp
+    }
+}
+
+/// 加一个投影点；`None` 表示该点无效（NaN 或投影失败），要断开当前折线。
+fn push_run(run: &mut Vec<egui::Pos2>, p: Option<egui::Pos2>) {
+    match p {
+        Some(q) => run.push(q),
+        None => {
+            // 遇到无效点就断开：不在这里立刻画，交给调用方在段尾统一收
+            if run.len() >= 2 {
+                run.push(egui::Pos2::new(f32::NAN, f32::NAN));
+            } else {
+                run.clear();
+            }
+        }
+    }
+}
+
+/// 把累积的点画成线，遇 `NaN` 分隔符断开。
+fn stroke_run(painter: &egui::Painter, run: &mut Vec<egui::Pos2>, stroke: egui::Stroke) {
+    let mut start = 0usize;
+    for i in 0..=run.len() {
+        let brk = i == run.len() || !run[i].x.is_finite();
+        if brk {
+            if i - start >= 2 {
+                let seg: Vec<egui::Pos2> = run[start..i].to_vec();
+                painter.add(egui::Shape::line(seg, stroke));
+            }
+            start = i + 1;
+        }
+    }
+    run.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nan_breaks_the_polyline() {
+        let ctx = egui::Context::default();
+        let mut v = View3d::default();
+        let mut mesh = MeshGrid {
+            nx: 2,
+            ny: 2,
+            pts: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [f32::NAN; 3],
+                [1.0, 1.0, 0.0],
+            ],
+            color: egui::Color32::WHITE,
+        };
+        mesh.pts[2] = [f32::NAN; 3];
+        let lines = vec![Polyline {
+            pts: vec![[0.0; 3], [10.0, 0.0, 0.0], [f32::NAN; 3], [20.0, 0.0, 0.0]],
+            color: egui::Color32::RED,
+            width: 2.0,
+        }];
+        let markers = vec![Marker {
+            p: [1.0, 2.0, 3.0],
+            color: egui::Color32::GREEN,
+            radius: 3.0,
+            label: Some("P1".to_string()),
+        }];
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    v.draw(ui, [0.0; 3], 100.0, &lines, Some(&mesh), &markers);
+                });
+            });
+        }
+    }
+
+    /// 有数据时确实画出了折线（`Shape::Path`）：背景色块与文字不算。
+    #[test]
+    fn draws_polylines_for_data() {
+        let ctx = egui::Context::default();
+        let mut v = View3d::default();
+        let lines = vec![
+            Polyline {
+                pts: (0..40)
+                    .map(|i| [i as f32, (i as f32 * 0.2).sin() * 20.0, 0.0])
+                    .collect(),
+                color: egui::Color32::RED,
+                width: 2.0,
+            },
+            Polyline {
+                pts: vec![[0.0, 0.0, 10.0], [40.0, 0.0, 10.0]],
+                color: egui::Color32::GREEN,
+                width: 2.0,
+            },
+        ];
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                v.draw(ui, [0.0; 3], 50.0, &lines, None, &[]);
+            });
+        });
+        let paths = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Path(_)))
+            .count();
+        assert!(paths >= 2, "两条折线都该画出来，实际 Path 数 = {paths}");
+    }
+
+    /// 俯仰能连续转满 360°，且世界坐标轴始终画在基座系原点（3 条线段）。
+    #[test]
+    fn pitch_goes_full_circle_and_axes_are_drawn() {
+        let ctx = egui::Context::default();
+        let mut v = View3d::default();
+        for pitch in [0.0f32, 1.2, 1.7, 3.0, 4.5, 6.0, -1.7, -4.5] {
+            v.pitch = pitch;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    v.draw(ui, [120.0, 80.0, 400.0], 60.0, &[], None, &[]);
+                });
+            });
+            let segs = out
+                .shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::LineSegment { .. }))
+                .count();
+            assert!(segs >= 3, "pitch={pitch} 时世界坐标轴应有 3 条线段，实际 {segs}");
+        }
+    }
+}

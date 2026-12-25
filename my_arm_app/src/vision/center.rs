@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use nalgebra as na;
 
 use crate::config::{AppConfig, CameraIntrinsics};
-use crate::planning::KinematicsSolver;
+use crate::public::utils::FkSolver;
 use crate::vision::detect;
 use crate::vision::frame::SrcSlot;
 use crate::vision::{average_observation, iso_from_fk, Iso};
@@ -35,7 +35,7 @@ use crate::vision::{average_observation, iso_from_fk, Iso};
 /// - 相机系 → 法兰系**固定用单位阵**（不接手眼），理由见模块说明；
 /// - `tol_px` 给 `15`、`tol_deg` 给 `2.0` 是现场可用的起点；`max_iters` 一般 5~6 次足够；
 /// - 累计位移超过 `total_cap_mm` / `total_cap_deg` 会提前停手，并提示人工把板摆正。
-pub fn auto_center(
+pub(crate) fn auto_center(
     cfg: &AppConfig,
     robot: &Arc<Mutex<libjaka::JakaA5>>,
     src: &SrcSlot,
@@ -61,7 +61,7 @@ pub fn auto_center(
     // 板中心在 p 系：p 系原点是图像左下黑格中心，+X 朝右、+Y 朝上
     let center_p = na::Point3::new(cols * sq / 2.0, rows * sq / 2.0, 0.0);
     // 理想姿态：板 +Z 朝相机，即相机系里的理想法向 = −z。倾斜按它算，roll 不参与。
-    let mut solver = KinematicsSolver::new()?;
+    let mut solver = FkSolver::new()?;
     println!("[居中] 开始（{} 档：{}）", if intr.is_some() { "PnP" } else { "角点" }, max_iters);
 
     for it in 0..max_iters {
@@ -252,7 +252,7 @@ pub fn auto_center(
 
         // ---- 当前法兰位姿；基座平面基按"光轴 ≈ 法兰 z"构造（绕光轴的 roll 不影响光轴方向）----
         let q = crate::execution::read_robot_state(robot)?;
-        let fk = solver.solve_fk(&q)?;
+        let fk = solver.fk(&q)?;
         let t_b_f = iso_from_fk(&fk.translation.vector, fk.rotation);
         let z_b = (t_b_f.rotation * na::Vector3::z()).normalize();
         let mut x_b = na::Vector3::x() - z_b * na::Vector3::x().dot(&z_b);
@@ -298,7 +298,7 @@ pub fn auto_center(
             d_b.norm(),
             step_deg
         );
-        // `solve_ik` 的平移口径是**米**（与 `solve_fk` 同）；这里的位姿全是 mm，
+        // `FkSolver::ik` 的平移口径是**米**（与 `FkSolver::fk` 同）；这里的位姿全是 mm，
         // 必须除 1000 再交出去——直接传 mm 会让求解器去够 700 多米外的点，回验报
         // "位置误差 68 万 mm"，居中每次都当失败跳过。
         // 姿态是**右乘**：`q_adj` 已经在法兰自身系里，右乘才表示"绕法兰自身轴转"；
@@ -307,7 +307,7 @@ pub fn auto_center(
             na::Translation3::from((t_b_f.translation.vector + d_b) * 1e-3),
             t_b_f.rotation * q_adj,
         );
-        let q_new = solver.solve_ik(&t_b_f_new_m, &q)?;
+        let q_new = solver.ik(&t_b_f_new_m, &q)?;
         crate::execution::wait_until_target_reached(robot, q_new, &cfg.execution)?;
         std::thread::sleep(Duration::from_millis(300));
         // 记下这一步的**实际**位移（mm，平面 2D）与观测误差，供下一步解映射。

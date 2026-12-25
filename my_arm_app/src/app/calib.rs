@@ -64,7 +64,7 @@ pub fn menu() -> anyhow::Result<()> {
 fn intrinsics() -> anyhow::Result<()> {
     let cfg = config();
     let robot = session::robot()?;
-    let latest = crate::vision::calib_menu::latest_calib_dir(&cfg);
+    let latest = crate::vision::calib_util::latest_calib_dir(&cfg);
     println!();
     println!("内参标定：");
     println!("  1 手动（人工摆位，回车采集）");
@@ -79,7 +79,7 @@ fn intrinsics() -> anyhow::Result<()> {
         "2" => crate::vision::calib_menu::cmd_calib_intrinsics(
             &cfg,
             &robot,
-            crate::vision::calib_menu::Drive::Auto,
+            crate::vision::calib_util::Drive::Auto,
         ),
         "3" => {
             // 默认最新目录，也允许当场输入别的路径（回放不需要相机，但要它从槽里让开）
@@ -95,7 +95,7 @@ fn intrinsics() -> anyhow::Result<()> {
         _ => crate::vision::calib_menu::cmd_calib_intrinsics(
             &cfg,
             &robot,
-            crate::vision::calib_menu::Drive::Manual,
+            crate::vision::calib_util::Drive::Manual,
         ),
     };
     // 相机按需打开：命令前确保有源，命令后恢复（见 public/camera.rs）
@@ -109,17 +109,17 @@ fn handeye() -> anyhow::Result<()> {
     let robot = session::robot()?;
     println!();
     println!("手眼标定：1 手动（人工移动机械臂） / 2 自动（机械臂自己遍历位姿表）");
-    let drive = crate::vision::calib_menu::ask_drive("标定方式");
+    let drive = crate::vision::calib_util::ask_drive("标定方式");
     camera::ensure_preview_source(&cfg);
     let result = crate::vision::calib_menu::cmd_handeye_menu(&cfg, &robot, None, drive);
     camera::ensure_preview_source(&cfg);
     result
 }
 
-/// 2.3 工具：4/6 点标定 + 校验（实现早已在 `tool::menu`，这里只是搬入口）。
+/// 2.3 工具：4/6 点标定 + 校验（实现早已在 `tool::calib_menu`，这里只是搬入口）。
 fn tool_calib() -> anyhow::Result<()> {
     let robot = session::robot()?;
-    crate::tool::menu::run(&robot)
+    crate::tool::calib_menu::menu(&robot)
 }
 
 /// 2.4 基准面标定。
@@ -142,7 +142,7 @@ fn work_localize() -> anyhow::Result<()> {
     use nalgebra as na;
 
     let cfg = config();
-    let mut file = crate::planning::work::load_for_update(&cfg)?;
+    let mut file = crate::kernel::work::load_for_update(&cfg)?;
     let mut surface = file
         .plane
         .clone()
@@ -209,7 +209,7 @@ fn work_localize() -> anyhow::Result<()> {
         used.push(id);
     }
 
-    let (t_b_w_now_m, rms_mm, rot_deg) = crate::planning::surface::register(&src, &dst)?;
+    let (t_b_w_now_m, rms_mm, rot_deg) = crate::kernel::surface::register(&src, &dst)?;
     println!(
         "[定位] 当前工件位姿：残差 rms {rms_mm:.3}mm / 旋转 {rot_deg:.3}°（3 点定 6 自由度，第 4 点起超定）"
     );
@@ -231,12 +231,12 @@ fn work_localize() -> anyhow::Result<()> {
     let mut iso_mm = t_b_w_now_m;
     iso_mm.translation.vector *= 1000.0;
     surface.t_b_w_now = Some(crate::vision::iso_to_pose7(&iso_mm));
-    surface.datum = Some(crate::planning::surface::Datum {
+    surface.datum = Some(crate::kernel::surface::Datum {
         kind: "manual".to_string(),
         ids: used,
     });
     file.plane = Some(surface);
-    crate::planning::work::save_for(&cfg, &file)?;
+    crate::kernel::work::save_for(&cfg, &file)?;
     println!(
         "[定位] 已写入 `t_b_w_now`（{}）；点位 / 观测 / 面片均未改动",
         cfg.paths.process_targets_json

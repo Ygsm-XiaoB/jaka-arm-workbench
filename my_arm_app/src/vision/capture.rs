@@ -30,7 +30,7 @@ use crate::config::AppConfig;
 
 /// 落盘根目录：`vision.capture.dir` 非空时直接用它，否则
 /// `paths.vision_calib_dir/capture`（`vision_calib_dir` 也空时相对 `vision_calib`）。
-pub fn capture_dir(cfg: &AppConfig) -> PathBuf {
+pub(crate) fn capture_dir(cfg: &AppConfig) -> PathBuf {
     if !cfg.vision.capture.dir.trim().is_empty() {
         return PathBuf::from(&cfg.vision.capture.dir);
     }

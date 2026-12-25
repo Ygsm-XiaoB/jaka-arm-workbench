@@ -274,7 +274,7 @@ fn subsample(pts: &[BoardPoint], k: usize) -> Vec<BoardPoint> {
 /// 棋盘格覆盖检查：四个象限、图像边缘是否有观测点。
 ///
 /// 附录 E 要求"必须覆盖四角"，否则主点和径向畸变几乎不可分辨。
-pub fn coverage_report(samples: &[CalibSample]) -> String {
+pub(crate) fn coverage_report(samples: &[CalibSample]) -> String {
     if samples.is_empty() {
         return "没有标定图".into();
     }
@@ -290,7 +290,7 @@ pub fn coverage_report(samples: &[CalibSample]) -> String {
 ///
 /// 把覆盖判定抽成结构化接口：调用方才能据此给出"补拍 / 仍然标定 / 退出"，
 /// 而不是只打印一行字。
-pub fn coverage_missing(samples: &[CalibSample]) -> Vec<&'static str> {
+pub(crate) fn coverage_missing(samples: &[CalibSample]) -> Vec<&'static str> {
     let names = [
         ["左上", "上中", "右上"],
         ["左中", "中心", "右中"],

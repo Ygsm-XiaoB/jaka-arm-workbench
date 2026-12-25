@@ -179,7 +179,7 @@ pub fn fit_overlap(
 ///
 /// 只解 3 个参数：`θ`、`tx`、`ty`。倾斜不在这里解——孔坐标对倾斜的灵敏度太低。
 /// 至少 3 个点才返回（2 点能定刚体但没有冗余，判不了残差）。
-pub fn fit_planar(src: &[(f64, f64)], dst: &[(f64, f64)]) -> Option<PlanarFit> {
+pub(crate) fn fit_planar(src: &[(f64, f64)], dst: &[(f64, f64)]) -> Option<PlanarFit> {
     if src.len() != dst.len() || src.len() < 3 {
         return None;
     }
@@ -294,7 +294,7 @@ pub struct HandeyeRot {
 }
 
 /// 见 [`HandeyeRot`] 的说明。`samples` 是 `(T_b_f, T_b_p)`，第 0 个作基准。
-pub fn estimate_handeye_rot(samples: &[(Iso, Iso)]) -> Option<HandeyeRot> {    if samples.len() < 3 {
+pub(crate) fn estimate_handeye_rot(samples: &[(Iso, Iso)]) -> Option<HandeyeRot> {    if samples.len() < 3 {
         return None;
     }
     let (t_b_f0, t_b_p0) = samples[0];
@@ -417,7 +417,7 @@ pub struct LooScore {
 ///   实测正常样本 Δ角 ≤0.78°、坏帧 1.27°，取 1.2° 卡在两者之间）。
 ///
 /// 少于 4 个样本原样返回（过滤会把小样本削到拟合不了，宁可不动）。
-pub fn robust_filter(samples: &[(Iso, Iso)]) -> Vec<(Iso, Iso)> {
+pub(crate) fn robust_filter(samples: &[(Iso, Iso)]) -> Vec<(Iso, Iso)> {
     let n = samples.len();
     if n < 4 {
         return samples.to_vec();
@@ -459,7 +459,7 @@ pub fn robust_filter(samples: &[(Iso, Iso)]) -> Vec<(Iso, Iso)> {
 ///
 /// 每次留出后基准换成训练集的第 0 个，预测与实测都相对同一个基准算，避免基准漂移污染比值。
 /// 少于 4 个样本（训练集不足 3 个）返回 `None`。
-pub fn loo_c6(samples: &[(Iso, Iso)]) -> Option<LooScore> {
+pub(crate) fn loo_c6(samples: &[(Iso, Iso)]) -> Option<LooScore> {
     if samples.len() < 4 {
         return None;
     }
@@ -590,7 +590,7 @@ pub fn fit_c6(samples: &[(Iso, Iso)]) -> Option<C6> {
 }
 
 /// 用 6 参数 `C` 预测"本批相对基准"的偏差：`Δ = G(now)·G(f0)⁻¹`，`G(T) = T·C·T⁻¹`。
-pub fn predict_delta(c: &C6, t_b_f_now: &Iso, t_b_f0: &Iso) -> Option<Iso> {
+pub(crate) fn predict_delta(c: &C6, t_b_f_now: &Iso, t_b_f0: &Iso) -> Option<Iso> {
     let ci = c.as_iso()?;
     let g_now = *t_b_f_now * ci * t_b_f_now.inverse();
     let g_f0 = *t_b_f0 * ci * t_b_f0.inverse();
@@ -605,7 +605,7 @@ pub fn predict_delta(c: &C6, t_b_f_now: &Iso, t_b_f0: &Iso) -> Option<Iso> {
 /// `usable` 有两道关：① 结构判据（样本数 / `cond` / 拟合残差）；② 留一判据——给了
 /// [`LooScore`] 时，预测误差必须**不大于**"不修正"的基线，否则残差再小也只是把已有样本
 /// 拟合得更贴，不能当外推用（残差与留一可以背离，实测见过 `C6` 判 usable 而留一反而更差）。
-pub fn grade(
+pub(crate) fn grade(
     n: usize,
     cond: f64,
     residual_deg: f64,
@@ -665,7 +665,7 @@ fn unit(v: na::Vector3<f64>) -> na::Vector3<f64> {
 /// 逐样本算形状函数。返回的数组与 `samples` 一一对应（第 0 个是基准）。
 ///
 /// 返回 `None`：几何退化（板心在相机后方、径向与法向共线等），此时调用方应退回 6 参数。
-pub fn shape_terms(
+pub(crate) fn shape_terms(
     samples: &[(Iso, Iso)],
     f_c: &Iso,
     intr: &crate::config::CameraIntrinsics,
@@ -793,7 +793,7 @@ fn cond6(a: &na::Matrix6<f64>) -> f64 {
 /// ```
 ///
 /// 于是每个样本给出 3 行、6 个未知量的方程；三个 `k` 由"形状项在各视位上的差异"约束住。
-pub fn fit_c9(samples: &[(Iso, Iso)], terms: &[ShapeTerms]) -> Option<C9> {
+pub(crate) fn fit_c9(samples: &[(Iso, Iso)], terms: &[ShapeTerms]) -> Option<C9> {
     if samples.len() < 6 || samples.len() != terms.len() {
         return None;
     }
@@ -875,7 +875,7 @@ pub fn fit_c9(samples: &[(Iso, Iso)], terms: &[ShapeTerms]) -> Option<C9> {
 ///
 /// 系数范围按附录 H §10.9.3 的典型量级给（法向 mm、尺度比例、径向无量纲）；超界说明
 /// 形状项在拟合噪声或病态视位组，宁可不用。
-pub fn grade9(n: usize, cond: f64, residual_deg: f64, k: [f64; 3], residual_max_deg: f64) -> (u8, bool) {
+pub(crate) fn grade9(n: usize, cond: f64, residual_deg: f64, k: [f64; 3], residual_max_deg: f64) -> (u8, bool) {
     let sane = n >= 6
         && cond >= 0.05
         && residual_deg <= residual_max_deg.max(1e-6)

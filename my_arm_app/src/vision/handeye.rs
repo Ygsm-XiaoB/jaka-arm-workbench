@@ -2,12 +2,12 @@
 //!
 //! # 标定方程
 //! 目标是固定的，法兰动的时候 `T_b_p` 不变：
-//! ```
+//! ```text
 //! T_b_p = T_b_f(i) · X · T_ci_p(i) = T_b_f(j) · X · T_ci_p(j)        X = T_f_ci
 //! →  A X = X B
 //!    A = T_b_f(i)⁻¹ · T_b_f(j)          法兰的运动
 //!    B = T_ci_p(i)  · T_ci_p(j)⁻¹       目标在相机系里看到的"反向运动"
-//! ```
+//! ```text
 //! # 两步解
 //! 1. **旋转**：`R_A R_X = R_X R_B`。把它写成 `vec` 形式
 //!    `(I ⊗ R_A − R_Bᵀ ⊗ I)·vec(R_X) = 0`，堆成 `9n×9` 取零空间，
@@ -163,7 +163,7 @@ fn params_from_iso(x: &Iso) -> [f64; 6] {
 ///
 /// 雅可比用**中心差分**（6 参数，每轮 12 次残差求值）；阻尼 `λ` 按成败缩放。
 /// 失败（不收敛 / 法方程奇异）时返回最后一次可用的参数——至少不差于线性解。
-pub fn refine_ax_xb(x0: &Iso, pairs: &[(Iso, Iso)]) -> Iso {
+pub(crate) fn refine_ax_xb(x0: &Iso, pairs: &[(Iso, Iso)]) -> Iso {
     /// 旋转残差的"mm 当量"权重。
     const W_ROT: f64 = 100.0;
     if pairs.is_empty() {
@@ -252,7 +252,7 @@ pub fn refine_ax_xb(x0: &Iso, pairs: &[(Iso, Iso)]) -> Iso {
 /// ΔR = angle( R(A·X) · R(X·B)ᵀ )              （度）
 /// ```
 /// 只作验收：残差大说明这一对位姿的视觉/关节数据不一致（或 near/far 混入）。
-pub fn residual_diag(x: &Iso, pairs: &[(Iso, Iso)]) -> HandEyeDiag {
+pub(crate) fn residual_diag(x: &Iso, pairs: &[(Iso, Iso)]) -> HandEyeDiag {
     let mut d = HandEyeDiag {
         pairs: pairs.len(),
         ..Default::default()

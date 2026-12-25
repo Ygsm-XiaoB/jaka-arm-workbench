@@ -14,7 +14,7 @@
 
 use nalgebra as na;
 
-use super::kinematics::KinematicsSolver;
+use crate::kernel::kinematics::KinematicsSolver;
 use crate::tool::frame::ToolFrame;
 
 /// 工具圆柱半径：XY 简单抽象为 100mm（用户指定）。

@@ -30,7 +30,7 @@ use super::observe::{
 use crate::public::geom::{Iso, iso_to_pose7};
 use crate::config::{AppConfig, CameraIntrinsics};
 use crate::execution::{read_robot_state, wait_until_target_reached};
-use crate::planning::KinematicsSolver;
+use crate::public::utils::FkSolver;
 
 /// 相机源槽：命令与预览线程共用的同一把锁（类型与 `vision::src_slot()` 一致）。
 ///
@@ -64,7 +64,7 @@ pub const HANDEYE_SETTLE_MS: u64 = 1000;
 /// 那一档位姿的图只能作废）、J5 **±15°**、J6 **±12°**，最后 3 个是叠加倾斜的组合位姿。
 /// 目的不是"让机械臂走远"，而是让板落在画面四角、带不同倾斜——张正友要的是
 /// **覆盖与倾斜**，不是运动量。
-pub fn auto_intrinsics_deltas_rad() -> Vec<[f64; 6]> {
+pub(crate) fn auto_intrinsics_deltas_rad() -> Vec<[f64; 6]> {
     let d = |v: [f64; 6]| v.map(f64::to_radians);
     vec![
         d([5.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
@@ -90,7 +90,7 @@ pub fn auto_intrinsics_deltas_rad() -> Vec<[f64; 6]> {
 /// AX=XB 只能靠**转动**解出来，只平移不转是解不出的。J1~J3 给 ±6°（让相机平移几十毫米），
 /// J4 **±10°**（旋转激励最大的轴；±15° 时棋盘格整体出视野）、
 /// J5 ±14°、J6 ±12°，最后 1 个组合。末端位移约 20~40mm。
-pub fn auto_handeye_deltas_rad() -> Vec<[f64; 6]> {
+pub(crate) fn auto_handeye_deltas_rad() -> Vec<[f64; 6]> {
     let d = |v: [f64; 6]| v.map(f64::to_radians);
     vec![
         d([6.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
@@ -119,7 +119,7 @@ pub fn auto_handeye_deltas_rad() -> Vec<[f64; 6]> {
 /// 前 13 个直接沿用 [`auto_handeye_deltas_rad`]（两套流程的样本可比），后 8 个专补三类激励：
 /// **深度**（J2/J3 反向，末端前后移动）、**roll**（J6 大角度）、**径向**（J1 大角度）。
 /// 改幅度只改这里。
-pub fn auto_sample_deltas_rad() -> Vec<[f64; 6]> {
+pub(crate) fn auto_sample_deltas_rad() -> Vec<[f64; 6]> {
     let d = |v: [f64; 6]| v.map(f64::to_radians);
     let mut v = auto_handeye_deltas_rad();
     v.extend([
@@ -146,15 +146,15 @@ mod pose_table_tests {
     /// 位移接近 0 的位姿对跨视位反解没有信息量，反而会拉高残差。
     #[test]
     fn sample_poses_move_the_end_effector() {
-        let mut solver = KinematicsSolver::new().unwrap();
+        let mut solver = FkSolver::new().unwrap();
         let q0 = [0.5712, 1.2069, -1.1109, 0.7710, 1.4189, 0.6681];
-        let p0 = solver.solve_fk(&q0).unwrap().translation.vector;
+        let p0 = solver.fk(&q0).unwrap().translation.vector;
         for (k, d) in auto_sample_deltas_rad().iter().enumerate() {
             let mut q = q0;
             for j in 0..6 {
                 q[j] += d[j];
             }
-            let p = solver.solve_fk(&q).unwrap().translation.vector;
+            let p = solver.fk(&q).unwrap().translation.vector;
             let deg = d.map(f64::to_degrees);
             println!(
                 "位姿 {:2}: 位移 {:6.1} mm   delta(deg)=[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}]",
@@ -171,7 +171,7 @@ mod pose_table_tests {
 // ==========================================================================
 
 /// 把 6 个关节角按度拼成一行（逐位姿打印用）。
-pub fn joint_str(q: &[f64; 6]) -> String {
+pub(crate) fn joint_str(q: &[f64; 6]) -> String {
     q.iter()
         .enumerate()
         .map(|(i, v)| format!("J{}={:.2}", i + 1, v.to_degrees()))
@@ -182,7 +182,7 @@ pub fn joint_str(q: &[f64; 6]) -> String {
 /// 走之前一次性校验所有目标位姿在限位内。
 ///
 /// 必须放在循环外面：走到一半才发现超限，机械臂已经动了（生成端同理）。
-pub fn check_limits(q0: &[f64; 6], deltas: &[[f64; 6]]) -> Result<()> {
+pub(crate) fn check_limits(q0: &[f64; 6], deltas: &[[f64; 6]]) -> Result<()> {
     for (k, dlt) in deltas.iter().enumerate() {
         for j in 0..6 {
             let t = q0[j] + dlt[j];
@@ -202,7 +202,7 @@ pub fn check_limits(q0: &[f64; 6], deltas: &[[f64; 6]]) -> Result<()> {
 ///
 /// 与视觉端手动内参用的是同一段逻辑（`average_points`
 /// 内部已经最多试 `n×6` 帧，这里再包一层是因为现场常见"整组都检不出"）。
-pub fn grab_points(
+pub(crate) fn grab_points(
     src: &SrcSlot,
     cfg: &AppConfig,
     save: Option<(&Path, usize)>,
@@ -244,7 +244,7 @@ pub fn grab_points(
 /// 因为两个入口的文案与写回策略不同。
 ///
 /// 板要固定不动：内参本质上要"板相对相机有不同位置与倾斜"，臂带着相机走等效。
-pub fn collect_intrinsics_samples(
+pub(crate) fn collect_intrinsics_samples(
     cfg: &AppConfig,
     robot: &Robot,
     src: &SrcSlot,
@@ -320,7 +320,7 @@ pub fn collect_intrinsics_samples(
 /// 自动手眼：机械臂按位姿表走一圈，每个位姿记一对 `(T_b_f, T_ci_p)`，走完回到起始位姿。
 ///
 /// 返回原始位姿对（未做相对位姿展开），交给 [`solve_handeye_and_report`]。
-pub fn collect_handeye_pairs(
+pub(crate) fn collect_handeye_pairs(
     cfg: &AppConfig,
     robot: &Robot,
     intr: &CameraIntrinsics,
@@ -344,7 +344,7 @@ pub fn collect_handeye_pairs(
     println!("[起始] 当前关节（deg）：{}", joint_str(&q0));
     check_limits(&q0, &deltas)?;
 
-    let mut solver = KinematicsSolver::new()?;
+    let mut solver = FkSolver::new()?;
     let mut pairs: Vec<(Iso, Iso)> = Vec::new();
     for (k, dlt) in deltas.iter().enumerate() {
         // 视野自适应：与内参、视位样本同一套——100% 幅度看不到板就缩到 2/3、再缩到 1/3。
@@ -443,7 +443,7 @@ pub fn collect_handeye_pairs(
 /// 比早期手动路径多做三件事：先把位姿对落盘到 `dir/handeye_pairs.json`（可离线复盘）、
 /// 打印每对 `|R_A|` vs `|R_B|`（FK 与视觉是否同步的直接证据）、迭代剔掉最差 10% 再解；
 /// 最后用解出的 `T_f_ci` 反推 `T_b_p` 做交叉验证（板固定 → 应是同一个点）。
-pub fn solve_handeye_and_report(dir: &Path, pairs: &[(Iso, Iso)]) -> Result<(Iso, HandEyeDiag)> {
+pub(crate) fn solve_handeye_and_report(dir: &Path, pairs: &[(Iso, Iso)]) -> Result<(Iso, HandEyeDiag)> {
     let mut ab: Vec<(Iso, Iso)> = pairs_from_observations(pairs, true);
     println!("  可用相对位姿对：{}", ab.len());
 

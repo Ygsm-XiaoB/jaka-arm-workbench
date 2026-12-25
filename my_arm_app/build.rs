@@ -1,10 +1,10 @@
-// Orbbec Gemini 305 取流的构建期准备（附录 F §4）。
-//
-// 做两件事：
-//   ① **链接期**：把 `OrbbecSDK.lib` 所在目录告诉 rustc ——
-//      `src/vision/orbbec.rs` 用 `#[link(name = "OrbbecSDK")]` 声明了 SDK 的 C API。
-//   ② **运行期**：把 `OrbbecSDK.dll`、`OrbbecSDKConfig.xml` 与 `extensions/`
-//      复制到 example 可执行文件旁边（`target/<profile>/examples/`）。
+//! Orbbec Gemini 305 取流的构建期准备（附录 F §4）。
+//!
+//! 做两件事：
+//!   ① **链接期**：把 `OrbbecSDK.lib` 所在目录告诉 rustc ——
+//!      `src/vision/orbbec.rs` 用 `#[link(name = "OrbbecSDK")]` 声明了 SDK 的 C API。
+//!   ② **运行期**：把 `OrbbecSDK.dll`、`OrbbecSDKConfig.xml` 与 `extensions/`
+//!      复制到 example 可执行文件旁边（`target/<profile>/examples/`）。
 //
 // 为什么运行期的文件必须放到 exe 旁边：
 //   - Windows 在**进程启动时**解析 import 表，DLL 不在 exe 目录 / System32 / PATH

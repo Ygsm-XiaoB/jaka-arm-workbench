@@ -30,6 +30,8 @@
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::public::img::DarkCut;
+
 /// 特征类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,12 +193,13 @@ pub fn detect(
         k.supported()?;
     }
 
-    // Otsu 给出的是"前景最大灰度"（本例里正好是黑像素的值），判据用的是严格小于，
-    // 所以这里 +1：否则 `gray == thr` 的前景会被整片判成背景。
+    // 阈值口径收在 `DarkCut` 里：它一律按"暗 = `gray <= 上界`"判，所以这里不需要
+    // 再 `+1` 去配合严格小于。配置项的历史语义是严格小于，用 `from_exclusive` 换算
+    // （`0` = 自动，先排除掉，见下方分支）。
     let thr = if cfg.threshold == 0 {
-        otsu(gray).saturating_add(1)
+        DarkCut::otsu(gray)
     } else {
-        cfg.threshold
+        DarkCut::from_exclusive(cfg.threshold)
     };
     let blobs = blobs_of(gray, w, h, thr);
 
@@ -277,13 +280,13 @@ fn classify(
 }
 
 /// 二值化 + 8 连通域，返回每个域的面积/质心/包围盒/边界像素数/二阶矩。
-fn blobs_of(gray: &[u8], w: u32, h: u32, thr: u8) -> Vec<Blob> {
+fn blobs_of(gray: &[u8], w: u32, h: u32, thr: DarkCut) -> Vec<Blob> {
     let (wu, hu) = (w as usize, h as usize);
     let mut seen = vec![false; wu * hu];
     let mut out = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     for start in 0..wu * hu {
-        if seen[start] || gray[start] >= thr {
+        if seen[start] || !thr.is_dark(gray[start]) {
             continue;
         }
         // 洪水填充（显式栈，避免递归爆栈）
@@ -317,7 +320,7 @@ fn blobs_of(gray: &[u8], w: u32, h: u32, thr: u8) -> Vec<Blob> {
                     continue;
                 }
                 let ni = ny as usize * wu + nx as usize;
-                if gray[ni] >= thr {
+                if !thr.is_dark(gray[ni]) {
                     is_border = true;
                 } else if !seen[ni] {
                     seen[ni] = true;
@@ -346,39 +349,6 @@ fn blobs_of(gray: &[u8], w: u32, h: u32, thr: u8) -> Vec<Blob> {
         });
     }
     out
-}
-
-/// Otsu 阈值（前景 = 暗）。
-fn otsu(gray: &[u8]) -> u8 {
-    let mut hist = [0u32; 256];
-    for &v in gray {
-        hist[v as usize] += 1;
-    }
-    let total: u32 = gray.len() as u32;
-    if total == 0 {
-        return 128;
-    }
-    let sum: f64 = (0..256).map(|i| i as f64 * hist[i] as f64).sum();
-    let (mut sum_b, mut w_b, mut best, mut thr) = (0.0_f64, 0u32, -1.0_f64, 128u8);
-    for t in 0..256 {
-        w_b += hist[t];
-        if w_b == 0 {
-            continue;
-        }
-        let w_f = total - w_b;
-        if w_f == 0 {
-            break;
-        }
-        sum_b += t as f64 * hist[t] as f64;
-        let m_b = sum_b / w_b as f64;
-        let m_f = (sum - sum_b) / w_f as f64;
-        let between = w_b as f64 * w_f as f64 * (m_b - m_f) * (m_b - m_f);
-        if between > best {
-            best = between;
-            thr = t as u8;
-        }
-    }
-    thr
 }
 
 #[cfg(test)]

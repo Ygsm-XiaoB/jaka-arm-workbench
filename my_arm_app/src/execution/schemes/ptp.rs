@@ -3,15 +3,12 @@
 //! 用 `move_to`（阻塞 PTP，每点减速到 0），只看段末点、**丢弃路径形状**。
 //! 适合"纯 joint 段"（关节空间直接给增量，本来就没有形状要求）。
 
-use std::sync::{Arc, Mutex};
-
-use libjaka::JakaA5;
 use robot_behavior::behavior::*;
 use robot_behavior::RobotException;
 
 use super::super::cmd_channel::set_cmd;
 use super::super::robot_io::{LockExt, finish_and_wait};
-use crate::config::ExecutionConfig;
+use super::ExecCtx;
 
 // ==================== 轨迹执行方案集====================
 
@@ -19,10 +16,13 @@ use crate::config::ExecutionConfig;
 ///
 /// 直接忽略中间点，走到最终目标。
 pub fn exec_ptp_direct(
-    robot: &Arc<Mutex<JakaA5>>,
-    joints_only: &[[f64; 6]],
-    cfg: &ExecutionConfig,
+    ctx: &ExecCtx<'_>,
 ) -> anyhow::Result<()> {
+    // 只取方案 1 用得到的三个字段；`poses` / `times` / `sample_sink` / `record_dir`
+    // 本方案不需要（PTP 只看段末点，不按时间轴调度、不落逐帧诊断）。
+    let robot = ctx.robot;
+    let joints_only = ctx.joints;
+    let cfg = ctx.cfg;
     if joints_only.is_empty() {
         return Err(RobotException::CommandException("传入的轨迹点为空！".to_string()).into());
     }

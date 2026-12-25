@@ -84,6 +84,11 @@ pub struct Backend {
     raw_log: Option<std::fs::File>,
     /// 前端屏幕上的完整日志（`<run>/frontend.log`）：后端行 + 前端/交互回显。
     ui_log: Option<std::fs::File>,
+    /// 后端**没启动**时规划日志单独写的那一份（`<cwd>/logs/plan_<时间戳>.log`）。
+    /// 后端一旦启动就关掉它，之后的规划日志并进 `ui_log`。
+    plan_log: Option<std::fs::File>,
+    /// 上面那份的路径（给 UI 显示"日志写在哪"）。
+    pub plan_log_path: Option<PathBuf>,
     /// 落盘用的 `OUT>` 未换行片段（与 `run_arm_app_logged.py` 同语义：静默 50ms /
     /// 遇完整行 / 遇输入时冲掉）。
     log_partial: String,
@@ -120,8 +125,10 @@ impl Backend {
             last_error: None,
     raw_log: None,
     ui_log: None,
-    log_partial: String::new(),
-    log_partial_at: None,
+            log_partial: String::new(),
+            log_partial_at: None,
+            plan_log: None,
+            plan_log_path: None,
             backend_lines: 0,
         }
     }
@@ -174,6 +181,8 @@ impl Backend {
         self.log_path = self.run_dir.join(format!("log_{tsname}.log"));
         self.raw_log = None;
         self.ui_log = std::fs::File::create(&self.log_path).ok();
+        // 之前后端没起时单独写过规划日志：从这里起并进合并日志
+        self.plan_log = None;
         // 与 `run_arm_app_logged.py` 一致的头部两行
         if let Some(f) = self.ui_log.as_mut() {
             let ts = log_stamp();
@@ -301,6 +310,39 @@ impl Backend {
     /// 前端自己的消息写进日志面板（启动失败、检测到已有实例等）。
     pub fn log(&mut self, text: impl Into<String>) {
         self.push_line_impl(text.into(), false);
+    }
+
+    /// 规划页签的日志落盘。
+    ///
+    /// - 后端在跑：并进**它那一份**日志（同一文件，按到达顺序追加，所以两个来源
+    ///   天然按时间戳交错），行的前缀是 `PLAN`，与后端 `OUT` / 输入 `IN` 区分；
+    /// - 后端没起：单独开一份 `<cwd>/logs/plan_<时间戳>.log`，惰性创建。
+    ///
+    /// 后端后来启动了，`start()` 会把单独那份收起来（之后都写合并日志）。
+    pub fn append_plan_log(&mut self, lines: &[String]) {
+        if lines.is_empty() {
+            return;
+        }
+        if let Some(f) = self.ui_log.as_mut() {
+            for l in lines {
+                let _ = writeln!(f, "[{}] PLAN {l}", log_stamp());
+            }
+            let _ = f.flush();
+            return;
+        }
+        if self.plan_log.is_none() {
+            let dir = self.cwd.join("logs");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("plan_{}.log", crate::public::utils::now_stamp()));
+            self.plan_log = std::fs::File::create(&path).ok();
+            self.plan_log_path = self.plan_log.as_ref().map(|_| path);
+        }
+        if let Some(f) = self.plan_log.as_mut() {
+            for l in lines {
+                let _ = writeln!(f, "[{}] PLAN {l}", log_stamp());
+            }
+            let _ = f.flush();
+        }
     }
 
     /// 收事件、推进菜单、检测退出。UI 每帧调一次。
@@ -645,6 +687,30 @@ fn default_cwd(exe: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 后端没起时，规划日志单独落一份（`logs/plan_<时间戳>.log`）。
+    #[test]
+    fn plan_log_has_its_own_file_without_backend() {
+        let cwd = std::env::temp_dir().join(format!("armview_planlog_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut b = Backend::new();
+        b.cwd = cwd.clone();
+        b.append_plan_log(&[
+            "[规划] 第一行".to_string(),
+            "[规划] 第二行".to_string(),
+        ]);
+        let path = b.plan_log_path.clone().expect("应单独建一份");
+        assert!(path.starts_with(cwd.join("logs")), "应落在 <cwd>/logs 下：{}", path.display());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.lines().filter(|l| l.contains("] PLAN ")).count(),
+            2,
+            "两行都要落盘：{text}"
+        );
+        assert!(text.contains("[规划] 第二行"));
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
 
     /// 菜单解析：正文里的竖线不能变成按钮；`=====` 之后的 `key | 说明` 才算。
     #[test]

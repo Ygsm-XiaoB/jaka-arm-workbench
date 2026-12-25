@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::Write;
 use anyhow::{Context, ensure};
 
-use super::kinematics::KinematicsSolver;
+use crate::kernel::kinematics::KinematicsSolver;
 use crate::public::utils::continuous_euler_deg;
 
 /// 一段可执行轨迹（schema 3 的元素）。

@@ -1,5 +1,5 @@
 //! 视觉闭环复位（`r <n>`）的能力层：观测 / 运动 / 读关节三个回调的构造，
-//! 以及 `cmd_reset` 的流程编排。菜单与交互在 `src/app/`，闭环本身在 `vision::reset`。
+//! 以及 [`menu`] 的流程编排。菜单与交互在 `src/app/`，闭环本身在 `vision::reset`。
 //!
 //! 不变量：观测回调吐出的 `T_f_p` 必须是**同一支**（翻支帧先翻正、跳变帧丢弃），
 //! 否则闭环会朝反方向走。
@@ -18,7 +18,7 @@ use crate::config::AppConfig;
 use crate::execution::{
     LockExt, get_pose_entry, read_robot_state, wait_until_target_reached,
 };
-use crate::planning::KinematicsSolver;
+use crate::public::utils::FkSolver;
 use crate::public::prompt;
 use crate::vision::{
     Iso, pose7_to_iso,
@@ -32,7 +32,7 @@ use crate::execution::ask_keys;// 列出 current_state.json 里已有的 poses �
 ///
 /// `last_good` 由调用方持有而不是闭包内私有：将来若要连续跑多段复位，段间必须能清空，
 /// 否则下一段第一帧会被跳变闸门当成翻支帧丢掉。
-pub fn make_observe(
+pub(crate) fn make_observe(
     slot: crate::vision::frame::ObsSlot,
     f_c: Iso,
     rel_f_p: Iso,
@@ -105,8 +105,8 @@ pub fn make_observe(
 
 /// 构造"低速执行"闭包：关节序列逐段 `wait_until_target_reached`。
 ///
-/// 复位期间临时把 `global_scale` 压到 0.1（与 `cmd_reset` 原实现一致），结束后恢复。
-pub fn make_mover(
+/// 复位期间临时把 `global_scale` 压到 0.1，结束后恢复。
+pub(crate) fn make_mover(
     robot: Arc<Mutex<JakaA5>>,
     exec_cfg: crate::config::ExecutionConfig,
 ) -> Box<MoveFn<'static>> {
@@ -133,7 +133,7 @@ pub fn make_mover(
     })
 }
 
-pub fn cmd_reset(
+pub fn menu(
     cfg: &AppConfig,
     robot: &Arc<Mutex<JakaA5>>,
     state_file: &str,
@@ -172,7 +172,7 @@ pub fn cmd_reset(
     };
 
     let f_c = pose7_to_iso(&cfg.vision.camera.to_flange.context("手眼未标定")?)?;
-    let mut solver = KinematicsSolver::new()?;
+    let mut solver = FkSolver::new()?;
     // 视觉线程每帧独立 PnP，不接收任何初值（没有跨次锚点）。
     // 复位参数全部来自 `config.json` 的 `vision.reset` 段：容差 / 轮数 / 步长 / 停滞检测 /
     // 观测闸门 / 三道安全阀。这里必须走 `From<&VisionResetConfig>`，不能写 `default()`——

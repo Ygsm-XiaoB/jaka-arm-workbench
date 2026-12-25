@@ -33,7 +33,7 @@ pub fn menu() -> anyhow::Result<()> {
             "2" => {
                 let cfg = config();
                 // 不预先连机械臂：3.2 里只有真正取相机/走位时才连（离线多视位不需要）
-                crate::vision::surface_scan::run_menu(&cfg, None)?;
+    crate::vision::surface_scan::menu(&cfg, None)?;
                 Ok(false)
             }
             "3" => {
@@ -128,7 +128,7 @@ fn work_points() -> anyhow::Result<()> {
 /// `surface`（面）与 `anchors`（基准孔真值）一律保留：换一批点位不该把面也作废。
 fn clear_work_points() -> anyhow::Result<()> {
     let cfg = config();
-    let mut file = crate::planning::work::load_for_update(&cfg)?;
+    let mut file = crate::kernel::work::load_for_update(&cfg)?;
     let (np, ns, nh, no) = (
         file.points.len(),
         file.steps.len(),
@@ -180,7 +180,7 @@ fn clear_work_points() -> anyhow::Result<()> {
     if clear_steps {
         file.steps.clear();
     }
-    crate::planning::work::save_for(&cfg, &file)?;
+    crate::kernel::work::save_for(&cfg, &file)?;
     println!(
         "[清空] 已写入 {}（点位 0、观测 0、紧固件障碍 0、工序 {}）",
         cfg.paths.process_targets_json,

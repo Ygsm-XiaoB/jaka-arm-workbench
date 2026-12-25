@@ -42,10 +42,10 @@ fn load_gray(path: &Path) -> Result<(Vec<u8>, usize, usize)> {
 
 /// 从一张图反推 σ：对每条"水平方向的暗→亮强边缘"量 10–90% 宽度，取中位数。
 ///
-/// 用 `detect::otsu_threshold`（生产函数）定阈值，再加 ±20 的滞后带，
+/// 用 `public::img::otsu_threshold`（生产函数）定阈值，再加 ±20 的滞后带，
 /// 只统计宽度落在 [0.5, 15]px 的样本（排除非边缘与角点斜边）。
 fn estimate_sigma(gray: &[u8], w: usize, h: usize) -> (f64, usize) {
-    let t = detect::otsu_threshold(gray) as f64;
+    let t = my_arm_app::public::img::otsu_threshold(gray) as f64;
     let mut widths: Vec<f64> = Vec::new();
 
     for y in 0..h {

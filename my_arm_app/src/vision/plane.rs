@@ -23,8 +23,8 @@ use nalgebra as na;
 
 use crate::config::AppConfig;
 use crate::execution::LockExt;
-use crate::planning::KinematicsSolver;
-use crate::planning::work::{PlaneBatch, PlaneCalib, PlaneRecord, PlaneStats, ProcessFile};
+use crate::public::utils::FkSolver;
+use crate::kernel::work::{PlaneBatch, PlaneCalib, PlaneRecord, PlaneStats, ProcessFile};
 use crate::public::prompt;
 use crate::vision::camera;
 use crate::vision::{Iso, detect, pose7_to_iso};
@@ -94,7 +94,7 @@ pub fn run_calib(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
 
     // ---- 4) T_b_p = T_b_f(view) · T_f_ci · T_ci_p ----
     let q_view = crate::execution::read_robot_state(robot)?;
-    let mut solver = KinematicsSolver::new()?;
+    let mut solver = FkSolver::new()?;
     // 用**控制器上报的法兰位姿**（真值）：自算 FK（bullet URDF）与它差约 1.6mm，且差随位姿变化，
     // 会给 `T_b_p` 引入一个与视位相关、与 C6/C9 形状函数都无关的偏差——那正是跨视位残差 0.4° 的来源。
     // 建系（2.4）与样本（2.5）必须同源，两处都用这一个函数。
@@ -114,7 +114,7 @@ pub fn run_calib(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
 
     // ---- 5) 写进 process_targets.json（面与点绑定）----
     let plane_id = format!("p{}", crate::public::utils::now_stamp());
-    let mut file = crate::planning::work::load_for_update(cfg)?;
+    let mut file = crate::kernel::work::load_for_update(cfg)?;
     if let Some(old) = &file.plane {
         if old.plane_id != plane_id {
             // 障碍也存 `p` 系、挂在 `surface.obstacles[]` 上：换基准面同样作废，
@@ -143,7 +143,7 @@ pub fn run_calib(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
             file.points.clear();
             file.steps.clear();
             file.holes.clear();
-            // 障碍在顶层（`R29-51`），与点位同生命周期一起清
+            // 障碍在顶层，与点位同生命周期一起清
             file.obstacles.clear();
         }
     }
@@ -151,7 +151,7 @@ pub fn run_calib(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
     // 2.4 只建**基准面**：面模型暂时是一片"基准面本身"（z=0），`surface_id` 留空表示
     // "工作面还没识别"——3.2 建完面才会填 `surface_id` 与真正的面片。
     // `t_b_w` 取 `t_b_p`（首件：工件系与基准面系重合，换件时只改 `t_b_w`）。
-    let mut surface = crate::planning::surface::Surface::plane(t_b_p7, 0.0, "", &plane_id);
+    let mut surface = crate::kernel::surface::Surface::plane(t_b_p7, 0.0, "", &plane_id);
     surface.basis = "board".to_string();
     surface.stats = stats;
     surface.created = crate::public::utils::fmt_local(
@@ -166,7 +166,7 @@ pub fn run_calib(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
     surface.batches = Vec::new();
     surface.calib = None;
     file.plane = Some(surface);
-    crate::planning::work::save_for(cfg, &file)?;
+    crate::kernel::work::save_for(cfg, &file)?;
     println!(
         "[建系] 已写入 {}（plane_id={}）",
         cfg.paths.process_targets_json, plane_id
@@ -530,7 +530,7 @@ pub fn run_batch_sample(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<(
 
     // ---- 本视位的平面与相对基准的差 ----
     let q_view = crate::execution::read_robot_state(robot)?;
-    let mut solver = KinematicsSolver::new()?;
+    let mut solver = FkSolver::new()?;
     // 与建系同源：都用控制器上报的法兰位姿（真值），不用自算 FK。
     let (t_b_f, _from_ctrl) =
         crate::vision::flange_pose_prefer_controller(robot, &mut solver, &q_view)?;
@@ -585,7 +585,7 @@ pub fn run_batch_sample(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<(
         }
         refresh_calib(cfg, plane, &ics);
     }
-    crate::planning::work::save_for(cfg, &file)?;
+    crate::kernel::work::save_for(cfg, &file)?;
     println!(
         "[样本] 已写入 {}（累计样本 {} 个）",
         cfg.paths.process_targets_json,
@@ -671,7 +671,7 @@ pub fn run_auto_samples(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<(
     println!("[样本] 开跑前请确认：板摆平、落在画面中央、不反光——自动遍历不会替你做这一步。");
     crate::vision::auto_calib::check_limits(&q0, &deltas)?;
 
-    let mut solver = KinematicsSolver::new()?;
+    let mut solver = FkSolver::new()?;
     let (mut ok, mut skipped) = (0usize, 0usize);
     for (k, dlt) in deltas.iter().enumerate() {
         let mut got: Option<((Iso, usize, f64), Iso)> = None;
@@ -786,7 +786,7 @@ pub fn run_auto_samples(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<(
                 plane.batches.remove(0);
             }
         }
-        crate::planning::work::save_for(cfg, &file)?;
+        crate::kernel::work::save_for(cfg, &file)?;
         ok += 1;
     }
 
@@ -815,7 +815,7 @@ pub fn run_auto_samples(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<(
         }
         refresh_calib(cfg, plane, &ics);
     }
-    crate::planning::work::save_for(cfg, &file)?;
+    crate::kernel::work::save_for(cfg, &file)?;
     println!(
         "[样本] 完成：采集 {ok} 个、跳过 {skipped} 个；累计样本 {} 个",
         file.plane.as_ref().map(|p| p.batches.len()).unwrap_or(0)
@@ -944,8 +944,8 @@ fn median_vec(v: &[na::Vector3<f64>]) -> na::Vector3<f64> {
 }
 
 /// 供 3.2 / 4.3 复用：工序文件里已有工作面时，直接拿 `T_b_p`。
-pub fn require_plane(cfg: &AppConfig) -> Result<(ProcessFile, Iso)> {
-    let file = crate::planning::work::load_for_update(cfg)?;
-    let iso = crate::planning::work::plane_iso(&file)?;
+pub(crate) fn require_plane(cfg: &AppConfig) -> Result<(ProcessFile, Iso)> {
+    let file = crate::kernel::work::load_for_update(cfg)?;
+    let iso = crate::kernel::work::plane_iso(&file)?;
     Ok((file, iso))
 }

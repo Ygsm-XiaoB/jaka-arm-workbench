@@ -19,10 +19,20 @@
 
 use nalgebra as na;
 
-use super::interactive::{FinalizeCfg, Link, finalize};
-use super::kinematics::KinematicsSolver;
+use super::finalize::{FinalizeCfg, finalize};
+use crate::kernel::kinematics::KinematicsSolver;
 use super::{SeamParams, SegmentOut, TimeLaw, append_with_seam, check_seam};
 use crate::tool::ToolFrame;
+
+/// 本段与**下一段**的关系：由"本段结束时"的选择决定。
+///
+/// - `Merge`：下一段接到本段末尾（走接缝判据 + 关节空间圆角），本段末尾不停顿
+/// - `Separate`：下一段独立成段，本段结束时要问停顿
+///
+/// 住在段描述层而不是交互层：`SegmentPlan::link` 是它的主要消费者，而交互层只是
+/// 决定填哪个值。之前定义在 `interactive.rs` 里，让本文件反向依赖交互流程。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Link {Merge, Separate,}
 
 /// 一段"待执行"的轨迹：已 IK 的关节点 + 设计与时间律。
 pub struct SegmentPlan {

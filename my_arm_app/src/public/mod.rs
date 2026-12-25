@@ -11,6 +11,7 @@
 //! - [`session`]：唯一 10001 会话；
 //! - [`path`]：输入文件解析与"回车用默认值"的路径问法；
 //! - [`geom`]：位姿与几何的公共语言（`Iso` = 平移 mm 的 `Isometry3`、mm/deg 换算、7 元组编解码、限幅、误差）；
+//! - [`nurbs`]：B 样条 / Bézier 的纯数值部分（节点向量 / 节点区间 / 基函数 / 双二次拟合）；
 //! - [`utils`]：零散工具（时间戳 / 欧拉角连续化 / FK-IK 求解器 / 仿真入口 / 停止标志）。
 //!
 //! 分层红线：
@@ -19,8 +20,10 @@
 //! - `app/` 可以 `use` 四端与 `public`；反过来不行。
 
 pub mod geom;
+pub mod img;
 pub mod input;
 pub mod menu;
+pub mod nurbs;
 pub mod path;
 pub mod prompt;
 pub mod session;

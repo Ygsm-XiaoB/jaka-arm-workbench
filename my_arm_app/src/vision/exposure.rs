@@ -80,7 +80,7 @@ impl Drop for ExposureGuard {
 ///
 /// `fallback` 是接在"继续当前流程"后面的一句说明，写清楚**接下来会发生什么**，
 /// 让现场知道该不该在这里停手。
-pub fn best_effort(cfg: &AppConfig, fallback: &str) -> Option<ExposureGuard> {
+pub(crate) fn best_effort(cfg: &AppConfig, fallback: &str) -> Option<ExposureGuard> {
     match ensure_board_detectable(cfg) {
         Ok(g) => Some(g),
         Err(e) => {
@@ -94,7 +94,7 @@ pub fn best_effort(cfg: &AppConfig, fallback: &str) -> Option<ExposureGuard> {
 /// 保证棋盘格可检出：必要时扫一档能检出的**固定**曝光。
 ///
 /// 返回的 guard 必须活到标定结束（放 `_guard` 即可），它负责恢复自动曝光。
-pub fn ensure_board_detectable(cfg: &AppConfig) -> Result<ExposureGuard> {
+pub(crate) fn ensure_board_detectable(cfg: &AppConfig) -> Result<ExposureGuard> {
     println!("[曝光] 检查棋盘格是否可检出…");
     let src = crate::vision::camera::src_slot();
 

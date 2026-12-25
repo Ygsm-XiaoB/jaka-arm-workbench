@@ -38,10 +38,10 @@ use rsbullet::{
 
 use crate::SimJakaA5;
 use crate::config::{SERVO_DT, config};
-use crate::execution::calc_cartesian_for_jaka;
+use crate::public::utils::calc_cartesian_for_jaka;
 use crate::execution::load_traj;
-use crate::planning::surface::{Surface, SurfPatch};
-use crate::planning::work::ProcessFile;
+use crate::kernel::surface::{Surface, SurfPatch};
+use crate::kernel::work::ProcessFile;
 use crate::public::utils::{abort_requested, asset_dir, simulation_mode, step_limit};
 use crate::tool::active_tool;
 

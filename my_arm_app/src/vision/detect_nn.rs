@@ -33,7 +33,7 @@ struct Models {
 static MODELS: OnceLock<Mutex<Option<Models>>> = OnceLock::new();
 
 /// 在一张灰度图上检出所有目标（位置 + 分类）。
-pub fn detect(cfg: &AppConfig, gray: &[u8], w: u32, h: u32) -> Result<Vec<FeatureObs>> {
+pub(crate) fn detect(cfg: &AppConfig, gray: &[u8], w: u32, h: u32) -> Result<Vec<FeatureObs>> {
     ensure!(w > 0 && h > 0, "图像尺寸为零");
     ensure!(
         gray.len() >= (w as usize) * (h as usize),

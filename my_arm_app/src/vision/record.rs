@@ -3,7 +3,7 @@
 //!
 //! # 位姿从哪来
 //! `T_b_p = T_b_f · T_f_ci · T_ci_p`，其中 `T_b_f` 由**实测关节角**（`read_robot_state`）经 FK 得到
-//! （见 `record_menu::cmd_record` 的取帧循环）。
+//! （见 `record_menu::menu` 的取帧循环）。
 //! 录制期间机械臂**不动**，所以"实测"与"指令"本来就相等，不需要为视觉帧做时间对齐。
 //! 如果将来改成"边动边录"，这里必须改成用**指令**位姿（指令与视觉帧同一时刻发出，
 //! 免得加速度段引入毫秒级错配），并让调用方在 `|q_cmd − q_actual| > 0.01 rad` 时
@@ -15,7 +15,7 @@
 //! 先平滑后重采样，是因为重采样会把离群的"尖刺"插值成一段斜坡，之后再剔就晚了。
 //!
 //! # 与实时跟随的平滑不是一回事
-//! 这里是**离线零相位中心窗**（滑动平均 / `planning::low_pass_filter`）：能看"未来点"，
+//! 这里是**离线零相位中心窗**（滑动平均 / `public::utils::low_pass_filter`）：能看"未来点"，
 //! 不引入相位滞后，代价是必须整段录完才能算。实时跟随只能用**因果 EMA**
 //! （`vision.follow.joint_lpf_hz`，见 `follow.rs`）：默认 10Hz 对应群延迟约 16ms，
 //! 而那笔延迟**不参与** `camera.latency_const_ms` 的补偿。两处窗宽 / 截止频率各自独立，
@@ -30,9 +30,14 @@ use serde_json::json;
 
 use super::{Iso, iso_from_fk, iso_to_pose7, pos_err_mm, relative, rot_err_deg};
 use crate::config::AppConfig;
+// 录制端复用生成端的轨迹构建与落盘（`build_keys` / `build_points` / `save_traj_full`），
+// 所以这里的求解器就是规划端那个：`build_keys` 的签名要求 `KinematicsSolver`，
+// 换成 `KinematicsSolver` 会与生成链的接口对不上。
 use crate::planning::{
-    KinematicsSolver, SegmentOut, build_keys, build_points, low_pass_filter, save_traj_full,
+    KinematicsSolver, SegmentOut, build_keys, build_points, save_traj_full,
 };
+// 低通滤波在 `public`（规划端收尾与视觉端录制后处理共用同一份，不再穿 planning 转一次）。
+use crate::public::utils::low_pass_filter;
 
 // ==========================================================================
 // 录制缓冲
@@ -194,8 +199,8 @@ pub struct PostResult {
 /// 3) 平滑：滑动平均（旋转取相对首帧的轴角增量平均）
 /// 4) 时间重标定：scale = max(1, v_obs/v_max)，dt_src = resample_dt/scale
 /// 5) 重采样：对 T_b_f 线性插值（旋转 slerp），输出等间隔 dt_src
-/// 6) 逐帧 IK + FK 回验（位置 <10mm 且姿态 <1.0°，避免收敛到远处解；阈值见 `FkSolver::ik`）
-/// 7) 关节坐标再平滑（复用生成端 `planning::low_pass_filter`，消除 IK 抖动）
+/// 6) 逐帧 IK + FK 回验（位置 <10mm 且姿态 <1.0°，避免收敛到远处解；阈值见 `solve_ik`）
+/// 7) 关节坐标再平滑（复用生成端 `public::utils::low_pass_filter`，消除 IK 抖动）
 /// 8) 限位校验
 /// ```
 ///
@@ -203,7 +208,7 @@ pub struct PostResult {
 /// （轨迹文件的 `keys`，给方案 2）。它与第 6 步（`points`，给方案 3）独立、互不覆盖。
 ///
 /// 失败语义：样本不足 / 平滑偏差超限 / IK 回验超差 / 关节超限都返回 `Err`，不写出文件。
-pub fn postprocess(
+pub(crate) fn postprocess(
     samples: &[TargetSample],
     f_c: &Iso,
     params: &PostParams,
@@ -425,7 +430,7 @@ pub fn postprocess(
     // 同一段位姿也可能解出轻微的关节抖动（分支微跳 + 数值噪声）。这些抖动会原样写进
     // 轨迹文件，回放时直接变成伺服指令抖动——用户现场看到的"录制轨迹在抖"就是它。
     //
-    // 复用生成端的 `planning::low_pass_filter`（`traj_planning.rs` 收尾滤波用的同一个函数、
+    // 复用生成端的 `public::utils::low_pass_filter`（`traj_planning.rs` 收尾滤波用的同一个函数、
     // 同一窗口径），不重复实现一份；它是零相位中心窗，离线后处理正好可以用
     // （实时跟随用不了它，见模块头）。平滑后位姿会有极小偏移，这里用 FK 量一下最大位置偏差，
     // 写进报告与文件头备查。
@@ -475,7 +480,7 @@ fn interp_iso(a: &Iso, b: &Iso, u: f64) -> Iso {
 }
 
 /// 把后处理结果写成 schema 3 轨迹文件（含 `vision` 扩展段）。
-pub fn save_vision_record(
+pub(crate) fn save_vision_record(
     path: &Path,
     rec: &Recorder,
     post: &PostResult,
@@ -572,7 +577,7 @@ pub fn save_vision_record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vision::iso_from_parts;
+    use crate::public::geom::iso_from_parts;
 
     #[test]
     fn interp_hits_endpoints() {

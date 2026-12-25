@@ -13,13 +13,14 @@ use anyhow::{Context, Result, ensure, bail};
 
 use libjaka::JakaA5;
 
-use crate::config::{self, AppConfig, CameraIntrinsics};
+use crate::config::{AppConfig, CameraIntrinsics};
 use crate::execution::read_robot_state;
-use crate::planning::KinematicsSolver;
+use crate::public::utils::FkSolver;
 use crate::public::prompt;
 use crate::vision::{
-    Iso, 
-    frame::FrameSource,
+    Iso,
+    calib_store::{save_calib_to_config, save_intrinsics_to_config},
+    calib_util::{ask_drive, grab_single_obs_with, latest_calib_dir, Drive},
     calib::{CalibSample, calibrate_intrinsics, coverage_missing, coverage_report},
     detect::detect_board,grab_points,
     handeye::HandEyeDiag, iso_to_pose7,solve_handeye_and_report,
@@ -32,7 +33,7 @@ use crate::public::input::*;
 /// 重拍一轮要摆十几分钟；有时只是"用同一批图换个参数再标一轮"，或者手眼那一步
 /// 把内参弄丢了。这个入口把 `my_arm_app\vision_calib\calib_<时间戳>\` 直接吃回来。
 /// 目录里混着坏图没关系——`calibrate_intrinsics` 会先预剔除残差 >25px 的。
-pub fn cmd_calib_from_dir(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>, dir: &str) -> Result<()> {
+pub(crate) fn cmd_calib_from_dir(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>, dir: &str) -> Result<()> {
     let path = std::path::PathBuf::from(dir);
     ensure!(path.is_dir(), "不是目录：{dir}");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&path)?
@@ -94,31 +95,6 @@ pub fn cmd_calib_from_dir(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>, dir: &str
     }
 }
 
-/// `vision_calib_dir` 下最新的一次内参标定目录（`calib_<时间戳>`，目录名本身即时间序）。
-///
-/// 回放入口默认用它，省掉现场敲长路径。目录不存在、或还没拍过内参图时返回 `None`，
-/// 由调用方决定怎么提示。
-pub fn latest_calib_dir(cfg: &AppConfig) -> Option<std::path::PathBuf> {
-    let base = if cfg.paths.vision_calib_dir.trim().is_empty() {
-        std::path::PathBuf::from("vision_calib")
-    } else {
-        std::path::PathBuf::from(cfg.paths.vision_calib_dir.trim())
-    };
-    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&base)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.starts_with("calib_"))
-                .unwrap_or(false)
-        })
-        .collect();
-    dirs.sort();
-    dirs.pop()
-}
-
 /// 内参标定的「从目录回放」入口：`dir` 为空就回放**最新一次**目录。
 ///
 /// 与手动/自动并列的第三条路：图已经拍好时不必重摆板，直接读盘重标
@@ -134,30 +110,6 @@ pub fn cmd_calib_replay(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>, dir: &str) 
     cmd_calib_from_dir(cfg, robot, &latest.display().to_string())
 }
 
-/// 标定的驱动方式。
-///
-/// `Manual` = 人摆棋盘格 / 人移动机械臂，每摆好一个按回车记录一次；
-/// `Auto` = 机械臂按位姿表自己走，走完自动回起始位姿。位姿表在
-/// `vision::auto_intrinsics_deltas_rad()` / `vision::auto_handeye_deltas_rad()`。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Drive {
-    Manual,
-    Auto,
-}
-
-/// 问一次驱动方式。自动模式由 `1 auto` / `2 auto` 直接指定时不会调用它。
-pub fn ask_drive(prompt: &str) -> Drive {
-    println!("  {prompt}");
-    println!("    1 手动 / 2 自动");
-    match prompt::line("  请选择 [1/2，回车=手动]: ")
-        .unwrap_or_default()
-        .trim()
-    {
-        "2" | "2 auto" | "auto" => Drive::Auto,
-        _ => Drive::Manual,
-    }
-}
-
 pub fn cmd_calib_intrinsics(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>, drive: Drive) -> Result<()> {
     match drive {
         Drive::Manual => cmd_calib_intrinsics_manual(cfg, robot),
@@ -169,7 +121,7 @@ pub fn cmd_calib_intrinsics(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>, drive: 
 ///
 /// 失败不顶掉进程：数量不足 / 覆盖不足由人决定继续还是退出，求解失败也只报错回菜单
 /// （图都留在盘上，可 `1 calib <目录>` 重放）。
-pub fn cmd_calib_intrinsics_manual(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
+pub(crate) fn cmd_calib_intrinsics_manual(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
     println!();
     println!("== 内参标定（张正友） ==");
     // `cfg.vision.target` 的 cols/rows 是**内角点数**（不是方格数）。
@@ -277,7 +229,7 @@ pub fn cmd_calib_intrinsics_manual(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) 
 
 /// 自动内参标定：遍历逻辑在 `vision::auto_calib` 的 `collect_intrinsics_samples`，
 /// 这里只做"建目录 → 调库 → 求解 → 收尾"。
-pub fn cmd_calib_intrinsics_auto(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
+pub(crate) fn cmd_calib_intrinsics_auto(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
     println!();
     println!("== 自动内参标定（张正友） ==");
     println!(
@@ -332,7 +284,7 @@ pub fn cmd_calib_intrinsics_auto(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) ->
 
 /// 内参求解后的统一收尾（手动 / 自动共用）：
 /// 打印结果 → 问是否写回（可只存内参、也可接着做手眼）→ 需要时转手眼。
-pub fn finish_intrinsics(
+pub(crate) fn finish_intrinsics(
     cfg: &AppConfig,
     robot: &Arc<Mutex<JakaA5>>,
     intr: &CameraIntrinsics,
@@ -406,7 +358,7 @@ pub fn cmd_handeye_menu(
 /// 手眼标定的现场路径：人把机械臂摆到不同位姿、按回车记录一次 `(T_b_f, T_ci_p)` 对。
 ///
 /// 棋盘格必须**不动**、机械臂必须**转动多样**（只平移算不出手眼）。记录数不足 `ensure!` 会拦。
-pub fn cmd_handeye_manual(
+pub(crate) fn cmd_handeye_manual(
     cfg: &AppConfig,
     robot: &Arc<Mutex<JakaA5>>,
     intr: &CameraIntrinsics,
@@ -428,10 +380,10 @@ pub fn cmd_handeye_manual(
     println!("要求：10~15 个位姿，**转动要多样**（只平移不转算不出手眼）。");
     println!("每摆好一个位姿按回车记录一次（会同时读关节角做 FK）。输入 done 结束。");
 
-    // `KinematicsSolver::new()` 要加载 bullet + URDF，现场可能停在这一步
+    // `FkSolver::new()` 要加载 bullet + URDF，现场可能停在这一步
     // （没有输出、看起来像卡死）。前后各打一行且 flush。
     step("正在初始化运动学模型（bullet + URDF）...");
-    let mut solver = KinematicsSolver::new()?;
+    let mut solver = FkSolver::new()?;
     step("运动学模型就绪。");
     let mut pairs: Vec<(Iso, Iso)> = Vec::new();
     loop {
@@ -473,7 +425,7 @@ pub fn cmd_handeye_manual(
 
 /// 自动手眼标定：遍历逻辑在 `vision::auto_calib` 的 `collect_handeye_pairs`，
 /// 这里只做"建取证目录 → 调库 → 求解 → 收尾"。
-pub fn cmd_handeye_auto(
+pub(crate) fn cmd_handeye_auto(
     cfg: &AppConfig,
     robot: &Arc<Mutex<JakaA5>>,
     intr: &CameraIntrinsics,
@@ -508,7 +460,7 @@ pub fn cmd_handeye_auto(
 }
 
 /// 打印手眼结果 + 询问是否写回（手动 / 自动共用）。
-pub fn finish_handeye(intr: &CameraIntrinsics, t_f_c: &Iso, diag: &HandEyeDiag) -> Result<()> {
+pub(crate) fn finish_handeye(intr: &CameraIntrinsics, t_f_c: &Iso, diag: &HandEyeDiag) -> Result<()> {
     println!(
         "手眼 T_f_ci：t=[{:.2}, {:.2}, {:.2}]mm，q=[{:.5}, {:.5}, {:.5}, {:.5}]",
         t_f_c.translation.x, t_f_c.translation.y, t_f_c.translation.z,
@@ -536,81 +488,3 @@ pub fn finish_handeye(intr: &CameraIntrinsics, t_f_c: &Iso, diag: &HandEyeDiag) 
     println!("提示：`config()` 有进程内缓存，本进程继续用旧快照；重启或重载后生效。");
     Ok(())
 }
-
-/// 用**指定的**内参做一次观测（多帧平均）。
-///
-/// 手眼阶段必须走这个：内参是刚算出来的、还没写回 config.json，
-/// `cfg` 是进程启动时的快照，`cfg.vision.camera.intrinsics` 仍是 `None`——
-/// 走需要内参的路径会报"内参未标定"。
-///
-/// `save = Some((目录, 序号))` 时，把**命中那一帧**存成 PNG
-/// （与内参标定的 `grab_points` 同款）；写盘失败只告警，不影响记录。
-pub fn grab_single_obs_with(
-    src: &std::sync::Arc<std::sync::Mutex<Option<Box<dyn FrameSource>>>>,
-    cfg: &AppConfig,
-    intr: &CameraIntrinsics,
-    save: Option<(&Path, usize)>,
-) -> Result<Option<Iso>> {
-    // 共享源：拍照那一下持锁，其余时间预览线程可用。
-    let mut g = src.lock().map_err(|_| anyhow::anyhow!("相机锁中毒"))?;
-    let src = g.as_mut().context("相机被占用（来源未就绪）")?;
-    match crate::vision::average_observation(
-        &mut **src,
-        &cfg.vision.target,
-        intr,
-        crate::vision::SAMPLE_FRAMES,
-        save,
-        &cfg.vision.camera.depth,
-    )? {
-        Some((iso, used, rms)) => {
-            println!(
-                "  [观测] {}，rms 均值 {rms:.2}px",
-                if used >= 3 {
-                    format!("{used} 帧平均")
-                } else {
-                    format!("单帧兜底（只成 {used} 帧）")
-                }
-            );
-            Ok(Some(iso))
-        }
-        None => Ok(None),
-    }
-}
-
-/// 只写内参：**不动** `calib_done`、**不动** `to_flange`。
-///
-/// 手眼还没做时用这个 —— 提前置 `calib_done=true` 会让 3/4/5 认为手眼已标定，
-/// 而 `to_flange` 仍是 null，那些功能会在半路失败。
-pub fn save_intrinsics_to_config(intr: &CameraIntrinsics) -> Result<()> {
-    update_vision_in_config(|vis| {
-        vis["camera"]["intrinsics"] =
-            serde_json::to_value(intr).unwrap_or(serde_json::Value::Null);
-    })
-}
-
-pub fn save_calib_to_config(intr: &CameraIntrinsics, to_flange: &[f64; 7]) -> Result<()> {
-    update_vision_in_config(|vis| {
-        vis["calib_done"] = serde_json::json!(true);
-        vis["camera"]["intrinsics"] =
-            serde_json::to_value(intr).unwrap_or(serde_json::Value::Null);
-        vis["camera"]["to_flange"] = serde_json::json!(to_flange);
-    })
-}
-
-/// 读 config.json → 改 `vision` 段 → tmp + rename 写回 → 热重载。
-pub fn update_vision_in_config<F: FnOnce(&mut serde_json::Value)>(f: F) -> Result<()> {
-    let path = config::config_path();
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("读取 config.json 失败: {}", path.display()))?;
-    let mut v: serde_json::Value = serde_json::from_str(&text)?;
-    let vis = v
-        .get_mut("vision")
-        .context("config.json 缺少 vision 段")?;
-    f(vis);
-    let tmp = format!("{}.tmp", path.display());
-    std::fs::write(&tmp, serde_json::to_string_pretty(&v)?)?;
-    std::fs::rename(&tmp, &path)?;
-    let _ = config::reload_config();
-    Ok(())
-}
-

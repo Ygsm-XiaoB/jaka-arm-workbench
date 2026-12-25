@@ -1,8 +1,7 @@
 //! 可视化前端外壳（`ui` feature，入口 `examples/arm_view.rs`）。
 //!
-//! 期 1 范围（附录 N §11）：外壳 + 顶栏操作台 + 日志 + 实时预览。
-//! 页签 A 的过程点云（期 2）、页签 B 的轨迹线（期 3）、页签 C 的曲线（期 4）
-//! 现在都是占位，先把"能起窗口、能驱动后端、能看日志、能看相机"这条链跑通。
+//! 页签：视觉过程（期 2）/ 仿真（期 3）/ 规划（轨迹制作 + 3D）/ 分析（期 4）/
+//! 参数配置（`config.json` 的表格式编辑，右对齐）。
 //!
 //! 设计要点：
 //! - 外壳是**独立进程**，生产崩溃/前端崩溃互不影响（附录 N §12 红线 4）；
@@ -10,7 +9,11 @@
 //! - 预览保持单连接、与浏览器互斥（附录 N §5.4）。
 
 pub mod analysis_view;
+pub mod config_hints;
+pub mod config_view;
 pub mod ops;
+pub mod plan_view;
+pub mod scene3d;
 pub mod sim_view;
 pub mod trace_view;
 pub mod vision;
@@ -38,8 +41,13 @@ const LOG_SHOW: usize = 1200;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Vision,
-    PlanSim,
+    /// 仿真：轨迹 / 记录回放（Bullet 场景 + 播放器）。
+    Sim,
+    /// 规划：轨迹制作的四条入口 + 手动输入参数表 + 右侧 3D。
+    Plan,
     Analysis,
+    /// 参数配置：`config.json` 全部键的列表式编辑。
+    Config,
 }
 
 pub struct ArmView {
@@ -53,6 +61,8 @@ pub struct ArmView {
     picked: Option<String>,
     analysis: analysis_view::AnalysisView,
     sim: sim_view::SimView,
+    plan: plan_view::PlanView,
+    config: config_view::ConfigView,
     trace: trace_view::TraceView,
 }
 
@@ -62,6 +72,9 @@ impl ArmView {
         // 记录目录跟工作目录走（与 `config.json` 的 `paths.realtime_record_dir` 一致）
         let record_dir = ops.cwd.join("realtime_record");
         let sim = sim_view::SimView::new(ops.cwd.clone());
+        // 规划页签要自己起批处理子进程（同一份 arm_app.exe），所以把后端 exe 与工作目录一起给它
+        let plan = plan_view::PlanView::new(ops.cwd.clone(), ops.exe.clone());
+        let config = config_view::ConfigView::new(&ops.cwd);
         Self {
             tab: Tab::Vision,
             ops,
@@ -72,6 +85,8 @@ impl ArmView {
             picked: None,
             analysis: analysis_view::AnalysisView::new(record_dir),
             sim,
+            plan,
+            config,
             trace: trace_view::TraceView::new(),
         }
     }
@@ -80,10 +95,16 @@ impl ArmView {
 impl eframe::App for ArmView {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ops.poll();
-        // 仿真窗口只属于「规划与仿真」页签：切走就关掉子进程（否则它留在屏幕上
+        // 仿真窗口只属于「仿真」页签：切走就关掉子进程（否则它留在屏幕上
         // 盖住别的页签）。回到该页签要再点「启动仿真」。
-        if self.tab != Tab::PlanSim {
+        if self.tab != Tab::Sim {
             self.sim.stop_if_running();
+        }
+        // 规划页签的 3D 同理：进页签自动挂上已有轨迹，切走关掉子进程
+        if self.tab == Tab::Plan {
+            self.plan.on_enter();
+        } else {
+            self.plan.on_leave();
         }
         self.top_bar(ctx);
         self.log_panel(ctx);
@@ -362,52 +383,54 @@ impl ArmView {
                     .collect();
                 let start = visible.len().saturating_sub(LOG_SHOW);
                 let mut clear_sim = false;
-                // 底部日志分两栏：左 = 后端（arm_app）原始输出，右 = 仿真子进程输出。
-                // 仿真日志不再占页签 B 的纵向空间，3D 区可以拉满。
-                // 只有「规划与仿真」页签才分两栏（右边是仿真日志）；其它页签单栏。
-                if self.tab == Tab::PlanSim {
-                ui.columns(2, |cols| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("log_backend")
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(self.ops.auto_scroll)
-                        .show(&mut cols[0], |ui| {
-                            for line in &visible[start..] {
-                                // stderr 行（`[err] ` 前缀）染红：它们不参与菜单解析，
-                                // 但常常是"为什么没菜单"的线索
-                                if line.starts_with("[err] ") {
-                                    ui.add(egui::Label::new(
-                                        egui::RichText::new(*line)
-                                            .monospace()
-                                            .color(egui::Color32::from_rgb(220, 120, 120)),
-                                    ));
-                                } else {
-                                    ui.monospace(*line);
+                // 底部日志分两栏：左 = 后端（arm_app）原始输出，右 = 子进程输出。
+                // 「仿真」页签右栏是 Bullet 回放日志，「规划」页签右栏是规划批处理日志；
+                // 其它页签单栏（子进程日志不占它们的纵向空间）。
+                let is_plan = self.tab == Tab::Plan;
+                if self.tab == Tab::Sim || is_plan {
+                    ui.columns(2, |cols| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("log_backend")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(self.ops.auto_scroll)
+                            .show(&mut cols[0], |ui| {
+                                for line in &visible[start..] {
+                                    // stderr 行（`[err] ` 前缀）染红：它们不参与菜单解析，
+                                    // 但常常是"为什么没菜单"的线索
+                                    if line.starts_with("[err] ") {
+                                        ui.add(egui::Label::new(
+                                            egui::RichText::new(*line)
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(220, 120, 120)),
+                                        ));
+                                    } else {
+                                        ui.monospace(*line);
+                                    }
                                 }
-                            }
-                            if !self.ops.partial.is_empty()
-                                && line_matches(&self.ops.partial, self.log_filter)
-                            {
-                                // 没有换行的提示（`请选择: `）——加个光标块，一眼看出在等输入
-                                ui.monospace(format!("{}▍", self.ops.partial));
+                                if !self.ops.partial.is_empty()
+                                    && line_matches(&self.ops.partial, self.log_filter)
+                                {
+                                    // 没有换行的提示（`请选择: `）——加个光标块，一眼看出在等输入
+                                    ui.monospace(format!("{}▍", self.ops.partial));
+                                }
+                            });
+                        cols[1].horizontal(|ui| {
+                            ui.strong(if is_plan { "规划日志" } else { "仿真日志" });
+                            if ui.small_button("清空").clicked() {
+                                clear_sim = true;
                             }
                         });
-                    cols[1].horizontal(|ui| {
-                        ui.strong("仿真日志");
-                        if ui.small_button("清空").clicked() {
-                            clear_sim = true;
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("log_child")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(&mut cols[1], |ui| {
+                                let lines = if is_plan { &self.plan.log } else { &self.sim.log };
+                                for l in lines {
+                                    ui.monospace(l);
+                                }
+                            });
                     });
-                    egui::ScrollArea::vertical()
-                        .id_salt("log_sim")
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(&mut cols[1], |ui| {
-                            for l in &self.sim.log {
-                                ui.monospace(l);
-                            }
-                        });
-                });
                 } else {
                     egui::ScrollArea::vertical()
                         .id_salt("log_backend")
@@ -433,7 +456,11 @@ impl ArmView {
                         });
                 }
                 if clear_sim {
-                    self.sim.log.clear();
+                    if is_plan {
+                        self.plan.log.clear();
+                    } else {
+                        self.sim.log.clear();
+                    }
                 }
             });
     }
@@ -442,9 +469,12 @@ impl ArmView {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Vision, "视觉过程");
-                ui.selectable_value(&mut self.tab, Tab::PlanSim, "规划与仿真");
+                ui.selectable_value(&mut self.tab, Tab::Sim, "仿真");
+                ui.selectable_value(&mut self.tab, Tab::Plan, "规划");
                 ui.selectable_value(&mut self.tab, Tab::Analysis, "分析");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 右对齐：参数配置贴在页签行最右侧（先画的在最右）
+                    ui.selectable_value(&mut self.tab, Tab::Config, "参数配置");
                     if !self.font_note.is_empty() {
                         ui.weak(&self.font_note);
                     }
@@ -454,8 +484,15 @@ impl ArmView {
 
             match self.tab {
                 Tab::Vision => self.vision_tab(ui),
-                Tab::PlanSim => self.sim.ui(ui, &self.ops.log_path),
+                Tab::Sim => self.sim.ui(ui, &self.ops.log_path),
+                Tab::Plan => {
+                    // `plan` 与 `ops` 是两个字段，同时可变借用各自的字段是允许的；
+                    // 日志路径先取出来，避免第二次借用 `ops`
+                    let log_path = self.ops.log_path.clone();
+                    self.plan.ui(ui, &mut self.ops, &log_path);
+                }
                 Tab::Analysis => self.analysis.ui(ui),
+                Tab::Config => self.config.ui(ui),
             }
         });
     }

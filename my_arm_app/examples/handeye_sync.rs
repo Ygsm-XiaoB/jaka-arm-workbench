@@ -206,7 +206,7 @@ fn main() -> anyhow::Result<()> {
             };
             let n = f.gray.len() as f64;
             let lum = f.gray.iter().map(|&v| v as f64).sum::<f64>() / n;
-            let otsu = my_arm_app::vision::detect::otsu_threshold(&f.gray) as f64;
+            let otsu = my_arm_app::public::img::otsu_threshold(&f.gray) as f64;
             let Ok(mut d) = my_arm_app::vision::detect::detect_board(
                 &f.gray,
                 f.w as usize,

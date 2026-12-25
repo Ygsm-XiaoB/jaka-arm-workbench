@@ -4,27 +4,27 @@
 //! 大转角（> 0.5 rad ≈ 28°）、短段（Δd ≤ 3mm 不判转角）、大姿态变化（> 5°）都收缩 tol 到
 //! `tol_min` 或 0，防止控制器跳过点或产生 J6 速度尖峰。终点连发两次（先小 tol，再 0）确保精确到达。
 
-use std::sync::{Arc, Mutex};
-
-use libjaka::JakaA5;
 use robot_behavior::RobotException;
 
 use super::super::backpressure::wait_until_queue_ready;
 use super::super::cmd_channel::set_cmd;
 use super::super::fk::calc_cartesian_for_jaka;
 use super::super::robot_io::{LockExt, finish_and_wait};
+use super::ExecCtx;
 
 use crate::public::utils::{calc_cart_dist, max_joint_diff, pose_jaka_from_mm_deg};
-use crate::config::ExecutionConfig;
 
 /// 【方案2】：带过渡半径（tol）的笛卡尔直线指令背压控流下发
 /// 循环调用 move_to，底层会自动在点之间做圆弧过渡，速度不中断。
 pub fn exec_cartesian_blending(
-    robot: &Arc<Mutex<JakaA5>>, 
-    traj_joints: &[[f64; 6]], 
-    traj_poses: &[[f64; 6]],
-    cfg: &ExecutionConfig
+    ctx: &ExecCtx<'_>,
 ) -> anyhow::Result<()> {
+    // 只取方案 2 用得到的字段。位姿缺失时退回 FK——与本方案原来的
+    // "空数组即降级"是同一语义，只是来源从"调用方传空切片"变成 `None`。
+    let robot = ctx.robot;
+    let traj_joints = ctx.joints;
+    let traj_poses: &[[f64; 6]] = ctx.poses.unwrap_or(&[]);
+    let cfg = ctx.cfg;
     if traj_joints.is_empty() { return Err(RobotException::CommandException( "传入的轨迹点为空！".to_string()).into()); }
     if traj_poses.is_empty() { println!("[笛卡尔平滑模式] 笛卡尔位姿数据为空，降级为FK计算"); }
     

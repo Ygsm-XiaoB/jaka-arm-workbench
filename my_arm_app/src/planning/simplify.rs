@@ -9,7 +9,7 @@
 
 use nalgebra::Vector3;
 
-use super::kinematics::KinematicsSolver;
+use crate::kernel::kinematics::KinematicsSolver;
 use crate::tool::ToolFrame;
 
 /// 判据点：关节角 FK 后按当前工具做正变换（工具 0 时即法兰点）。

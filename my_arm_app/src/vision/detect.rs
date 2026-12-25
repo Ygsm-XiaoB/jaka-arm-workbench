@@ -45,6 +45,7 @@ use anyhow::{Context, ensure};
 use nalgebra as na;
 
 use super::{Iso, frame::Frame, pnp};
+use crate::public::img::DarkCut;
 
 /// 一个参与 PnP 的观测点：像坐标 + 棋盘格上对应的世界坐标（mm，板上 z=0）。
 #[derive(Clone, Copy, Debug)]
@@ -102,7 +103,7 @@ pub fn detect_board(
     ensure!(target.cols >= 2 && target.rows >= 2, "棋盘格内角点数无效");
     ensure!(target.square_mm > 0.0, "棋盘格边长必须 > 0");
 
-    let thresh = otsu_threshold(gray);
+    let thresh = DarkCut::otsu(gray);
     let min_area = 150.0_f64.max((w * h) as f64 / 8000.0);
     let max_area = (w * h) as f64 / 4.0;
 
@@ -338,63 +339,16 @@ pub fn detect_and_solve(
 // 二值化
 // ==========================================================================
 
-/// Otsu 阈值（类间方差最大）。
-///
-/// **公式**：把灰度直方图按阈值 `t` 分成两类，令 `w0/w1` 为两类像素占比、`μ0/μ1` 为均值，
-/// 取使 `σ²(t) = w0·w1·(μ0 − μ1)²` 最大的 `t`。对光照均匀的棋盘格（黑白双峰）很稳。
-///
-/// 返回的 `t` 属于**暗类**：判暗必须写 `gray <= t`。写成 `gray < t` 会把整级 `gray == t`
-/// 的像素划给亮类——双峰干净图（如 `{20, 220}`）解出 `t=20` 时暗像素数为 0，
-/// 整帧判"黑格不足"。[`feature_detect`] 侧为同一问题显式 `+1`，两处口径必须一致。
-pub fn otsu_threshold(gray: &[u8]) -> u8 {
-    let mut hist = [0usize; 256];
-    for &p in gray {
-        hist[p as usize] += 1;
-    }
-    let total = gray.len() as f64;
-    if total <= 0.0 {
-        return 128;
-    }
-    let sum_all: f64 = hist
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| i as f64 * c as f64)
-        .sum();
-    let mut w_bg = 0.0;
-    let mut sum_bg = 0.0;
-    let mut best_t = 0u8;
-    let mut best_var = -1.0;
-    for t in 0..256usize {
-        w_bg += hist[t] as f64;
-        if w_bg == 0.0 {
-            continue;
-        }
-        let w_fg = total - w_bg;
-        if w_fg == 0.0 {
-            break;
-        }
-        sum_bg += t as f64 * hist[t] as f64;
-        let m_bg = sum_bg / w_bg;
-        let m_fg = (sum_all - sum_bg) / w_fg;
-        let var = w_bg * w_fg * (m_bg - m_fg) * (m_bg - m_fg);
-        if var > best_var {
-            best_var = var;
-            best_t = t as u8;
-        }
-    }
-    best_t
-}
-
 // ==========================================================================
 // 连通域
 // ==========================================================================
 
-/// 标出"暗"连通域（灰度 < 阈值），4 邻域。返回 (像素索引列表, 包围盒)。
+/// 标出"暗"连通域（判据见 [`DarkCut::is_dark`]），4 邻域。返回 (像素索引列表, 包围盒)。
 fn label_dark_components(
     gray: &[u8],
     w: usize,
     h: usize,
-    thresh: u8,
+    thresh: DarkCut,
     min_area: f64,
     max_area: f64,
 ) -> Vec<(Vec<u32>, [usize; 4])> {
@@ -405,7 +359,7 @@ fn label_dark_components(
     const MAX_COMPONENTS: usize = 20_000;
 
     for start in 0..n {
-        if visited[start] || gray[start] > thresh {
+        if visited[start] || !thresh.is_dark(gray[start]) {
             continue;
         }
         stack.clear();
@@ -432,28 +386,28 @@ fn label_dark_components(
             }
             if x > 0 {
                 let j = i - 1;
-                if !visited[j] && gray[j] <= thresh {
+                if !visited[j] && thresh.is_dark(gray[j]) {
                     visited[j] = true;
                     stack.push(j as u32);
                 }
             }
             if x + 1 < w {
                 let j = i + 1;
-                if !visited[j] && gray[j] <= thresh {
+                if !visited[j] && thresh.is_dark(gray[j]) {
                     visited[j] = true;
                     stack.push(j as u32);
                 }
             }
             if y > 0 {
                 let j = i - w;
-                if !visited[j] && gray[j] <= thresh {
+                if !visited[j] && thresh.is_dark(gray[j]) {
                     visited[j] = true;
                     stack.push(j as u32);
                 }
             }
             if y + 1 < h {
                 let j = i + w;
-                if !visited[j] && gray[j] <= thresh {
+                if !visited[j] && thresh.is_dark(gray[j]) {
                     visited[j] = true;
                     stack.push(j as u32);
                 }
@@ -1431,7 +1385,7 @@ mod tests {
     fn otsu_on_bimodal() {
         let mut img = vec![20u8; 1000];
         img.extend(vec![220u8; 1000]);
-        let t = otsu_threshold(&img);
+        let t = DarkCut::otsu(&img).threshold();
         assert!(t >= 20 && t < 220, "阈值 {} 不落在两峰之间", t);
     }
 
@@ -1441,9 +1395,9 @@ mod tests {
     fn otsu_dark_includes_threshold_level() {
         let mut img = vec![20u8; 100];
         img.extend(vec![220u8; 100]);
-        let t = otsu_threshold(&img);
+        let t = DarkCut::otsu(&img);
         let comps = label_dark_components(&img, 10, 20, t, 1.0, 1.0e9);
-        assert_eq!(comps.len(), 1, "阈值 {} 下暗连通域数应为 1", t);
+        assert_eq!(comps.len(), 1, "阈值 {} 下暗连通域数应为 1", t.threshold());
     }
 
 

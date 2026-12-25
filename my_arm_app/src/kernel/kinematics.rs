@@ -1,19 +1,22 @@
-//! 纯运动学求解器（规划端对外接口）。
+//! 纯运动学求解器（共享内核）。
 //!
-//! FK / IK 的**实现**在 `crate::public::utils::FkSolver`，本模块只保留规划端独有的部分
+//! FK / IK 的**实现**在 `crate::public::utils::FkSolver`，本模块只保留跨端共用的部分
 //! （位姿序列 → 关节序列、按种子展开分支、逐点限位检查）。
 //! 对外 API：`new` / `solve_fk` / `solve_ik` / `link_frames` / `map_poses_to_joints`。
 //! 单位统一：关节角 **rad**、位置 **m**（`Isometry3` 口径），欧拉角只在写文件时换成度。
+//!
+//! 视觉端做手眼标定要用 `solve_ik` 从像素反推关节角，所以这一层放在共享内核而不是规划端——
+//! 否则视觉端要反向依赖 `planning`，违背 `public ← kernel ← 各端` 的单向依赖。
 
 use std::f64::consts::PI;
 use anyhow::{Context, ensure};
 use nalgebra as na;
 
-use super::{A5_LIMIT_MAX, A5_LIMIT_MIN};
+use crate::kernel::{A5_LIMIT_MAX, A5_LIMIT_MIN};
 use crate::public::utils::FkSolver;
 
 /// ==========================================================================
-/// 规划端的运动学求解器（实现见 `crate::public::utils::FkSolver`）
+/// 运动学求解器（实现见 `crate::public::utils::FkSolver`）
 /// 使用 RsBullet，借助它解析 URDF 拓扑并提供内置的 IK 迭代器。
 /// 不调用 physics.step()，因此没有重力、碰撞和时间演算，仅做纯数学计算（毫秒级即可出结果）。
 /// 计算FK、IK、轨迹映射等。
@@ -34,7 +37,7 @@ impl KinematicsSolver {
         self.inner.fk(joints)
     }
 
-    /// 各 link 的世界位姿 + 末端 link 下标（自碰撞检查用，见 [`super::collision`]）。
+    /// 各 link 的世界位姿 + 末端 link 下标（自碰撞检查用，见 [`crate::planning::collision`]）。
     /// 返回 `(frames, ee)`：`frames[ee]` 即法兰位姿，`frames[0]` 是基座原点。
     pub fn link_frames(
         &mut self,

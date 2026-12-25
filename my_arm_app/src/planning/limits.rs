@@ -7,7 +7,7 @@ use anyhow::ensure;
 use nalgebra as na;
 use robot_behavior::Joints;
 
-use super::kinematics::KinematicsSolver;
+use crate::kernel::kinematics::KinematicsSolver;
 use super::{A5_LIMIT_MAX, A5_LIMIT_MIN};
 use crate::SimJakaA5;
 use crate::config::SERVO_DT;

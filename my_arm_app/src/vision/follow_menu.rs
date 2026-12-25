@@ -10,7 +10,7 @@ use anyhow::Result;
 use libjaka::JakaA5;
 
 use crate::config::AppConfig;
-use crate::planning::KinematicsSolver;
+use crate::public::utils::FkSolver;
 use crate::vision::{
     follow::{FollowRuntime, FollowScheme, exec_follow},
 };
@@ -23,7 +23,7 @@ use crate::public::input::*;
 /// `3` 或不带参数 = 方案 3（servo_j 伺服流）。只认这三个取值，没有旧编号兼容。
 /// 结束方式有两种：触发停车判定，或全局输入线程读到回车（置 `abort_requested()`，
 /// `exec_follow` 每帧检查）。
-pub fn cmd_follow(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>, arg: &str) -> Result<()> {
+pub fn menu(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>, arg: &str) -> Result<()> {
     crate::vision::ensure_calibrated(cfg)?;
     let scheme = FollowScheme::from_arg(arg)?;
     println!();
@@ -36,7 +36,7 @@ pub fn cmd_follow(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>, arg: &str) -> Res
     ensure_preview_source(cfg);
     let thread = spawn_vision_thread(cfg);
     let slot = thread.slot.clone();
-    let mut solver = KinematicsSolver::new()?;
+    let mut solver = FkSolver::new()?;
 
     // 不 spawn 读行线程，理由与录制相同（见 `record_menu` 同位置注释：会与 `input_hub` 抢 stdin）：
     // 全局输入线程读到回车时置 `abort_requested()`，`exec_follow` 每帧检查（follow.rs）。
@@ -63,4 +63,3 @@ pub fn cmd_follow(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>, arg: &str) -> Res
     );
     Ok(())
 }
-

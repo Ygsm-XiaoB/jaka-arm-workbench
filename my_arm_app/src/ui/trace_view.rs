@@ -1,7 +1,7 @@
-//! 页签 A · 视觉过程（期 2）：读 `trace_*` 目录，显示 18 阶段快照。
+//! 页签 A · 视觉过程（期 2）：读 `trace_*` 目录，显示 20 阶段快照。
 //!
 //! 数据由生产端 `src/trace.rs` 落盘（`ui.trace_enable = true` 时）：
-//! 每个阶段是 `step_NN_<name>.{json,png,bin}` 三件套中的若干，缺的就是没导出。
+//! 每个阶段是 `step_NN_<name>_<中文步骤>.{json,u16,u8,bin}` 若干件中的几件，缺的就是没导出。
 //! 本模块**只读**这些文件，不写业务文件。
 
 use std::path::{Path, PathBuf};

@@ -8,6 +8,7 @@
 //! 4. FK / IK 求解器（规划、执行、分析三端共用这一份）
 //! 5. crate 环境（模型目录、仿真模式、仿真步数上限）
 //! 6. 停止标志（Ctrl+C 协作）
+//! 6b. 低通滤波（`low_pass_filter`：规划收尾与录制后处理共用的同一份）
 //! 7. 容错加锁（`LockExt`，全项目的 `Arc<Mutex<JakaA5>>` 都走它）
 //!
 //! `lib.rs` 内部 `use` 了 5/6 两项（`asset_dir` / `stop_flag`），所以 `lib.rs` 里
@@ -497,6 +498,74 @@ pub fn abort_requested() -> bool {
 /// 把全局标志设为"未运行"，`control_with_flow` 的闭包下一帧就会 `ControlFlow::Break`。
 pub fn request_abort() {
     stop_flag().store(false, Ordering::SeqCst);
+}
+
+/// 低通滤波，消除 IK 逆解的数值毛刺：简单的滑动平均（对称窗口）。
+///
+/// `window_size` 为偶数时自动加 1（保持窗口对称、无相位偏移）；边界处缩短窗口但保持对称。
+/// 空轨迹或 `window_size <= 1` 时原样返回。
+///
+/// 规划端收尾滤波与执行端录制后处理共用这一份：两个端都调它，放在 `public`
+/// 才不需要让执行端依赖规划端内部实现。
+pub fn low_pass_filter(traj: &[[f64; 6]], window_size: usize) -> Vec<[f64; 6]> {
+    if traj.is_empty() || window_size <= 1 {
+        return traj.to_vec();
+    }
+
+    let window_size = if window_size % 2 == 0 { window_size + 1 } else { window_size };
+    let window_size_half = window_size / 2;
+
+    let mut filtered_traj = traj.to_vec();
+    for i in 0..traj.len() {
+        // 边界为"缩短窗口但保持对称"
+        let start = i.saturating_sub(window_size_half);
+        let end = (i + window_size_half + 1).min(traj.len());
+        for j in 0..6 {
+            let sum: f64 = traj[start..end].iter().map(|pt| pt[j]).sum();
+            filtered_traj[i][j] = sum / (end - start) as f64;
+        }
+    }
+
+    filtered_traj
+}
+
+// ============================================================================
+// 4b. 关节角 → 报文位姿（进程级缓存）
+// ============================================================================
+
+/// 进程级 FK 求解器缓存：`fk_mm_deg` 按 8ms 逐帧调用，每次新建求解器太慢。
+///
+/// 缓存 `Result`，初始化失败时把错误带回调用方而不是 panic。
+static FK_SOLVER: std::sync::OnceLock<
+    Result<std::sync::Mutex<FkSolver>, String>,
+> = std::sync::OnceLock::new();
+
+/// 将关节角（rad）通过纯数学 FK 转换为笛卡尔位姿（JAKA 报文口径）。
+///
+/// 报文格式：`[X(mm), Y(mm), Z(mm), RX(deg), RY(deg), RZ(deg)]`。
+/// 求解器初始化失败会一直以 `Err` 返回（结果缓存在静态里，不 panic）。
+///
+/// 仿真端、视觉端标定与前端预览都要用它算法兰位姿；放在 `public` 才不需要各自去依赖
+/// `execution`，否则"记录端与比对端同源"这件事会变成跨端耦合。
+pub fn calc_cartesian_for_jaka(q: &[f64; 6]) -> anyhow::Result<[f64; 6]> {
+    anyhow::ensure!(
+        q.iter().all(|v| v.is_finite()),
+        "[正运动学] FK 输入包含非有限关节角: {:?}",
+        q
+    );
+
+    let solver = FK_SOLVER.get_or_init(|| {
+        FkSolver::new()
+            .map(std::sync::Mutex::new)
+            .map_err(|e| format!("[正运动学] FK 求解器初始化失败: {e}"))
+    });
+    let mutex = solver
+        .as_ref()
+        .map_err(|err| anyhow::anyhow!("[正运动学] FK 求解器初始化失败: {}", err))?;
+    let mut guard = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.fk_mm_deg(q)
 }
 
 #[cfg(test)]

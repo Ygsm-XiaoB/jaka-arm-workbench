@@ -39,7 +39,7 @@
 use nalgebra as na;
 
 use crate::config::AppConfig;
-use crate::planning::work::ProcessFile;
+use crate::kernel::work::ProcessFile;
 use crate::public::geom::pose7_to_iso;
 use crate::vision::Iso;
 use crate::vision::stitch;
@@ -70,7 +70,7 @@ pub struct Ctx<'a> {
 }
 
 /// 跑四**级**链，就地修正 `pts`，返回**是否真的校准过**（`false` = 本批成了锚批）。
-pub fn calibrate(ctx: &Ctx, pts: &mut [UvR]) -> bool {
+pub(crate) fn calibrate(ctx: &Ctx, pts: &mut [UvR]) -> bool {
     if pts.is_empty() {
         return false;
     }
@@ -235,7 +235,7 @@ fn apply_delta_inv(pts: &mut [UvR], delta: &Iso) {
 /// 锚表为空、或匹配数不足时返回 `None`，由调用方继续降级。
 fn anchor_fit(
     cfg: &AppConfig,
-    anchors: &[crate::planning::work::AnchorHole],
+    anchors: &[crate::kernel::work::AnchorHole],
     pts: &[UvR],
 ) -> Option<stitch::PlanarFit> {
     if anchors.is_empty() {

@@ -1,4 +1,4 @@
-//! 过程快照（期 2）：把 18 个阶段的中间产物落盘，供页签 A 回看。
+//! 过程快照（期 2）：把 20 个阶段的中间产物落盘，供页签 A 回看。
 //!
 //! # 开关
 //!
@@ -278,8 +278,8 @@ pub fn stage_mask_raw(name: &str, m: &[bool], w: usize, h: usize) {
 
 /// 文件名带上"哪一步出的数据"的中文说明：`step_01_raw` → `step_01_raw_原始帧`。
 fn step_name(name: &str) -> String {
-    // 期 2 修订：多视位**点云融合**发生在拟合之前 → 单独 `step_13_views_fuse`；
-    // 原 13–18（拟合相关）顺延为 14–19。内部 key 仍用旧名，这里映射成新文件名。
+    // 多视位**点云融合**与"拟合用抽稀"发生在拟合之前 → 单独 `step_13_views_fuse` /
+    // `step_14_fit_thin`；原 13–18（拟合相关）顺延为 15–20。内部 key 仍用旧名，这里映射成新文件名。
     let (id, label) = match name {
         "step_01_raw" => ("step_01_raw", "原始帧"),
         "step_02_seg" => ("step_02_seg", "段内鲁棒均值"),

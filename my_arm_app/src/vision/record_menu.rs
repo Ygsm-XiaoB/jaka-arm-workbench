@@ -13,7 +13,7 @@ use libjaka::JakaA5;
 
 use crate::config::AppConfig;
 use crate::execution::read_robot_state;
-use crate::planning::KinematicsSolver;
+use crate::kernel::kinematics::KinematicsSolver;
 use crate::public::prompt;
 use crate::public::utils::FkSolver;
 use crate::vision::{
@@ -28,7 +28,7 @@ use crate::public::input::*;
 /// 机械臂全程不动，人手持棋盘格在视野内移动；每帧按 8ms 节拍取一次视觉观测。
 /// 结束条件：全局输入线程读到回车（置 `abort_requested()`）。
 /// 样本不足 10 帧、后处理任一道校验不过都会返回 `Err`，不写文件。
-pub fn cmd_record(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
+pub fn menu(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
     crate::vision::ensure_calibrated(cfg)?;
     println!();
     println!("== 录制目标轨迹（只测不控） ==");
@@ -120,4 +120,3 @@ pub fn cmd_record(cfg: &AppConfig, robot: &Arc<Mutex<JakaA5>>) -> Result<()> {
     println!("回放：方案 3 → `6 {} 3`（只发不收）；方案 2 → `6 {} 2`（笛卡尔过渡）", path.display(), path.display());
     Ok(())
 }
-

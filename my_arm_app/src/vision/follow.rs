@@ -52,14 +52,15 @@ use super::policy::{
     FollowState, Limits, MotionMonitor, StopCause, StopThresholds, joint_margin, should_stop,
 };
 use super::refgen::RefGen;
-use super::{Iso, flange_from_camera, iso_from_fk, pos_err_mm, rot_err_deg};
+use super::{Iso, flange_from_camera, iso_from_fk};
+#[cfg(test)]
+use super::{pos_err_mm, rot_err_deg};
 use crate::config::{AppConfig, SERVO_DT};
 // 方案 2 复用执行端的队列背压 / 指令通道（见 `execution::mod` 的 re-export）
 use crate::execution::{
     LockExt, apply_servo_filter, poll_until_arrived, read_robot_state, set_cmd,
     wait_until_queue_ready,
 };
-use crate::planning::KinematicsSolver;
 use crate::public::utils::{FkSolver, calc_cart_dist, continuous_euler_deg, pose_jaka_from_mm_deg};
 
 /// 连续 Hold（本帧不下发）达到这么多帧就停车。
@@ -98,7 +99,7 @@ pub struct FollowStats {
 pub struct FollowRuntime<'a> {
     pub cfg: &'a AppConfig,
     pub slot: &'a ObsSlot,
-    pub solver: &'a mut KinematicsSolver,
+    pub solver: &'a mut FkSolver,
 }
 
 /// 实时跟随的**下发方式**（两者共用同一套观测 / 外推 / 限幅 / 停车判定）。
@@ -346,7 +347,7 @@ impl<'a> FollowCore<'a> {
     /// 此时"指令差"这条停车判据不做判断（宁可不停，也不误停）。
     pub fn step(
         &mut self,
-        solver: &mut KinematicsSolver,
+        solver: &mut FkSolver,
         slot: &ObsSlot,
         q_act: Option<[f64; 6]>,
     ) -> FrameOut {
@@ -410,11 +411,11 @@ impl<'a> FollowCore<'a> {
         );
 
         // 4) IK（以上一帧关节为种子，保证分支连续）
-        // `solve_ik` 吃**米**，`T_b_f` 是 mm：必须 ×0.001（与 `record.rs` 同一口径）。
+        // `FkSolver::ik` 吃**米**，`T_b_f` 是 mm：必须 ×0.001（与 `record.rs` 同一口径）。
         // 忘了这一步目标就跑到几百米外，IK 恒失败。
         let mut t_b_f_target_m = t_b_f_target;
         t_b_f_target_m.translation.vector *= 0.001;
-        let q_target = match solver.solve_ik(&t_b_f_target_m, &self.last_q) {
+        let q_target = match solver.ik(&t_b_f_target_m, &self.last_q) {
             Ok(q) => q,
             // IK 失败：本帧保持不动，但不立刻停（可能是单帧噪声）；
             // 连续失败由 `enter_hold` 计数，满阈值才停。
@@ -517,7 +518,7 @@ impl<'a> FollowCore<'a> {
 }
 
 /// 主入口：按 `scheme` 分派到两套下发方式。
-pub fn exec_follow(
+pub(crate) fn exec_follow(
     robot: &Arc<Mutex<JakaA5>>,
     rt: FollowRuntime<'_>,
     scheme: FollowScheme,
@@ -792,7 +793,8 @@ fn wait_first_obs(slot: &ObsSlot, timeout: Duration) -> Result<super::frame::Obs
 }
 
 /// 位姿误差摘要。
-pub fn err_str(a: &Iso, b: &Iso) -> String {
+#[cfg(test)]
+pub(crate) fn err_str(a: &Iso, b: &Iso) -> String {
     format!("{:.2}mm / {:.2}°", pos_err_mm(a, b), rot_err_deg(a, b))
 }
 
@@ -846,7 +848,7 @@ mod tests {
     #[test]
     fn err_str_formats() {
         let a = Iso::identity();
-        let b = super::super::iso_from_parts([1.0, 0.0, 0.0], na::UnitQuaternion::identity());
+        let b = crate::public::geom::iso_from_parts([1.0, 0.0, 0.0], na::UnitQuaternion::identity());
         assert!(err_str(&a, &b).contains("1.00mm"));
     }
 }

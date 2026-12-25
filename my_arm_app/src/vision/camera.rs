@@ -28,7 +28,7 @@ use crate::vision::{frame::{Frame, FrameSource, open_source}, preview::PreviewSl
 /// 全局预览槽：所有菜单命令共用同一个 HTTP 服务（端口只绑一次）。
 pub static PREVIEW: std::sync::OnceLock<PreviewSlot> = std::sync::OnceLock::new();
 
-pub fn preview() -> &'static PreviewSlot {
+pub(crate) fn preview() -> &'static PreviewSlot {
     PREVIEW.get_or_init(PreviewSlot::new)
 }
 
@@ -39,17 +39,17 @@ pub fn preview() -> &'static PreviewSlot {
 pub static SRC: std::sync::OnceLock<std::sync::Arc<Mutex<Option<Box<dyn FrameSource>>>>> =
     std::sync::OnceLock::new();
 
-pub fn src_slot() -> &'static std::sync::Arc<Mutex<Option<Box<dyn FrameSource>>>> {
+pub(crate) fn src_slot() -> &'static std::sync::Arc<Mutex<Option<Box<dyn FrameSource>>>> {
     SRC.get_or_init(|| std::sync::Arc::new(Mutex::new(None)))
 }
 
 /// 命令要独占相机时把源取走（预览线程会看到 `None` 而空转）。
-pub fn take_source() -> Option<Box<dyn FrameSource>> {
+pub(crate) fn take_source() -> Option<Box<dyn FrameSource>> {
     src_slot().lock().ok()?.take()
 }
 
 /// 命令用完把源放回，预览继续。
-pub fn put_source(src: Box<dyn FrameSource>) {
+pub(crate) fn put_source(src: Box<dyn FrameSource>) {
     if let Ok(mut g) = src_slot().lock() {
         *g = Some(src);
     }
@@ -72,13 +72,13 @@ impl Drop for BusyToken {
 }
 
 /// 标记"视觉链即将占用相机"，返回的凭证活到这次 `grab` 结束。
-pub fn begin_vision_busy() -> BusyToken {
+pub(crate) fn begin_vision_busy() -> BusyToken {
     VISION_BUSY.fetch_add(1, Ordering::SeqCst);
     BusyToken(())
 }
 
 /// 当前有没有视觉链在占用相机（预览泵据此让路）。
-pub fn vision_busy() -> bool {
+pub(crate) fn vision_busy() -> bool {
     VISION_BUSY.load(Ordering::SeqCst) > 0
 }
 
@@ -163,7 +163,7 @@ pub fn ensure_preview_source(cfg: &AppConfig) {
 }
 
 /// 打开取帧源并挂上预览（预览挂了不影响取帧，见 `vision::preview` 的注释）。
-pub fn open_src(cfg: &AppConfig) -> Result<Box<dyn FrameSource>> {
+pub(crate) fn open_src(cfg: &AppConfig) -> Result<Box<dyn FrameSource>> {
     // 顺序：BusyProbe(预览包装(真相机))。`grab` 从外到内先置 `VISION_BUSY` 再进 SDK，
     // 预览槽仍由内层的 `PreviewSource` 在每次成功取帧后更新。
     let src: Box<dyn FrameSource> = Box::new(BusyProbe {
@@ -223,7 +223,7 @@ pub fn start_preview(cfg: &AppConfig) {
 /// 传的是**共享源的克隆**而不是取走它：`VisionThread` 每帧只在取帧那一下持锁，
 /// 预览与其它命令仍能看到源（见 `vision::frame` 的 `SrcSlot` 注释）。
 /// 调用前先 [`ensure_preview_source`]，否则线程会一直取不到帧（现场表现为"相机没图像"）。
-pub fn spawn_vision_thread(cfg: &AppConfig) -> crate::vision::frame::VisionThread {
+pub(crate) fn spawn_vision_thread(cfg: &AppConfig) -> crate::vision::frame::VisionThread {
     crate::vision::frame::VisionThread::spawn(src_slot().clone(), cfg.clone(), None)
 }
 
@@ -231,6 +231,6 @@ pub fn spawn_vision_thread(cfg: &AppConfig) -> crate::vision::frame::VisionThrea
 ///
 /// 每次标定一个新目录，重标不会覆盖上次的证据。目录名逻辑统一在 `vision::evidence_dir`
 /// （内参前缀 `calib_`、手眼前缀 `handeye_`）。
-pub fn calib_image_dir(cfg: &AppConfig) -> PathBuf {
+pub(crate) fn calib_image_dir(cfg: &AppConfig) -> PathBuf {
     crate::vision::evidence_dir(cfg, "calib")
 }

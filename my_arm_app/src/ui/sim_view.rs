@@ -1,4 +1,4 @@
-//! 页签 B：规划与仿真（期 3）。
+//! 页签「仿真」：轨迹 / 记录回放（附录 N §6，期 3）。
 //!
 //! # 分工
 //!
@@ -172,7 +172,7 @@ impl SimView {
         self.last_embed_pos = (0, 0, 0, 0);
     }
 
-    /// 离开「规划与仿真」页签时调用：仿真在跑就关掉（切回来再点启动）。
+    /// 离开「仿真」页签时调用：仿真在跑就关掉（切回来再点启动）。
     pub fn stop_if_running(&mut self) {
         if self.child.is_some() {
             self.stop();
@@ -256,6 +256,26 @@ impl SimView {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, log_path: &std::path::Path) {
+        self.begin(log_path);
+        let alive = self.child.is_some();
+        self.toolbar(ui, alive);
+        ui.separator();
+        self.player(ui, alive);
+        if let Some(d) = &self.deviation {
+            ui.colored_label(
+                egui::Color32::from_rgb(220, 160, 60),
+                format!("计划 vs 实际 最大偏差：{d}"),
+            );
+        }
+        if let Some(e) = &self.error {
+            ui.colored_label(egui::Color32::from_rgb(220, 80, 80), e);
+        }
+        ui.separator();
+        self.viewer_area(ui, alive);
+    }
+
+    /// 日志文件跟着前端会话目录走；收子进程输出、更新播放状态。
+    fn begin(&mut self, log_path: &std::path::Path) {
         // 换会话目录（前端「新建目录」）后要重开文件，否则仿真日志还写在上一个目录里
         if self.log_file.is_none() || self.log_path.as_path() != log_path {
             self.log_path = log_path.to_path_buf();
@@ -267,8 +287,9 @@ impl SimView {
                 .ok();
         }
         self.poll();
-        let alive = self.child.is_some();
+    }
 
+    fn toolbar(&mut self, ui: &mut egui::Ui, alive: bool) {
         ui.horizontal_wrapped(|ui| {
             ui.label("轨迹");
             ui.add(
@@ -315,8 +336,10 @@ impl SimView {
                 let _ = ui.checkbox(&mut self.looping, "循环");
             }
         });
+    }
 
-        ui.separator();
+    /// 播放器（⏮ / ⏯ / ⏭ / 滑块 / 倍率）。
+    fn player(&mut self, ui: &mut egui::Ui, alive: bool) {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(alive, egui::Button::new("⏮"))
@@ -379,23 +402,23 @@ impl SimView {
                 self.write(&format!("rate {:.2}", self.rate));
             }
         });
+    }
 
-        if let Some(d) = &self.deviation {
-            ui.colored_label(
-                egui::Color32::from_rgb(220, 160, 60),
-                format!("计划 vs 实际 最大偏差：{d}"),
-            );
+    /// 3D 区：嵌入模式下这里是一块"给 Bullet 窗口用的洞"——egui 不在这里画东西，
+    /// 每帧把子弹窗口的位置同步到这个矩形上。日志已挪到底部面板右栏，
+    /// 3D 区直接占满本页签剩余高度。
+    fn viewer_area(&mut self, ui: &mut egui::Ui, alive: bool) {
+        if !alive {
+            ui.centered_and_justified(|ui| {
+                ui.weak("3D 未启动：生成轨迹后会自动加载，也可点「▶ 启动 3D」");
+            });
+            return;
         }
-        if let Some(e) = &self.error {
-            ui.colored_label(egui::Color32::from_rgb(220, 80, 80), e);
+        if !self.embed {
+            ui.weak("3D 在独立窗口里显示（「嵌入」已取消），本区域不画内容");
         }
-        ui.separator();
-
-        // 3D 区：嵌入模式下这里是一块"给 Bullet 窗口用的洞"——egui 不在这里画东西，
-        // 每帧把子弹窗口的位置同步到这个矩形上。日志已挪到底部面板右栏，
-        // 3D 区直接占满本页签剩余高度。
         let scene_h = ui.available_height().max(120.0);
-        if alive && self.embed {
+        if self.embed {
             let (_, scene_rect) =
                 ui.allocate_space(egui::vec2(ui.available_width(), scene_h));
             // 子窗口要贴到 panel 的边：`CentralPanel` 默认带 `menu_margin` 内边距，
@@ -800,7 +823,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut v = SimView::new(std::env::current_dir().unwrap());
         for _ in 0..2 {
-            ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     v.ui(ui, &std::env::temp_dir());
                 });

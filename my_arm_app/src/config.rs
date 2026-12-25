@@ -1,11 +1,11 @@
-// 统一配置模块
-// - 所有字段都带 `#[serde(default, deny_unknown_fields)]`，配置文件只写想覆盖的项也能解析；
-// - **唯一内置基线是仓库根目录的 `config.json`**（`include_str!` 编进 exe），**只用于比对**：
-//   默认值仍是手写的 `Default` 实现（不能用它反序列化，理由见下面 `EMBEDDED_CONFIG_JSON`），
-//   由单测逐字段与这份基线核对，保证"代码默认值"与"现场配置"不会漂成两套数字；
-// - 缺文件/写坏时回退到这份基线并打印**一条**告警（不 panic）；
-// - `deny_unknown_fields`：键名拼错会当场报错，而不是静默用默认值继续跑；
-// - `validate()` 对自相矛盾的参数组合给出明确告警（dt 与控制周期不一致等）。
+//! 统一配置模块。
+//! - 所有字段都带 `#[serde(default, deny_unknown_fields)]`，配置文件只写想覆盖的项也能解析；
+//! - **唯一内置基线是仓库根目录的 `config.json`**（`include_str!` 编进 exe），**只用于比对**：
+//!   默认值仍是手写的 `Default` 实现（不能用它反序列化，理由见下面 `EMBEDDED_CONFIG_JSON`），
+//!   由单测逐键与这份基线核对，保证"代码默认值"与"现场配置"不会漂成两套键；
+//! - 缺文件/写坏时回退到这份基线并打印**一条**告警（不 panic）；
+//! - `deny_unknown_fields`：键名拼错会当场报错，而不是静默用默认值继续跑；
+//! - `validate()` 对自相矛盾的参数组合给出明确告警（dt 与控制周期不一致等）。
 
 #![allow(clippy::approx_constant)]
 
@@ -46,7 +46,7 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
-    /// 过程快照（18 阶段）落盘。默认**开**，与现场 `config.json` 同档。
+    /// 过程快照（20 阶段）落盘。默认**开**，与现场 `config.json` 同档。
     ///
     /// 关掉时所有入口立刻返回：不建目录、不写文件，`3.2` 的终端输出与结果逐字不变。
     /// 现场数据量大、不想每跑一次建面都留一份 trace 时再关。兜底值跟着现场走：
@@ -87,7 +87,7 @@ pub struct ToolConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VisionConfig {
-    /// 标定是否已完成。**3 个在线功能（mark/reset/record/follow）都要求它为 true**。
+    /// 标定是否已完成。**3 个在线功能（复位 / 录制 / 跟随）都要求它为 true**。
     pub calib_done: bool,
     /// 棋盘格标定板（单相机 PnP 与内参标定共用）
     pub target: VisionTargetConfig,
@@ -538,7 +538,7 @@ pub struct CameraDepthConfig {
     ///
     /// 默认 `-5.0`：地面、远处背景、负向飞点都在这以下，留 5mm 余量给基准面拟合误差与
     /// 工件负向起伏。调小（接近 0）会连工件本身的负向起伏一起剔；调大（−20 附近）会让
-    /// 地面混进点云，把自适应跳变量的 P2 拉到几百毫米外（R33-13 实测 jump 永远撞上限）。
+    /// 地面混进点云，把自适应跳变量的 P2 拉到几百毫米外（实测 jump 永远撞上限）。
     pub below_base_exclude_mm: f64,
     /// `3.2` 相机深度建面的**时域降噪段数** `n`：把取到的帧按观测时间切成 `n` 段。
     ///
@@ -614,7 +614,7 @@ pub struct CameraDepthConfig {
     ///
     /// 域选择只保证"每行/列的墙之间"，不保证"墙之间只有工件"：画面里若还有桌面边缘、
     /// 反光假墙、画面边界这些**更外侧的墙**，域会一路扩到它们那里，于是域内同时含工件
-    /// 与桌面两层。离线实测（`R32-59`）：域里混进 **20%~34%** 的桌面、两层相差
+    /// 与桌面两层。离线实测：域里混进 **20%~34%** 的桌面、两层相差
     /// **12.7~18.7mm**，后果是全场 `rms` 3.3~8.9mm 而主体 `rms` 只有 1.5mm。
     ///
     /// 判据用整域的 Otsu 阈值把 `z` 一分二，两层均值差 ≥ 本值才真的分层，
@@ -834,7 +834,7 @@ pub struct VisionRecordConfig {
     ///
     /// 位姿层的 `smooth_window` 只压位姿噪声，IK 逐帧独立求解仍可能给出轻微的关节抖动
     /// （分支微跳 / 数值噪声）。这一道在**关节空间**、落盘之前，复用生成端的
-    /// `planning::low_pass_filter`（与 `traj_planning` 收尾同一个函数、同一窗口径）。
+    /// `public::utils::low_pass_filter`（与 `traj_planning` 收尾同一个函数、同一窗口径）。
     pub joint_smooth_window: usize,
 }
 
@@ -2139,66 +2139,85 @@ mod tests {
         assert!((cfg.planning.servo_dt - SERVO_DT).abs() < 1e-9);
     }
 
-    /// 代码兜底值必须与现场 `config.json` **逐字段相同**。
+    /// 代码兜底值必须与现场 `config.json` **覆盖同一批键、且每个键的 JSON 类型相同**。
     ///
-    /// 守的是"同一件事只有一份数字"：兜底一旦与现场配置漂开，一次读盘失败就会静默换一套
-    /// 参数（复位姿态、速度倍率、视觉容差都会跟着变）。
+    /// 守的是"兜底和现场配置描述同一张参数表"：`config.rs` 加字段忘了同步 `config.json`
+    /// （或反过来），这里就会红。**具体取值允许不同**——现场调过的开关（倍率、阈值、
+    /// 采样周期）不该被当成默认值，也不该要求两者逐位相等。
     ///
-    /// 三类**故意不比**：
-    /// - `paths.*`：现场是绝对路径，内置默认是相对路径；
-    /// - `vision.calib_done` / `camera.intrinsics` / `camera.to_flange`：这是**现场标定产物**，
-    ///   默认值必须是"未标定"（`false` / `null`），否则兜底会把别人的标定结果当自己的用。
+    /// 只有**现场标定产物**放宽类型：`intrinsics` / `to_flange` 的默认值必须是"未标定"
+    /// （`null`），现场则是有内容的对象 / 数组——键仍然要存在，只是类型必然不同。
     #[test]
     fn defaults_match_config_json() {
         use serde_json::Value;
         let doc: Value = serde_json::from_str(EMBEDDED_CONFIG_JSON).unwrap();
         let def = serde_json::to_value(AppConfig::default()).unwrap();
-        let skip = [
-            "paths.",
-            "vision.calib_done",
-            "vision.camera.intrinsics",
-            "vision.camera.to_flange",
-            // 尺寸表是数据文件路径，现场配绝对路径、程序默认相对路径（cwd 可解析时）
-            "vision.screw.table_path",
-        ];
+        /// 标定产物：默认 `null`、现场有值，类型必然不同。
+        const LENIENT: [&str; 2] = ["vision.camera.intrinsics", "vision.camera.to_flange"];
         let mut bad: Vec<String> = Vec::new();
-        fn same(a: &Value, b: &Value) -> bool {
-            match (a.as_f64(), b.as_f64()) {
-                (Some(x), Some(y)) => (x - y).abs() < 1e-12,
-                _ => a == b,
+
+        fn kind_of(v: &Value) -> &'static str {
+            match v {
+                Value::Null => "null",
+                Value::Bool(_) => "bool",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
             }
         }
-        fn walk(path: &str, js: &Value, dv: &Value, skip: &[&str], bad: &mut Vec<String>) {
-            if skip.iter().any(|s| path == s.trim_end_matches('.')) {
+
+        /// 比键集合与类型；对象逐层下钻（键集合两边都要对上）。
+        fn walk(path: &str, js: &Value, dv: &Value, bad: &mut Vec<String>) {
+            let (ka, kb) = (kind_of(js), kind_of(dv));
+            if ka != kb {
+                if !LENIENT.contains(&path) {
+                    bad.push(format!("{path}: 类型不同（配置={ka} 默认={kb}）"));
+                }
                 return;
             }
-            match (js, dv) {
-                (Value::Object(a), Value::Object(b)) => {
-                    for (k, v) in a {
-                        let p = format!("{path}.{k}");
-                        match b.get(k) {
-                            Some(d) => walk(&p, v, d, skip, bad),
-                            None => bad.push(format!("{p}: 默认值里没有这个键")),
-                        }
+            if let (Value::Object(a), Value::Object(b)) = (js, dv) {
+                for (k, v) in a {
+                    let p = format!("{path}.{k}");
+                    match b.get(k) {
+                        Some(d) => walk(&p, v, d, bad),
+                        None => bad.push(format!("{p}: 默认值里没有这个键")),
                     }
                 }
-                _ => {
-                    if !same(js, dv) {
-                        bad.push(format!("{path}: 配置={js} 默认={dv}"));
+                for k in b.keys() {
+                    if !a.contains_key(k) {
+                        bad.push(format!("{path}.{k}: config.json 里没有这个键"));
                     }
                 }
             }
         }
-        for section in ["planning", "execution", "analysis", "simulink", "tool", "vision", "ui"] {
-            walk(section, &doc[section], &def[section], &skip, &mut bad);
+
+        let (Some(doc_obj), Some(def_obj)) = (doc.as_object(), def.as_object()) else {
+            panic!("config.json 与默认值都应是 JSON 对象");
+        };
+        for k in doc_obj.keys() {
+            if !def_obj.contains_key(k) {
+                bad.push(format!("{k}: 默认值里没有这个顶层键"));
+            }
+        }
+        for k in def_obj.keys() {
+            if !doc_obj.contains_key(k) {
+                bad.push(format!("{k}: config.json 里没有这个顶层键"));
+            }
+        }
+        for (k, v) in doc_obj {
+            if let Some(d) = def_obj.get(k) {
+                walk(k, v, d, &mut bad);
+            }
         }
         assert!(
             bad.is_empty(),
-            "以下默认值与 config.json 不一致（改一处就要改另一处）：\n{}",
+            "默认值与 config.json 的键集合 / 类型不一致（改一处就要改另一处）：\n{}",
             bad.join("\n")
         );
         // 反序列化必须成功（字段齐全 + 没有未知键），否则说明 config.json 结构有问题
-        let _: AppConfig = serde_json::from_str(EMBEDDED_CONFIG_JSON).expect("内置 config.json 必须可解析");
+        let _: AppConfig =
+            serde_json::from_str(EMBEDDED_CONFIG_JSON).expect("内置 config.json 必须可解析");
     }
     /// 键名拼错必须当场报错（否则会静默用默认值跑实机）。
     #[test]

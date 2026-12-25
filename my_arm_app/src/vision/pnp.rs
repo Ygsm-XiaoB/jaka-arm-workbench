@@ -30,7 +30,7 @@ use crate::config::CameraIntrinsics;
 ///
 /// `points` 里 `x_mm/y_mm` 是棋盘格上的坐标（黑格中心），`z = 0`；
 /// `board_thickness_mm` 是棋盘格厚度（贴在目标表面时，板面与目标表面的距离）。
-pub fn solve_pnp(
+pub(crate) fn solve_pnp(
     points: &[BoardPoint],
     intr: &CameraIntrinsics,
     board_thickness_mm: f64,
@@ -179,7 +179,7 @@ fn fy_board(board_y_mm: f64) -> Iso {
 }
 
 /// 重投影 RMS（像素）：`√(Σ(du²+dv²)/N)`，投影失败（点在相机后面）的点不计入。
-pub fn reprojection_rms(
+pub(crate) fn reprojection_rms(
     t_ci_p: &Iso,
     wpts: &[[f64; 3]],
     points: &[BoardPoint],
@@ -221,7 +221,7 @@ pub fn project(t_ci_p: &Iso, p_p: &[f64; 3], intr: &CameraIntrinsics) -> Option<
 ///
 /// 先用 [`undistort_pixel`] 把像素去畸变到归一化坐标 `(x, y)`，再乘上深度：
 /// `p = (x·z, y·z, z)`。`z_mm` 来自深度图（**毫米**，沿相机 z 轴）。
-pub fn unproject(u: f64, v: f64, z_mm: f64, intr: &CameraIntrinsics) -> na::Vector3<f64> {
+pub(crate) fn unproject(u: f64, v: f64, z_mm: f64, intr: &CameraIntrinsics) -> na::Vector3<f64> {
     let [x, y] = undistort_pixel(u, v, intr);
     na::Vector3::new(x * z_mm, y * z_mm, z_mm)
 }
@@ -275,7 +275,7 @@ fn distort_norm(x: f64, y: f64, intr: &CameraIntrinsics) -> [f64; 2] {
 /// 迭代 x_{k+1} = x_k + (x_d − f(x_k))   （x_d 为观测到的归一化坐标）
 /// ```
 /// 30 次或残差 <1e-12 停止；`k1=k2=k3=p1=p2=0` 时直接返回。
-pub fn undistort_pixel(u: f64, v: f64, intr: &CameraIntrinsics) -> [f64; 2] {
+pub(crate) fn undistort_pixel(u: f64, v: f64, intr: &CameraIntrinsics) -> [f64; 2] {
     let xd = (u - intr.cx) / intr.fx;
     let yd = (v - intr.cy) / intr.fy;
     if intr.k1 == 0.0 && intr.k2 == 0.0 && intr.k3 == 0.0 && intr.p1 == 0.0 && intr.p2 == 0.0 {

@@ -41,7 +41,7 @@ pub use robot_io::{
     print_and_save_state, read_flange_pose7, read_robot_state, save_pose_entry, save_state_file,
     wait_until_target_reached,
 };
-pub use schemes::{exec_cartesian_blending, exec_ptp_direct, exec_servo_traj};
+pub use schemes::{ExecCtx, exec_cartesian_blending, exec_ptp_direct, exec_servo_traj};
 // 实时跟随的伺服流与轨迹方案 3 共用同一个滤波器设置入口（截止频率按 `global_scale` 折算）。
 pub(crate) use schemes::apply_servo_filter;
 pub use types::{LoadedSegment, LoadedTraj, SeamInfo, TrajPoint, load_traj};

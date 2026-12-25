@@ -36,7 +36,7 @@ pub fn ensure_calibrated(cfg: &crate::config::AppConfig) -> anyhow::Result<()> {
 }
 
 /// 手眼 `T_f_ci`（相机 → 法兰）。
-pub fn flange_from_camera(cfg: &crate::config::AppConfig) -> anyhow::Result<Iso> {
+pub(crate) fn flange_from_camera(cfg: &crate::config::AppConfig) -> anyhow::Result<Iso> {
     let p = cfg
         .vision
         .camera
@@ -53,7 +53,7 @@ pub fn flange_from_camera(cfg: &crate::config::AppConfig) -> anyhow::Result<Iso>
 ///
 /// 与内参标定同款：现场失败时这张图是唯一能复盘的东西。
 /// 目录不存在会自动创建；写失败只返回错误，由调用方决定是否告警（不影响主流程）。
-pub fn save_frame_png(f: &Frame, dir: &Path, idx: usize) -> anyhow::Result<PathBuf> {
+pub(crate) fn save_frame_png(f: &Frame, dir: &Path, idx: usize) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("创建目录失败：{}", dir.display()))?;
     let path = dir.join(format!("img_{idx:03}.png"));
@@ -69,7 +69,7 @@ pub fn save_frame_png(f: &Frame, dir: &Path, idx: usize) -> anyhow::Result<PathB
 /// 内参用 `calib_`、手眼用 `handeye_`，重跑不会覆盖上一次的证据。
 /// `vision_calib_dir` 为空时退化成当前目录下的 `vision_calib/`（双击 exe 时工作目录是
 /// `target/debug/examples`，所以现场配置里必须是绝对路径）。
-pub fn evidence_dir(cfg: &crate::config::AppConfig, prefix: &str) -> PathBuf {
+pub(crate) fn evidence_dir(cfg: &crate::config::AppConfig, prefix: &str) -> PathBuf {
     let base = if cfg.paths.vision_calib_dir.trim().is_empty() {
         PathBuf::from("vision_calib")
     } else {
@@ -96,7 +96,7 @@ pub const SAMPLE_FRAMES: usize = 10;
 /// 只保留出现在 ≥1 帧里的点，`u/v` 按出现次数平均。合格帧 `< 3` 或点数 `< 40` 返回 `None`。
 ///
 /// `save = Some((目录, 序号))`：把**第一帧合格图**存成 PNG（标定复盘用）。
-pub fn average_points(
+pub(crate) fn average_points(
     src: &mut dyn FrameSource,
     target: &crate::config::VisionTargetConfig,
     n: usize,
@@ -373,14 +373,13 @@ pub fn average_observation(
 /// 返回 `(T_b_f, 是否来自控制器)`。
 pub fn flange_pose_prefer_controller(
     robot: &std::sync::Arc<std::sync::Mutex<libjaka::JakaA5>>,
-    solver: &mut crate::planning::KinematicsSolver,
+    solver: &mut crate::public::utils::FkSolver,
     q: &[f64; 6],
 ) -> anyhow::Result<(Iso, bool)> {
     if let Some(p) = crate::execution::read_flange_pose7(robot)? {
         return Ok((pose7_to_iso(&p)?, true));
     }
-    let fk_m = solver.solve_fk(q)?;
+    let fk_m = solver.fk(q)?;
     Ok((iso_from_fk(&fk_m.translation.vector, fk_m.rotation), false))
 }
-
 

@@ -102,14 +102,14 @@ fn slot() -> &'static Mutex<Option<Overlay>> {
 }
 
 /// 写入最近一次叠加结果（命令侧调用）。抢不到锁就丢弃，不影响调用方。
-pub fn set(o: Overlay) {
+pub(crate) fn set(o: Overlay) {
     if let Ok(mut g) = slot().try_lock() {
         *g = Some(o);
     }
 }
 
 /// 取一份**仍在有效期内**的叠加内容（绘制侧调用）。过期或抢不到锁都返回 `None`。
-pub fn get_fresh() -> Option<Overlay> {
+pub(crate) fn get_fresh() -> Option<Overlay> {
     let g = slot().try_lock().ok()?;
     let o = g.as_ref()?;
     if o.fresh() {
@@ -120,7 +120,7 @@ pub fn get_fresh() -> Option<Overlay> {
 }
 
 /// 清空（命令失败/取消时用，避免画上一次的残留）。
-pub fn clear() {
+pub(crate) fn clear() {
     if let Ok(mut g) = slot().try_lock() {
         *g = None;
     }
@@ -133,7 +133,7 @@ pub fn clear() {
 /// 平面坐标系三轴：原点 + 沿各轴 `len_mm` 的端点，全部投到像素。
 ///
 /// 任一轴投影失败（跑到相机后面）就返回 `None`——**半截坐标轴比没有更误导**。
-pub fn axes_from(t_ci_p: &Iso, len_mm: f64, intr: &CameraIntrinsics) -> Option<Axes> {
+pub(crate) fn axes_from(t_ci_p: &Iso, len_mm: f64, intr: &CameraIntrinsics) -> Option<Axes> {
     let p = |p_p: [f64; 3]| super::pnp::project(t_ci_p, &p_p, intr);
     let origin = p([0.0, 0.0, 0.0])?;
     let x = p([len_mm, 0.0, 0.0])?;
@@ -151,7 +151,7 @@ pub fn axes_from(t_ci_p: &Iso, len_mm: f64, intr: &CameraIntrinsics) -> Option<A
 ///
 /// 线数有上限（每个方向最多 40 条），防止范围填错时一次投上千条线。
 /// 投影失败的单条线直接跳过，不影响其它线。
-pub fn grid_from(
+pub(crate) fn grid_from(
     t_ci_p: &Iso,
     u_range: (f64, f64),
     v_range: (f64, f64),
@@ -202,7 +202,7 @@ const CIRCLE_BAD: [u8; 3] = [255, 0, 210];
 /// 把当前叠加内容画进 RGB 缓冲（`w × h`，行优先，`scale` = 绘制图 / 全分辨率）。
 ///
 /// 返回是否真的画了东西（供调用方决定要不要走彩色路径）。
-pub fn draw_rgb(buf: &mut [u8], w: usize, h: usize, scale: f64) -> bool {
+pub(crate) fn draw_rgb(buf: &mut [u8], w: usize, h: usize, scale: f64) -> bool {
     let Some(ov) = get_fresh() else {
         return false;
     };

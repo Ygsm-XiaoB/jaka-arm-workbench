@@ -66,7 +66,7 @@ impl DepthMiss {
 /// ≤ `max_tilt_deg`（超了说明深度不可信：板被挡、反光、或 D2C 对齐坏了）。
 ///
 /// 返回 `(修正后的 T_ci_p, 深度法向与 PnP 法向的夹角°)`。
-pub fn refine_tilt_with_depth(
+pub(crate) fn refine_tilt_with_depth(
     f: &Frame,
     px: &[(f64, f64)],
     intr: &CameraIntrinsics,
@@ -170,7 +170,7 @@ pub struct HoleDepth {
 /// 孔外一圈才是可靠的材料面；同时环形也能把"孔在倒角/台阶上"这件事暴露出来。
 ///
 /// 返回 `None`：开关关、深度缺失、有效点 < `min_ring_points`、平面残差超 `max_rms_mm`。
-pub fn hole_local_plane(
+pub(crate) fn hole_local_plane(
     f: &Frame,
     u_px: f64,
     v_px: f64,
@@ -274,7 +274,7 @@ pub fn hole_local_plane(
 mod tests {
     use super::*;
     use crate::vision::frame::DEPTH_UNIT_MM;
-    use crate::vision::iso_from_parts;
+    use crate::public::geom::iso_from_parts;
     use nalgebra as na;
     use std::time::Instant;
 

@@ -17,6 +17,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use anyhow::Context;
+
 use libjaka::JakaA5;
 use robot_behavior::behavior::*;
 use robot_behavior::{ControlWith, RobotException};
@@ -26,6 +28,7 @@ use super::super::robot_io::{LockExt, finish_and_wait, read_robot_state};
 use super::super::servo_diag::ServoFrameDiag;
 use super::super::servo_diag::report_servo_diag;
 use super::super::statics::SERVO_OPEN_LOOP;
+use super::ExecCtx;
 use crate::config::{ExecutionConfig, SERVO_DT};
 
 /// 滞后冻结的**解除滞回**：已经处于冻结时，滞后要回落到`servo_lag_limit_rad × 0.7` 以下才恢复推进。
@@ -166,15 +169,18 @@ impl ServoRunCtx {
 /// 执行前一次首帧偏差/限位检查 + 结束后 `poll_until_arrived` 闭环等待。
 /// 换来的能力是中止：`servo_stream` 拿不到中止标志，点下发期间 Ctrl+C 完全无效。
 pub fn exec_servo_traj(
-    robot: &Arc<Mutex<JakaA5>>,
-    joints_only: &[[f64; 6]],
-    // 每个点的绝对时间（秒）；长度必须与 joints_only 一致
-    times: &[f64],
-    cfg: &ExecutionConfig,
-    sample_sink: Arc<Mutex<Vec<(Instant, [f64; 6])>>>,
-    // 逐帧诊断 CSV 的落地目录（取自 config.paths.realtime_record_dir）
-    record_dir: &str,
+    ctx: &ExecCtx<'_>,
 ) -> anyhow::Result<()> {
+    let robot = ctx.robot;
+    let joints_only = ctx.joints;
+    // 方案 3 必须按时间轴调度：缺时间戳不能猜——猜错就是整段节拍失真，
+    // 实机上表现为机器人按错误速度走完。所以缺了直接拒绝，不降级。
+    let times = ctx.times.context(
+        "[伺服透传模式] 缺少逐点时间戳：方案 3 按时间轴调度，时间戳长度必须与轨迹点数一致",
+    )?;
+    let cfg = ctx.cfg;
+    let sample_sink = ctx.sample_sink.clone();
+    let record_dir = ctx.record_dir;
     // ---- 第一阶段：自检（此时还没有进入伺服会话）----
     let plan = servo_self_check(robot, joints_only, times, cfg, &sample_sink)?;
     println!(
@@ -183,11 +189,11 @@ pub fn exec_servo_traj(
     );
 
     // ---- 第二阶段：会话与闭包 ----
-    let mut ctx = ServoRunCtx::new(plan.total, plan.t_last);
-    let result = run_servo_session(robot, joints_only, times, cfg, &mut ctx);
+    let mut run = ServoRunCtx::new(plan.total, plan.t_last);
+    let result = run_servo_session(robot, joints_only, times, cfg, &mut run);
 
     // ---- 第三阶段：收尾统计（诊断落盘 / 冻结摘要 / 落后统计）----
-    servo_finish(&ctx, cfg, record_dir)?;
+    servo_finish(&run, cfg, record_dir)?;
 
     match result {
         Ok(()) => {
@@ -210,14 +216,14 @@ pub fn exec_servo_traj(
         Err(e) => {
             // 打印真实帧号、该帧在时间轴上的时刻、以及已下发的目标点数，
             // 否则失败时看不出断点，只能靠 servo_diag 的行数反推。
-            match ctx.diag.last() {
+            match run.diag.last() {
                 Some(d) => println!(
                     "[伺服透传模式] 伺服透传在第 {} 帧被打断（t={:.3}ms，已下发 {}/{} 点）！底层错误原因: {:?}",
-                    d.frame, d.t_ms, d.sent, ctx.total, e
+                    d.frame, d.t_ms, d.sent, run.total, e
                 ),
                 None => println!(
                     "[伺服透传模式] 伺服透传在首帧之前就被打断（共 {} 点）！底层错误原因: {:?}",
-                    ctx.total, e
+                    run.total, e
                 ),
             }
             Err(e)

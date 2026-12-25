@@ -31,7 +31,7 @@ use super::frame::{Frame, FrameSource};
 static WANT_COLOR: AtomicBool = AtomicBool::new(false);
 
 /// 取帧侧问：现在需要彩色副本吗？（叠加与彩色预览都建立在它之上）
-pub fn wants_color() -> bool {
+pub(crate) fn wants_color() -> bool {
     WANT_COLOR.load(Ordering::Relaxed)
 }
 

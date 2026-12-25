@@ -8,6 +8,7 @@
 
 pub mod config;     // 统一的配置加载模块：唯一入口与四端共用一份加载与校验逻辑。
 pub mod public;     // 跨端公共层（输入中枢 / 菜单框架 / 会话 / 相机 / 路径 / 终端交互 / 零散工具）
+pub mod kernel;     // 工序领域模型（曲面工作面 + 工序文件）。被五端共用，**不得 use 任何端模块**。
 pub mod app;        // 一级菜单编排层（唯一入口 examples/arm_app.rs 调它）
 pub mod analysis;   // 记录/轨迹分析模块：对外只导出 `analysis::run` 与 `analysis::AnalysisInput`。
 pub mod sim;        // 仿真端（与生成/执行/视觉/分析同级）：Bullet 场景（基准网格 / 工作面 / 障碍 / 工作点 / 工具）与轨迹回放。不连控制器。

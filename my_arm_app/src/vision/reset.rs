@@ -20,8 +20,8 @@ use anyhow::{Context, Result, bail, ensure};
 use nalgebra as na;
 
 use super::policy::joint_margin;
-use super::{Iso, clamp_delta, iso_from_trans_rotvec, iso_to_trans_rotvec, pos_err_mm, rot_err_deg};
-use crate::planning::KinematicsSolver;
+use super::{Iso, clamp_delta, iso_from_trans_rotvec, iso_to_trans_rotvec};
+use crate::public::utils::FkSolver;
 
 /// 复位参数。
 ///
@@ -152,7 +152,7 @@ pub type ReadQFn<'a> = dyn FnMut() -> Result<[f64; 6]> + 'a;
 ///
 /// 需求给的 1.5 倍步长（默认 1.5 × 20mm = 30mm）。比例放大是为了"一次搜索动作就明显扩大视野"，
 /// 但又小于闭环单步，避免后退过多导致后续几轮要重新走回来。
-pub fn search_back_step(f_c: &Iso, params: &ResetParams) -> Iso {
+pub(crate) fn search_back_step(f_c: &Iso, params: &ResetParams) -> Iso {
     let z_cam = f_c.rotation * na::Vector3::<f64>::z();
     let d = params.search_back_scale * params.step_max_mm;
     iso_from_trans_rotvec(
@@ -182,8 +182,8 @@ pub fn search_back_step(f_c: &Iso, params: &ResetParams) -> Iso {
 /// 本函数只做编排：每轮按 `取观测 → 残差与判据 → 落位（夹步长 / IK / 安全阀）→ 执行` 走一趟，
 /// 各阶段拆成下面的私有 `fn`，跨阶段要留的量放在 `ResetCtx` 里。阶段顺序、数值与日志文案
 /// 与拆分前逐句一致。
-pub fn reset_to(
-    solver: &mut KinematicsSolver,
+pub(crate) fn reset_to(
+    solver: &mut FkSolver,
     f_c: &Iso,
     f_p_ref: &Iso,
     params: &ResetParams,
@@ -392,12 +392,12 @@ fn finish_if_settled(ctx: &mut ResetCtx<'_>, d_mm: f64, d_deg: f64) -> Option<Re
 
 /// 落位：夹单步限幅 → 打印本轮计划 → FK → IK → 关节裕度。
 ///
-/// `solve_ik` 要的是**法兰在基座系**的位姿，不是"目标相对法兰"，所以先用 FK 拿 `T_b_f_cur`、
+/// `FkSolver::ik` 要的是**法兰在基座系**的位姿，不是"目标相对法兰"，所以先用 FK 拿 `T_b_f_cur`、
 /// 再 `T_b_f_cur · piece` 交给 IK；直接喂 `T_f_p` 序列会让 IK 解到几十万 mm 外。
 /// `Ok(None)` = dry-run（只算不动，报告由调用方用 `dry_report` 造）。
 fn plan_reset_step(
     ctx: &ResetCtx<'_>,
-    solver: &mut KinematicsSolver,
+    solver: &mut FkSolver,
     q_cur: &[f64; 6],
     delta: &Iso,
     d_mm: f64,
@@ -424,17 +424,17 @@ fn plan_reset_step(
         }
     );
 
-    let fk = solver.solve_fk(q_cur)?;
+    let fk = solver.fk(q_cur)?;
     let t_bf_cur = crate::vision::iso_from_fk(&fk.translation.vector, fk.rotation);
     let piece = iso_from_trans_rotvec([bt[0], bt[1], bt[2]], [brv[0], brv[1], brv[2]]);
     let target_mm = t_bf_cur * piece;
-    // `solve_ik` 吃**米**，`t_bf_cur` 是 mm。
+    // `FkSolver::ik` 吃**米**，`t_bf_cur` 是 mm。
     let target_m = na::Isometry3::from_parts(
         na::Translation3::from(target_mm.translation.vector * 0.001),
         target_mm.rotation,
     );
     let q = solver
-        .solve_ik(&target_m, q_cur)
+        .ik(&target_m, q_cur)
         .with_context(|| format!("复位第 {} 轮 IK 失败", ctx.iter + 1))?;
     let q_steps = vec![q];
     // 关节裕度检查（接近限位就别走了）；下限由 `vision.reset.joint_margin_min_rad` 给。
@@ -465,7 +465,7 @@ fn plan_reset_step(
 /// 关节增量只是辅助（20° 单段、低速 PTP 不构成危险）。
 fn check_step_safe(
     ctx: &ResetCtx<'_>,
-    solver: &mut KinematicsSolver,
+    solver: &mut FkSolver,
     q_steps: &[[f64; 6]],
     t_bf_cur: &Iso,
     q_cur: &[f64; 6],
@@ -475,7 +475,7 @@ fn check_step_safe(
     let z_floor_mm = z_cur_mm - params.z_fall_max_mm;
     let mut prev_q = *q_cur;
     for (k, q) in q_steps.iter().enumerate() {
-        let fk_k = solver.solve_fk(q)?;
+        let fk_k = solver.fk(q)?;
         let z_k = fk_k.translation.z * 1000.0;
         ensure!(
             z_k >= z_floor_mm,
@@ -536,7 +536,7 @@ fn execute_step(
 /// - `Err` = 连续搜索用尽（已尝试回到复位初始位置）或 IK / 安全阀 / 执行失败。
 fn retreat_search(
     ctx: &mut ResetCtx<'_>,
-    solver: &mut KinematicsSolver,
+    solver: &mut FkSolver,
     f_c: &Iso,
     read_q: &mut ReadQFn<'_>,
     move_q: &mut MoveFn<'_>,
@@ -569,7 +569,7 @@ fn retreat_search(
     }
     ctx.searches += 1;
     let q_now = read_q().context("后退搜索目标：读取当前关节角失败")?;
-    let fk = solver.solve_fk(&q_now)?;
+    let fk = solver.fk(&q_now)?;
     let t_bf_cur = crate::vision::iso_from_fk(&fk.translation.vector, fk.rotation);
     let piece = search_back_step(f_c, &params);
     let target_mm = t_bf_cur * piece;
@@ -595,19 +595,19 @@ fn retreat_search(
 /// 一次后退搜索的目标关节：沿相机 −Z 退一步的 IK + 三道安全阀（与闭环步同一套阈值）。
 fn plan_retreat_step(
     ctx: &ResetCtx<'_>,
-    solver: &mut KinematicsSolver,
+    solver: &mut FkSolver,
     q_now: &[f64; 6],
     t_bf_cur: &Iso,
     target_mm: &Iso,
 ) -> Result<[f64; 6]> {
     let params = *ctx.params;
-    // `solve_ik` 吃**米**，`target_mm` 是 mm。
+    // `FkSolver::ik` 吃**米**，`target_mm` 是 mm。
     let target_m = na::Isometry3::from_parts(
         na::Translation3::from(target_mm.translation.vector * 0.001),
         target_mm.rotation,
     );
     let q_search = solver
-        .solve_ik(&target_m, q_now)
+        .ik(&target_m, q_now)
         .with_context(|| format!("后退搜索第 {} 次的 IK 失败", ctx.searches))?;
     let m = joint_margin(&q_search);
     ensure!(
@@ -616,7 +616,7 @@ fn plan_retreat_step(
         m,
         params.joint_margin_min_rad
     );
-    let fk_s = solver.solve_fk(&q_search)?;
+    let fk_s = solver.fk(&q_search)?;
     let z_s = fk_s.translation.z * 1000.0;
     let z_floor_mm = t_bf_cur.translation.z - params.z_fall_max_mm;
     ensure!(
@@ -702,7 +702,7 @@ fn exhausted_report(ctx: &mut ResetCtx<'_>) -> ResetReport {
 }
 
 /// 判断 `poses[n].rel_pose` 是否可用（附录 E §5.3.3）。
-pub fn rel_pose_usable(rel: Option<&[f64; 7]>) -> bool {
+pub(crate) fn rel_pose_usable(rel: Option<&[f64; 7]>) -> bool {
     let Some(r) = rel else { return false };
     if r.len() != 7 {
         return false;
@@ -716,16 +716,10 @@ pub fn rel_pose_usable(rel: Option<&[f64; 7]>) -> bool {
     (n - 1.0).abs() < 0.01
 }
 
-/// 两个位姿是否"基本一致"（用于手眼验收）。
-pub fn poses_agree(a: &Iso, b: &Iso, tol_mm: f64, tol_deg: f64) -> bool {
-    pos_err_mm(a, b) <= tol_mm && rot_err_deg(a, b) <= tol_deg
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vision::iso_from_parts;
+    use crate::public::geom::iso_from_parts;
     use nalgebra as na;
 
     /// `ResetParams::default()` 必须与 `VisionResetConfig::default()` 逐项一致：

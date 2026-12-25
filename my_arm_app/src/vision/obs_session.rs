@@ -29,8 +29,8 @@ use anyhow::{Context, Result, ensure};
 use nalgebra as na;
 
 use crate::config::AppConfig;
-use crate::planning::surface::Surface;
-use crate::planning::work::{PointRecord, ProcessFile};
+use crate::kernel::surface::Surface;
+use crate::kernel::work::{PointRecord, ProcessFile};
 use crate::vision::feature_detect::{self, FeatureKind, FeatureObs, KindCfg};
 use crate::vision::{Iso, pose7_to_iso};
 
@@ -156,7 +156,7 @@ pub fn project_to_surface(
 /// **不检查半径**——半径相对差 35% 那条在 `hole.rs::merge_into_holes`（**跨批**落盘）里。
 /// 两个函数名像、口径不同：批内是"同一个孔的多帧"，跨批才是"同一个孔的两次识别"。
 /// 调门限前先确认要动的是哪一个（EXP-28：1mm 但半径差 50% 在批内仍会合并）。
-pub fn merge_frames(rows: &[LandedObs], tol_mm: f64) -> Vec<LandedObs> {
+pub(crate) fn merge_frames(rows: &[LandedObs], tol_mm: f64) -> Vec<LandedObs> {
     let tol = tol_mm.max(0.05);
     let mut out: Vec<LandedObs> = Vec::new();
     for r in rows {
@@ -193,7 +193,7 @@ pub fn merge_frames(rows: &[LandedObs], tol_mm: f64) -> Vec<LandedObs> {
 /// 把一批检出写进 `points[]`（**累计**，不替换），返回 `(新增, 更新)`。
 ///
 /// 匹配口径：同类 + 面内距离 ≤ `tol_mm`。命中只更新几何，不动 `kind`/`axis`/`yaw`/`note`。
-pub fn promote_features(file: &mut ProcessFile, obs: &[LandedObs], tol_mm: f64) -> (usize, usize) {
+pub(crate) fn promote_features(file: &mut ProcessFile, obs: &[LandedObs], tol_mm: f64) -> (usize, usize) {
     let tol = tol_mm.max(0.05);
     let (mut added, mut updated) = (0usize, 0usize);
     for o in obs {
@@ -483,7 +483,7 @@ fn open_session(
 ) -> Result<DetectSession> {
     let backend = backend.unwrap_or_else(|| DetectBackend::from_config(&cfg.vision.detect.backend));
     crate::vision::ensure_calibrated(cfg)?;
-    let file = crate::planning::work::load_for_update(cfg)?;
+    let file = crate::kernel::work::load_for_update(cfg)?;
     let surface = file
         .plane
         .clone()
@@ -520,7 +520,7 @@ fn open_session(
                  （现场请传句柄；离线/仿真请同时给 `pre_t_b_ci`）",
             )?;
             let q = crate::execution::read_robot_state(rb)?;
-            let mut solver = crate::planning::KinematicsSolver::new()?;
+            let mut solver = crate::public::utils::FkSolver::new()?;
             let (t_b_f, _) = crate::vision::flange_pose_prefer_controller(rb, &mut solver, &q)?;
             t_b_f * f
         }
@@ -1026,12 +1026,12 @@ fn write_back(
     let (added, updated) = promote_features(&mut s.file, &b.batch.obs, 2.0);
     // 圆孔同时进 `observations[]`：按 2mm + 半径一致性**累计合并**（与旧圆孔链路同口径），
     // 否则多批识别会让观测表里堆满同一物理孔的重复项。
-    let obs_records: Vec<crate::planning::work::HoleRecord> = b
+    let obs_records: Vec<crate::kernel::work::HoleRecord> = b
         .batch
         .obs
         .iter()
         .filter(|o| o.kind == "hole")
-        .map(|o| crate::planning::work::HoleRecord {
+        .map(|o| crate::kernel::work::HoleRecord {
             u_mm: o.u_mm,
             v_mm: o.v_mm,
             r_mm: o.radius_mm,
@@ -1062,7 +1062,7 @@ fn write_back(
         // 批次记录的 `t_b_f` 是"本批的法兰位姿"，手外相机没有这个量 → 跳过这条记录。
         // 少一条记录只影响 `G(T)` 级（相机不装在法兰上时本来就不适用），其余四级照常。
         match s.t_b_f {
-            Some(tf) => plane.batches.push(crate::planning::work::PlaneBatch {
+            Some(tf) => plane.batches.push(crate::kernel::work::PlaneBatch {
                 batch_id: format!("b{}", crate::public::utils::now_stamp()),
                 t_b_p: t_b_p_now,
                 t_b_f: crate::vision::iso_to_pose7(&tf),
@@ -1085,7 +1085,7 @@ fn write_back(
     if calibrated {
         println!("[校准] 点位已映射到建系基准，可与历史批直接比较（surface_id / plane_id 不变）");
     }
-    crate::planning::work::save_for(cfg, &s.file)?;
+    crate::kernel::work::save_for(cfg, &s.file)?;
     println!(
         "[识别] 已写入 {}（点位新增 {added} / 更新 {updated}，共 {} 个；观测累计 {} 个——本批新增 {n_new}、合并 {n_dup}，最大跨批差 {max_dup_mm:.2}mm；surface_id={}）",
         cfg.paths.process_targets_json,
@@ -1138,6 +1138,7 @@ fn continue_or_finish(
                  要按附录 I §2.2 填写，填好后走 4.3 生成 work_traj.json（本次跳过生成）"
             );
         } else {
+            // 工序生成是**流程**，留在 `planning`（`kernel` 只放数据结构）。
             crate::planning::work::run(cfg)?;
         }
     }

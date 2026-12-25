@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail, ensure};
 use nalgebra as na;
 
-use super::interactive::FinalizeCfg;
+use super::finalize::FinalizeCfg;
 use super::limits::calculate_step_budget;
 use super::segment::{ExecCtx, SegmentPlan, SeamPolicy, execute_segments};
 use super::surface::Surface;
@@ -52,7 +52,7 @@ pub struct GateCfg {
     /// 参考面（曲面本身，`p` 系）
     pub surface: Surface,
     /// 紧固件障碍（已按 `plane_id` 过滤；`p` 系）
-    pub obstacles: Vec<crate::planning::surface::Obstacle>,
+    pub obstacles: Vec<crate::kernel::surface::Obstacle>,
     /// `b → p`（法兰位置换到 `p` 系去求距离）
     pub t_p_b: na::Isometry3<f64>,
     /// 平面退化时的兜底法向（基准面 `+Z` 在 `b` 系的指向）
@@ -66,7 +66,7 @@ impl GateCfg {
     /// 整批清空，所以不需要再按 `plane_id` 过滤——旧坐标在正常流程里留不下来。
     pub fn from_surface(
         surface: &Surface,
-        obstacles: &[crate::planning::surface::Obstacle],
+        obstacles: &[crate::kernel::surface::Obstacle],
         t_b_p: &na::Isometry3<f64>,
         step_m: f64,
     ) -> Self {
@@ -138,7 +138,7 @@ impl GateCfg {
 /// `allow` 是**显式承担风险**：工序真要往螺钉头上作业（点胶、铣平、拧紧）时用它，
 /// 而不是靠改半径把障碍"调小"。
 fn check_point_obstacle(
-    obstacles: &[crate::planning::surface::Obstacle],
+    obstacles: &[crate::kernel::surface::Obstacle],
     p: &PointRecord,
 ) -> Result<()> {
     let policy = p
@@ -448,7 +448,7 @@ fn expand(
             design: None,
             modes: vec!["joint".to_string()],
             time_law: TimeLaw::JointArc { v_cap: None },
-            link: super::interactive::Link::Separate,
+            link: super::segment::Link::Separate,
             wait: None,
             label: "自动回起点（关节空间 PTP）".to_string(),
         });
@@ -467,7 +467,7 @@ fn expand_home(ctx: &ExpandCtx<'_>, st: &mut ExpandState, tag: &str) -> Result<(
         design: None,
         modes: vec!["joint".to_string()],
         time_law: TimeLaw::JointArc { v_cap: None },
-        link: super::interactive::Link::Separate,
+        link: super::segment::Link::Separate,
         wait: None,
         label: format!("{tag} 回位"),
     });
@@ -528,9 +528,9 @@ fn expand_approach(
     let dwell_above = step.dwell_above_s.unwrap_or(ctx.defaults.settle_s);
     let mut plan = ctx.transit_plan(st.q_prev, above_pose, &format!("{tag} 过渡到上方"))?;
     plan.link = if st.last_was_lift && !st.plans.is_empty() {
-        super::interactive::Link::Merge
+        super::segment::Link::Merge
     } else {
-        super::interactive::Link::Separate
+        super::segment::Link::Separate
     };
     plan.wait = Some(dwell_above);
     st.q_prev = last_q(&plan)?;
@@ -548,7 +548,7 @@ fn expand_approach(
         design: Some(poses),
         modes: vec!["free_pose".to_string()],
         time_law: TimeLaw::CartArc { v_mm_s: feed_v },
-        link: super::interactive::Link::Separate,
+        link: super::segment::Link::Separate,
         wait: Some(dwell_feed),
         label: format!("{tag} 进给（{feed_v:.1} mm/s，depth {depth:.2} mm）"),
     });
@@ -565,7 +565,7 @@ fn expand_approach(
             design: Some(poses),
             modes: vec!["free_pose".to_string()],
             time_law: TimeLaw::JointArc { v_cap: None },
-            link: super::interactive::Link::Separate,
+            link: super::segment::Link::Separate,
             wait: None,
             label: format!("{tag} 抬起 {lift:.1} mm"),
         });
@@ -607,7 +607,7 @@ fn expand_sweep(
         design: Some(poses),
         modes: vec!["free_pose".to_string()],
         time_law: TimeLaw::CartArc { v_mm_s: v },
-        link: super::interactive::Link::Separate,
+        link: super::segment::Link::Separate,
         wait: Some(step.dwell_end_s.unwrap_or(ctx.defaults.settle_s)),
         label: format!("{tag} 扫掠（贴面 {height:.1} mm，{v:.1} mm/s）"),
     });
@@ -624,7 +624,7 @@ fn expand_sweep(
             design: Some(poses),
             modes: vec!["free_pose".to_string()],
             time_law: TimeLaw::JointArc { v_cap: None },
-            link: super::interactive::Link::Separate,
+            link: super::segment::Link::Separate,
             wait: None,
             label: format!("{tag} 抬起 {lift:.1} mm"),
         });
@@ -656,9 +656,9 @@ fn sweep_adjust_height(
             modes: vec!["free_pose".to_string()],
             time_law: TimeLaw::JointArc { v_cap: None },
             link: if merge {
-                super::interactive::Link::Merge
+                super::segment::Link::Merge
             } else {
-                super::interactive::Link::Separate
+                super::segment::Link::Separate
             },
             wait: None,
             label: format!("{tag} 竖直调整到 {height:.1} mm"),
@@ -718,9 +718,9 @@ fn expand_retract(
     let to_pose = ctx.flange_pose(p_work + n_p * (height / 1000.0), rot_p);
     let mut plan = ctx.transit_plan(st.q_prev, to_pose, &format!("{tag} 抬刀"))?;
     plan.link = if st.last_was_lift && !st.plans.is_empty() {
-        super::interactive::Link::Merge
+        super::segment::Link::Merge
     } else {
-        super::interactive::Link::Separate
+        super::segment::Link::Separate
     };
     st.q_prev = last_q(&plan)?;
     st.plans.push(plan);
@@ -809,7 +809,7 @@ fn expand_arc(
             design: Some(poses),
             modes: vec!["free_pose".to_string()],
             time_law: TimeLaw::JointArc { v_cap: None },
-            link: super::interactive::Link::Separate,
+            link: super::segment::Link::Separate,
             wait: None,
             label: format!("{tag} 抬起 {lift:.1} mm"),
         });
@@ -892,7 +892,7 @@ fn expand_helix(
             design: Some(poses),
             modes: vec!["free_pose".to_string()],
             time_law: TimeLaw::JointArc { v_cap: None },
-            link: super::interactive::Link::Separate,
+            link: super::segment::Link::Separate,
             wait: None,
             label: format!("{tag} 抬起 {lift:.1} mm"),
         });
@@ -932,7 +932,7 @@ fn expand_raster_contour(
         design: Some(poses),
         modes: vec!["free_pose".to_string()],
         time_law: TimeLaw::CartArc { v_mm_s: v },
-        link: super::interactive::Link::Separate,
+        link: super::segment::Link::Separate,
         wait: Some(step.dwell_end_s.unwrap_or(ctx.defaults.settle_s)),
         label: format!(
             "{tag} {} {} 点（{}，{v:.1} mm/s）",
@@ -964,7 +964,7 @@ fn expand_raster_contour(
             design: Some(seg),
             modes: vec!["free_pose".to_string()],
             time_law: TimeLaw::JointArc { v_cap: None },
-            link: super::interactive::Link::Separate,
+            link: super::segment::Link::Separate,
             wait: None,
             label: format!("{tag} 抬起 {lift:.1} mm"),
         });
@@ -1126,7 +1126,7 @@ impl<'a> ExpandCtx<'a> {
             design: Some(poses),
             modes: vec!["free_pose".to_string()],
             time_law: TimeLaw::JointArc { v_cap: None },
-            link: super::interactive::Link::Separate,
+            link: super::segment::Link::Separate,
             wait: None,
             label: label.to_string(),
         });
@@ -1158,7 +1158,7 @@ impl<'a> ExpandCtx<'a> {
             design: Some(poses),
             modes: vec!["free_pose".to_string()],
             time_law: TimeLaw::CartArc { v_mm_s },
-            link: super::interactive::Link::Separate,
+            link: super::segment::Link::Separate,
             wait,
             label,
         });
@@ -1180,7 +1180,7 @@ impl<'a> ExpandCtx<'a> {
             design: Some(poses),
             modes: vec!["free_pose".to_string()],
             time_law: TimeLaw::JointArc { v_cap: None },
-            link: super::interactive::Link::Separate,
+            link: super::segment::Link::Separate,
             wait: None,
             label: label.to_string(),
         })

@@ -569,7 +569,7 @@ mod tests {
         let dir = std::env::current_dir().unwrap().join("realtime_record");
         let mut view = AnalysisView::new(dir);
         for _ in 0..3 {
-            ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| view.ui(ui));
             });
         }

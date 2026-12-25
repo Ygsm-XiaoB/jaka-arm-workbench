@@ -14,7 +14,7 @@
 //! 别在调用点另写一套数。
 
 use crate::config::VisionTargetConfig;
-use crate::planning::work::HoleRecord;
+use crate::kernel::work::HoleRecord;
 
 /// 该**基准面 `p` 系**坐标是否落在板区（板上的黑格）。
 ///

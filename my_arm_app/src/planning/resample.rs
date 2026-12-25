@@ -9,7 +9,7 @@
 
 use nalgebra as na;
 
-use super::kinematics::KinematicsSolver;
+use crate::kernel::kinematics::KinematicsSolver;
 use super::scurve::SCurve;
 use crate::tool::ToolFrame;
 
@@ -378,29 +378,6 @@ pub fn global_velocity_smooth_resample(
     (last, last_duration)
 }
 
-/// 低通滤波，消除 IK 逆解的数值毛刺：简单的滑动平均（对称窗口）。
-///
-/// `window_size` 为偶数时自动加 1（保持窗口对称、无相位偏移）；边界处缩短窗口但保持对称。
-/// 空轨迹或 `window_size <= 1` 时原样返回。
-pub fn low_pass_filter(traj: &[[f64; 6]], window_size: usize) -> Vec<[f64; 6]> {
-    // 边界保护：如果没有点，或者窗口小于等于1，直接返回原轨迹
-    if traj.is_empty() || window_size <= 1 {
-        return traj.to_vec();
-    }
-
-    let window_size = if window_size % 2 == 0 { window_size + 1 } else { window_size };
-    let window_size_half = window_size / 2;
-
-    let mut filtered_traj = traj.to_vec();
-    for i in 0..traj.len() { // 简单的滑动平均滤波
-        // 边界为"缩短窗口但保持对称"
-        let start = i.saturating_sub(window_size_half);
-        let end = (i + window_size_half + 1).min(traj.len());
-        for j in 0..6 {
-            let sum: f64 = traj[start..end].iter().map(|pt| pt[j]).sum();
-            filtered_traj[i][j] = sum / (end - start) as f64;
-        }
-    }
-    
-    filtered_traj
-}
+/// 低通滤波实现在 [`crate::public::utils::low_pass_filter`]，这里重导出：
+/// 规划端收尾与执行端录制后处理共用同一份实现。
+pub use crate::public::utils::low_pass_filter;

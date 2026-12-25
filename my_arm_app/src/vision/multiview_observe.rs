@@ -10,7 +10,7 @@
 //! 末端平移几十毫米、观察方向几乎不变，融合拿不到新的视角。
 //!
 //! **球心取第一视位点云的域中心**，不是"初始光轴与基准面的交点"：初始位姿一偏，
-//! 后者就落在工件外面，绕它倾斜只会把后续视位全甩到背景上（R33-10 诊断的融合失败根因）。
+//! 后者就落在工件外面，绕它倾斜只会把后续视位全甩到背景上（融合失败的根因）。
 //! 每个视位采完做**一致性检查**（中位中心 / 包围盒跨度），但**只提示、不拒绝**：
 //! 视位点云由深度按各自位姿反投影，xy 是物理坐标，不依赖各视位中心相近，照样进融合。
 //!
@@ -24,7 +24,7 @@ use crate::config::AppConfig;
 use crate::execution;
 use crate::vision::auto_calib;
 use crate::vision::surface_scan::{self, DepthScan};
-use crate::planning::surface::Surface;
+use crate::kernel::surface::Surface;
 use nalgebra as na;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -142,7 +142,11 @@ static FUSE_SIGMA_GATE_OVERRIDE_MM: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0x7FF8_0000_0000_0000);
 
 /// 设置融合前低可信点 σ̂ 门限的离线覆盖值（mm；0 = 显式关闭）。不影响配置默认值。
-pub fn set_fuse_sigma_gate_mm(v: f64) {
+///
+/// 目前**没有调用点**（配置项 `vision.camera.depth.fuse_sigma_gate_mm` 是默认来源，
+/// 见 `config::vision` 的说明）；留着这个入口是为了让"离线覆盖"这条路在需要时可用。
+#[allow(dead_code)]
+pub(crate) fn set_fuse_sigma_gate_mm(v: f64) {
     FUSE_SIGMA_GATE_OVERRIDE_MM.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -155,7 +159,10 @@ fn fuse_sigma_gate_override_mm() -> Option<f64> {
     }
 }
 
-pub fn fuse_views(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::Vector3<f64>>, Surface)> {
+/// 多视位融合（无诊断版）。**当前无调用点**：生产与离线都走 [`fuse_views_diag`]，
+/// 它多返回一段可打印的诊断；这里保留是因为诊断版是它的薄包装。
+#[allow(dead_code)]
+pub(crate) fn fuse_views(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::Vector3<f64>>, Surface)> {
     let (pts, s, _diag) = fuse_views_diag(views, t_b_p)?;
     Ok((pts, s))
 }
@@ -167,7 +174,7 @@ pub fn fuse_views(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::Vecto
 /// 离线实测（`_lam_proxy`，200803/201210/纸盒）：λ=0 时 S5 = 20.9 / 16.3 / 25.6mm，
 /// λ≥3 时 0.6~3.2mm；200803 有真值：λ=0 的 3D RMS 5.797mm、λ=3 的 3.525mm。
 /// 因此 `S5 > 8mm` 可作为"外推失控"的在线判据（写进 diag，超阈值打印告警）。
-pub fn extrap_stability_mm(s: &Surface) -> f64 {
+pub(crate) fn extrap_stability_mm(s: &Surface) -> f64 {
     let Some(p0) = s.patches.first() else { return 0.0 };
     let Some(nb) = p0.nurbs.as_ref() else { return 0.0 };
     let nu = nb.knots_u.len().saturating_sub(nb.deg[0] + 1);
@@ -477,7 +484,7 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
     // HashMap 随机种子决定，`fused` 的先后顺序每次运行都不同；下游 `from_points` 的
     // `thin(…,5000)` 等步长抽稀与偶/奇索引两折留出集因此抽到不同子样本——在全局
     // `NURBS_CURV_LAMBDA=10` 状态下可让同一融合点集拟出好面（离群≈5%）或坏面（离群≈47%）
-    // （R33-25~34 实测）。Hilbert 排序只依赖坐标：确定可复现、空间局部性强、各向同性。
+    // （实测）。Hilbert 排序只依赖坐标：确定可复现、空间局部性强、各向同性。
     sort_by_hilbert(&mut fused);
     // 点云与融合都已 p 系：拟合参数域取单位位姿；`Surface.t_b_p` 写真实基准面位姿
     let mut s = surface_scan::from_points(
@@ -612,7 +619,7 @@ pub fn menu(
     cfg: &AppConfig,
     robot: Option<&Arc<Mutex<libjaka::JakaA5>>>,
     t_b_p: [f64; 7],
-) -> Result<Option<(Surface, Vec<crate::planning::work::PointRecord>)>> {
+) -> Result<Option<(Surface, Vec<crate::kernel::work::PointRecord>)>> {
     crate::vision::ensure_calibrated(cfg)?;
     // 走 `Menu` 框架：输出 `=== 块` + `  1 | ...` 形式，前端才能生成按钮、日志也完整。
     let mut c = String::new();
@@ -660,11 +667,11 @@ pub fn menu(
     }
 }
 
-pub fn run_manual(
+pub(crate) fn run_manual(
     cfg: &AppConfig,
     robot: &Arc<Mutex<libjaka::JakaA5>>,
     t_b_p: [f64; 7],
-) -> Result<Option<(Surface, Vec<crate::planning::work::PointRecord>)>> {
+) -> Result<Option<(Surface, Vec<crate::kernel::work::PointRecord>)>> {
     let mut scans: Vec<DepthScan> = Vec::new();
     for i in 0..VIEW_COUNT {
         let ans = crate::public::prompt::line(&format!(
@@ -691,11 +698,11 @@ pub fn run_manual(
 /// 再生成并执行 8 个倾斜位姿。球心必须来自"看过工件之后"，不能先用初始光轴猜。
 ///
 /// 每个后续视位采完做 [`check_view_consistency`]：只提示、不拒绝（超限照常继续）。
-pub fn run_auto(
+pub(crate) fn run_auto(
     cfg: &AppConfig,
     robot: &Arc<Mutex<libjaka::JakaA5>>,
     t_b_p: [f64; 7],
-) -> Result<Option<(Surface, Vec<crate::planning::work::PointRecord>)>> {
+) -> Result<Option<(Surface, Vec<crate::kernel::work::PointRecord>)>> {
     let q0 = execution::read_robot_state(robot)?;
     let out = run_auto_from(cfg, robot, t_b_p, &q0);
     // 识别完成或失败（含一致性检查、采集、融合任一步 bail）都回初始位姿：
@@ -722,7 +729,7 @@ fn run_auto_from(
     robot: &Arc<Mutex<libjaka::JakaA5>>,
     t_b_p: [f64; 7],
     q0: &[f64; 6],
-) -> Result<Option<(Surface, Vec<crate::planning::work::PointRecord>)>> {
+) -> Result<Option<(Surface, Vec<crate::kernel::work::PointRecord>)>> {
     println!("[多视位] 起始关节（deg）：{}", auto_calib::joint_str(q0));
 
     // ---- 第 1 个视位：初始位姿，不移动 ----
@@ -825,11 +832,11 @@ fn run_auto_from(
 /// 变的只有观察方向——这正是融合需要的激励。
 ///
 /// 球心**不再取"初始光轴与 `p` 系 z=0 的交点"**：初始位姿一偏，交点就落在工件外，
-/// 绕它倾斜只会把后续视位甩到背景上（R33-10 日志：视位#2 起 `h` P2=−677mm、大面积背景）。
+/// 绕它倾斜只会把后续视位甩到背景上（日志：视位#2 起 `h` P2=−677mm、大面积背景）。
 ///
 /// 返回的 8 个位姿**不含初始位姿**（第一视位已由调用方采完）。IK 解不出或超关节限位的
 /// 位姿**跳过并打印**，不整体失败：环上某个方位在机械臂接近工作空间边界时解不出来是正常的。
-pub fn orbital_targets(
+pub(crate) fn orbital_targets(
     cfg: &AppConfig,
     robot: &Arc<Mutex<libjaka::JakaA5>>,
     q0: &[f64; 6],
@@ -842,7 +849,7 @@ pub fn orbital_targets(
             .as_ref()
             .context("手眼未标定（先做 2.2 手眼标定）")?,
     )?;
-    let mut solver = crate::planning::KinematicsSolver::new()?;
+    let mut solver = crate::public::utils::FkSolver::new()?;
     let (t_b_f0, _) = crate::vision::flange_pose_prefer_controller(robot, &mut solver, q0)?;
     let t_b_c0 = t_b_f0 * f_c;
     let cam0 = t_b_c0.translation.vector;
@@ -870,11 +877,11 @@ pub fn orbital_targets(
         let mut t_new = t_b_c0;
         t_new.rotation = rot * t_b_c0.rotation;
         t_new.translation.vector = center + rot * (cam0 - center);
-        // 相机 ← 法兰（mm）→ 米，`solve_ik` 的平移按米
+        // 相机 ← 法兰（mm）→ 米，`FkSolver::ik` 的平移按米
         let mut t_f = t_new * f_c.inverse();
         t_f.translation.vector *= 0.001;
         let dir_name = format!("环{:.0}°", phi);
-        match solver.solve_ik(&t_f, &seed) {
+        match solver.ik(&t_f, &seed) {
             Ok(q) => {
                 // 限位必须在这里查：走到一半才发现超限，臂已经在动了
                 if let Some(j) = (0..6).find(|&j| {
@@ -909,7 +916,7 @@ pub fn orbital_targets(
 ///
 /// 不用均值：飞点会把均值拉走（现场单视位飞点 20%~25%，个别点离工件几百毫米）。
 /// 这就是"第一视位点云的域中心"，用作球面视位的球心。
-pub fn cloud_center_mm(pts: &[na::Vector3<f64>]) -> Option<na::Vector3<f64>> {
+pub(crate) fn cloud_center_mm(pts: &[na::Vector3<f64>]) -> Option<na::Vector3<f64>> {
     if pts.is_empty() {
         return None;
     }
@@ -1022,7 +1029,7 @@ pub(crate) fn finish(
     cfg: &AppConfig,
     scans: &[DepthScan],
     t_b_p: [f64; 7],
-) -> Result<Option<(Surface, Vec<crate::planning::work::PointRecord>)>> {
+) -> Result<Option<(Surface, Vec<crate::kernel::work::PointRecord>)>> {
     // 多视位融合阶段的 trace 独立目录（auto/manual/离线都从这里开始）；基准面位姿一并写入供前端拟合叠加
     crate::trace::begin("多视位融合");
     crate::trace::stage_json(

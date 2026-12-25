@@ -16,9 +16,9 @@ use robot_behavior::behavior::*;
 
 use crate::config::{SERVO_DT, config};
 use crate::execution::{
-    LockExt, RecordGuard, calc_cartesian_for_jaka, exec_cartesian_blending, exec_ptp_direct,
-    exec_servo_traj, load_traj, print_and_save_state, read_robot_state, reset_exec_state,
-    start_record_thread, wait_until_target_reached, LoadedSegment,
+    ExecCtx, LockExt, RecordGuard, calc_cartesian_for_jaka, exec_cartesian_blending,
+    exec_ptp_direct, exec_servo_traj, load_traj, print_and_save_state, read_robot_state,
+    reset_exec_state, start_record_thread, wait_until_target_reached, LoadedSegment,
 };
 use crate::public::utils::{PUSH_FRESH_MS, max_joint_diff};
 
@@ -158,10 +158,21 @@ pub fn exec_one_segment(
         }
     }
 
+    // 三个方案共用一份输入，各自在内部只取自己要的字段（见 `schemes::ExecCtx`）：
+    // 加第四个方案时只需在下面的分派表加一行，不必再改这里的参数准备。
+    let ctx = ExecCtx {
+        robot,
+        joints: &waypoints,
+        poses: (!pose_slice.is_empty()).then_some(pose_slice),
+        times: Some(&times),
+        cfg,
+        sample_sink,
+        record_dir,
+    };
     let result = match scheme {
-        "1" => exec_ptp_direct(robot, &waypoints, cfg),
-        "2" => exec_cartesian_blending(robot, &waypoints, pose_slice, cfg),
-        "3" => exec_servo_traj(robot, &waypoints, &times, cfg, sample_sink, record_dir),
+        "1" => exec_ptp_direct(&ctx),
+        "2" => exec_cartesian_blending(&ctx),
+        "3" => exec_servo_traj(&ctx),
         other => anyhow::bail!("未知方案 {}（只支持 1~3）", other),
     };
     result?;

@@ -19,7 +19,7 @@ pub fn run(arg: Option<&str>) -> anyhow::Result<()> {
         }
         Some(k) => {
             println!("[复位] 目标 poses[\"{k}\"]：先尝试视觉闭环");
-            match crate::vision::reset_menu::cmd_reset(
+    match crate::vision::reset_menu::menu(
                 &cfg,
                 &robot,
                 &cfg.paths.current_state_json,

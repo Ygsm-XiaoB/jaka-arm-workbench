@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use libjaka::JakaA5;
 use my_arm_app::config;
 use my_arm_app::execution::read_robot_state;
-use my_arm_app::planning::KinematicsSolver;
+use my_arm_app::public::utils::FkSolver;
 use my_arm_app::vision::{self, Iso};
 use nalgebra as na;
 
@@ -45,11 +45,11 @@ fn shoot(
     t_f_ci: &Iso,
     src: &mut dyn vision::FrameSource,
     robot: &Arc<Mutex<JakaA5>>,
-    solver: &mut KinematicsSolver,
+    solver: &mut FkSolver,
     tag: &str,
 ) -> anyhow::Result<Shot> {
     let q = read_robot_state(robot)?;
-    let (t_b_f, from_ctrl) = vision::flange_pose_prefer_controller(robot, solver, &q)?;
+    let (t_b_f, from_ctrl) = vision::observe::flange_pose_prefer_controller(robot, solver, &q)?;
     let t_b_ci = t_b_f * t_f_ci;
     let obs = vision::average_observation(
         src,
@@ -92,7 +92,7 @@ fn main() -> anyhow::Result<()> {
     println!("光轴 = 镜头朝向。移动方向反了也行，程序带符号算。\n");
 
     let robot = Arc::new(Mutex::new(JakaA5::new(&cfg.execution.jaka_ip)));
-    let mut solver = KinematicsSolver::new()?;
+    let mut solver = FkSolver::new()?;
     let mut src = vision::open_source(&cfg.vision.camera)?;
     println!("[相机] {}", src.describe());
 

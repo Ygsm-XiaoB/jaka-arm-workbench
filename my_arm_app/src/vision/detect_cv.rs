@@ -23,7 +23,11 @@ pub(crate) struct CvBlock {
 }
 
 /// 构建/运行期探针：确认 OpenCV 链接与 `opencv_world*.dll` 都到位。
-pub fn probe() -> String {
+///
+/// 菜单与诊断程序暂未接入，`allow(dead_code)` 只为保住这条可用的排障入口
+/// （打印 OpenCV 版本即证明库已链接、DLL 已就位）。
+#[allow(dead_code)]
+pub(crate) fn probe() -> String {
     opencv::core::get_version_string().unwrap_or_default()
 }
 
@@ -35,7 +39,7 @@ pub(crate) fn find_blocks(
     gray: &[u8],
     w: usize,
     h: usize,
-    thresh: u8,
+    thresh: crate::public::img::DarkCut,
     min_area: f64,
     max_area: f64,
 ) -> anyhow::Result<Vec<CvBlock>> {
@@ -51,8 +55,10 @@ pub(crate) fn find_blocks(
         .context("OpenCV: 灰度图 reshape 失败")?;
 
     // 黑点 → 前景 255
+    // `THRESH_BINARY_INV` 的语义是 `src > t ? 0 : 255`，与 `DarkCut::is_dark` 的 `<=` 一致；
+    // 这里把上界取出来交给 OpenCV，边界口径仍然只有 `DarkCut` 那一处定义。
     let mut bin = Mat::default();
-    imgproc::threshold(&src, &mut bin, thresh as f64, 255.0, imgproc::THRESH_BINARY_INV)
+    imgproc::threshold(&src, &mut bin, thresh.threshold() as f64, 255.0, imgproc::THRESH_BINARY_INV)
         .context("OpenCV: threshold 失败")?;
 
     // **必须腐蚀一次**：棋盘格黑块只在**对角**互相接触，而 `findContours` 用 8 邻域连通，

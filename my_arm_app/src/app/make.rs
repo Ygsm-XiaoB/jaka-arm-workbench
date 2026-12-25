@@ -69,9 +69,9 @@ fn vision_record() -> anyhow::Result<()> {
         let scheme = prompt::line_required(
             "跟随方案（2 = 队列背压下的笛卡尔过渡 / 3 = 伺服透传，回车 = 3）: ",
         )?;
-        crate::vision::follow_menu::cmd_follow(&cfg, &robot, scheme.trim())
+        crate::vision::follow_menu::menu(&cfg, &robot, scheme.trim())
     } else {
-        crate::vision::record_menu::cmd_record(&cfg, &robot)
+    crate::vision::record_menu::menu(&cfg, &robot)
     };
     camera::ensure_preview_source(&cfg);
     result
@@ -80,12 +80,13 @@ fn vision_record() -> anyhow::Result<()> {
 /// 4.3 工序文件。
 fn process_file() -> anyhow::Result<()> {
     let cfg = config();
+    // 工序生成是**流程**，留在 `planning`（`kernel` 只放数据结构）。
     crate::planning::work::run(&cfg)
 }
 
 /// 4.4 工序摘要：只打印点位/工序/圆孔数量，不生成轨迹、不改文件。
 fn process_summary() -> anyhow::Result<()> {
     let cfg = config();
-    crate::planning::work::print_summary(&cfg);
+    crate::kernel::work::print_summary(&cfg);
     Ok(())
 }
