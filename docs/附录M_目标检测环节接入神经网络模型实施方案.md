@@ -1,13 +1,9 @@
 # 附录 M · 目标检测环节接入神经网络模型实施方案
 
 > **定位**：回答“把神经网络接进目标检测层要不要做、插在哪、怎么接、验收什么”。
-> 本文只写**方案与判据**；实验过程与数据在 `实验记录.md` EXP-55~57、`附录 Z §2` R32-01~03、
-> `_analysis/R32_analyze_20261210_01/README.md`。
+> 本文只写**方案与判据**；实验过程与数据在 `实验记录.md` EXP-55~57、`附录 Z §2` R32-01~03、`_analysis/R32_analyze_20261210_01/README.md`。
 >
-> **读法**：先看 §M.1（插入点与结论摘要）→ §M.2（方案）→ §M.3（接口契约，改代码前必读）；
-> 要动手按 §M.4~§M.7（数据、训练、推理、集成）；验收看 §M.8；风险与回退看 §M.9；
-> 排期看 §M.10。**当前状态：R32-05/07 已接入生产**（`vision/detect_nn.rs`，`ort` 为必需依赖、
-> `3.2` 默认神经网络、`3.3` 二选一），**未上机验证**。
+> **读法**：先看 §M.1（插入点与结论摘要）→ §M.2（方案）→ §M.3（接口契约，改代码前必读）；要动手按 §M.4~§M.7（数据、训练、推理、集成）；验收看 §M.8；风险与回退看 §M.9；排期看 §M.10。**当前状态：R32-05/07 已接入生产**（`vision/detect_nn.rs`，`ort` 为必需依赖、`3.2` 默认神经网络、`3.3` 二选一），**未上机验证**。
 
 ---
 
@@ -66,8 +62,7 @@ obs_session::run_detect：project_to_surface → 板区排除 → merge_frames �
 
 - 输入 32×32 ROI：边长 `max(2.4·r_px, 10)`，从**原图**裁、`INTER_AREA` 缩放、`/255`。
 - 网络：conv16/32/64 + GAP + FC（约 5 万参数），输出 5 类 + `unknown`。
-- **训练 ROI 必须用位置网实际输出的斑块裁**（不能只用 GT 斑块）：实测 0.765 → **0.849**（+8.4pp），
-  与 GT 口径 0.850 持平。`unknown` 需单独构造负样本，否则学不到。
+- **训练 ROI 必须用位置网实际输出的斑块裁**（不能只用 GT 斑块）：实测 0.765 → **0.849**（+8.4pp），与 GT 口径 0.850 持平。`unknown` 需单独构造负样本，否则学不到。
 
 ---
 
@@ -102,8 +97,7 @@ obs_session::run_detect：project_to_surface → 板区排除 → merge_frames �
 
 ### M.4.2 最小改动（P0，已实现）
 
-`vision/capture.rs` 已落地：`3.2`/`3.3` 每次识别把**原图 + 旁挂侧车**写到同一个
-`paths.vision_calib_dir/capture/` 目录（**不再按批次开子目录**）：
+`vision/capture.rs` 已落地：`3.2`/`3.3` 每次识别把**原图 + 旁挂侧车**写到同一个 `paths.vision_calib_dir/capture/` 目录（**不再按批次开子目录**）：
 
 ```text
 cap_20261212_190714_0001.png   相机灰度帧
@@ -113,11 +107,9 @@ cap_20261212_190714_0001.json  {"frame":1,"stamp":"20261212_190714",
                                 "detections":[{"kind","u_px","v_px","radius_px","quality","axis_px"}]}
 ```
 
-文件名 = `cap_<时间戳>_<编号>`：时间戳是写盘时刻（`YYYYMMDD_HHMMSS`），编号在整个 `capture/`
-目录内**全局递增**（新批次扫描已有文件续编），因此按文件名排序即采集顺序。
+文件名 = `cap_<时间戳>_<编号>`：时间戳是写盘时刻（`YYYYMMDD_HHMMSS`），编号在整个 `capture/` 目录内**全局递增**（新批次扫描已有文件续编），因此按文件名排序即采集顺序。
 
-配置 `vision.capture`（`enable` 默认开、`max_frames` 10、`dir` 空 = `<vision_calib>/capture`）；
-写盘失败只打印一次、不影响识别。`observations[]` 本身仍只存毫米坐标——侧车是**训练/复盘用的副本**。
+配置 `vision.capture`（`enable` 默认开、`max_frames` 10、`dir` 空 = `<vision_calib>/capture`）；写盘失败只打印一次、不影响识别。`observations[]` 本身仍只存毫米坐标——侧车是**训练/复盘用的副本**。
 
 需要补充的是：**真机难例的收集**仍需现场跑几次 `3.3`，再把 `capture/` 里的图裁成训练样本。
 
@@ -155,23 +147,17 @@ cap_20261212_190714_0001.json  {"frame":1,"stamp":"20261212_190714",
 | candle（纯 Rust） | 326.1 ms | 需手写结构 + safetensors | 不推荐 |
 
 - 3.3 默认 10 帧批：ort 约 **0.29 s**，可接受。
-- 部署：`cargo build --release --examples --features vision_cv,vision_nn`（两个后端**默认都关**，
-  生产构建显式开启；只开 NN 用 `--features vision_nn`）；onnxruntime 走 **`load-dynamic`**
-  （不链接进 exe），`onnxruntime.dll`（21.6 MB）与 `opencv_world4100.dll`（61.7 MB）都放 exe 同目录；
-  exe 维持 **11.5 MB**。DLL 查找顺序：`ORT_DYLIB_PATH` → exe 目录 → 上 1~3 级 → cwd。
-  模型文件由 `config.vision.detect.pos_model/cls_model` 指定。
-- **暂不引入 CUDA**：PyTorch GPU 15.5 ms，收益仅 0.14 s/批，代价是 1~2 GB 运行库与
-  “目标机必须有 NVIDIA GPU + CUDA/cuDNN”。只有进跟随环（30 fps）或换大模型时才考虑。
+- 部署：`cargo build --release --examples --features vision_cv,vision_nn`（两个后端**默认都关**，生产构建显式开启；只开 NN 用 `--features vision_nn`）；onnxruntime 走 **`load-dynamic`**（不链接进 exe），`onnxruntime.dll`（21.6 MB）与 `opencv_world4100.dll`（61.7 MB）都放 exe 同目录；exe 维持 **11.5 MB**。DLL 查找顺序：`ORT_DYLIB_PATH` → exe 目录 → 上 1~3 级 → cwd。
+模型文件由 `config.vision.detect.pos_model/cls_model` 指定。
+- **暂不引入 CUDA**：PyTorch GPU 15.5 ms，收益仅 0.14 s/批，代价是 1~2 GB 运行库与“目标机必须有 NVIDIA GPU + CUDA/cuDNN”。只有进跟随环（30 fps）或换大模型时才考虑。
 - 检测后端由 `config.vision.detect.backend` 与 `3.3` 菜单切换，**没有编译开关**；`ort` 是必需依赖。
 
 ---
 
 ## M.7 工程集成
 
-1. 新模块 `src/vision/detect_nn.rs`（与 `detect.rs`/`detect_cv.rs` 平级），实现
-   `detect_nn(gray, w, h, kinds, cfg) -> Result<Vec<FeatureObs>>`。
-2. `feature_detect::detect` 保持签名，内部按 `config.vision.detect.backend` 分派：
-   `"nn"`（默认）/ `"hand"`；`"nn"` 模型加载失败时自动回退 `"hand"` 并打印一行。
+1. 新模块 `src/vision/detect_nn.rs`（与 `detect.rs`/`detect_cv.rs` 平级），实现 `detect_nn(gray, w, h, kinds, cfg) -> Result<Vec<FeatureObs>>`。
+2. `feature_detect::detect` 保持签名，内部按 `config.vision.detect.backend` 分派：`"nn"`（默认）/ `"hand"`；`"nn"` 模型加载失败时自动回退 `"hand"` 并打印一行。
 3. `obs_session::run_detect` 调用点**一行不改**。
 4. 验收矩阵：`vision_cv`（标定层，可选）× 检测后端（`nn`/`hand`，配置切换）都要能编过、能跑。
 5. 回退开关：`config.vision.detect.backend = "hand"` 立即恢复现役检测器，不换二进制。

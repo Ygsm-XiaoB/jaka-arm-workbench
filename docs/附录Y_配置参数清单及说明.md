@@ -6,7 +6,7 @@
 
 > **约定**：
 > - "默认" = `AppConfig::default()` 的值。`config.json` 必须与默认值逐字段一致（单测 `defaults_match_config_json` 守护），
->   所以"默认"也就是"现场当前值"，除非某行另有说明。
+> 所以"默认"也就是"现场当前值"，除非某行另有说明。
 > - 标"见 config"的是多键组合或值较长，直接读 `config.json`。
 > - 单位：长度 mm、角度 °（配置里角度一般用弧度，行内会标）、时间 ms 或 s（行内标）。
 > - **运行期没有环境变量**；只有 `MY_ARM_APP_CONFIG` 用环境变量指配置路径。
@@ -24,6 +24,8 @@
 | Y.5 | `tool` | 当前工具编号与标定文件 |
 | Y.6 | `vision` | 标定、检测、建面、建点、复位、跟随、录制 |
 | Y.7 | `paths` | 各 JSON 与目录的落点 |
+| Y.8 | `simulink` | 仿真窗口与步数上限 |
+| Y.9 | `ui` | 过程快照开关 |
 
 ---
 
@@ -109,9 +111,7 @@
 | `active_id` | 0 | 当前工具编号：0 = 不加载（单位变换），1 = 法兰 Z +200 mm；新增工具在 `src/tool/frame.rs::builtin_tools()` 加一行 |
 | （标定文件） | — | `tool_calibration.json` 里同编号记录**优先于**内置标称参数；路径可用 `paths.tool_calib_json` 覆盖 |
 
-> 工具参数不像速度/窗口那样在菜单里改：**规划端在终端里选工具**（回车 = `config.tool.active_id`），
-> 选定编号写进轨迹文件 `tool_id`；
-> 分析端用**文件里的** `tool_id`（读不到 0），所以"用哪个工具跑的就用哪个工具分析"。
+> 工具参数不像速度/窗口那样在菜单里改：**规划端在终端里选工具**（回车 = `config.tool.active_id`），选定编号写进轨迹文件 `tool_id`；分析端用**文件里的** `tool_id`（读不到 0），所以"用哪个工具跑的就用哪个工具分析"。
 > 标定结果的产生方式见 §7.4 的 `2.3`。
 
 ## Y.6 视觉参数（`vision`）
@@ -153,7 +153,7 @@
 | `camera.depth.domain_shrink_frac` | 0.02 | 域按墙 bbox 向内收缩的比例（0~0.25） | 边界一像素同时收前景与背景反射，是飞点最密处；收缩改善的是**常数偏置**（1.05 → 0.04mm），不是 rms |
 | `camera.depth.domain_layer_gap_mm` / `domain_layer_min_keep` | 10.0 / 0.4 | 域内按 z 分层剔背景/桌面：两层之间的最小高差 / 分层后必须保留的最小面积比例 | 工件与桌面差 12.7~18.7mm，10mm 能分开；保留比例 <0.4 判"切错"，放弃分层 |
 | `camera.depth.fuse_sigma_gate_mm` | 10.0 | **多视位融合前**的低可信点门限：`σ̂` 超过它的点不进融合（不参与分格、选 τ、平均）；`0` = 关闭 | 场景 σ̂ 中位只有 1~2mm 时几乎不剔点（中性）；σ̂ 大的鞍面类工件上 10mm 有效 |
-| `camera.depth.nurbs_curv_k` / `curv_factor_cap` | 0.0 / 1.5 | 全局 NURBS 的曲率惩罚系数（相对正规方程对角均值）与自适应抬升上限；`k_eff = curv_k × clamp((σ_body/1.2mm)^1.5, 0.15, cap)` | 当前 **0 = 关闭**（`cap` 随之不起作用）；>0 时能抑制小样本下控制点在数据点之间摆动 |
+| `camera.depth.nurbs_curv_k` / `curv_factor_cap` | 3.0 / 1.5 | 全局 NURBS 的曲率惩罚系数（相对正规方程对角均值）与自适应抬升上限；`k_eff = curv_k × clamp((σ_body/1.2mm)^1.5, 0.15, cap)` | 按鞍面绝对精度口径取 **3.0**；置 0 即关闭曲率惩罚（`cap` 随之不起作用），>0 时能抑制小样本下控制点在数据点之间摆动 |
 | `camera.depth.apply_hole` / `ring_inner` / `ring_outer` / `ring_dirs` / `min_ring_points` | true / 1.1 / 4.0 / 24 / 24 | `3.3` 孔环带深度判读：孔外 `[1.1r, 4.0r]` 拟合局部平面，`z_mm`/`normal` 只进 `observations[]`，**不改 `(u,v)`** | — |
 | `camera.depth.min_points` / `max_rms_mm` / `max_tilt_deg` / `blend` | 60 / 6.0 / 8.0 / 1.0 | 深度修板位姿的质量门与权重；任一不过就退回纯 PnP | — |
 | `camera.depth.hole_z_tol_mm` / `hole_tilt_tol_deg` | 2.0 / 10.0 | **当前留档未接线**（"孔位是否落在工作面上"的 `z` 偏差 / 法向夹角判据尚未实现，只做解析与默认值） | — |
@@ -178,6 +178,16 @@
 | `process_targets_json` | `process_targets.json` | 4.3 输入 / 2.4 与 3.2 的输出（**面与点同一文件**） |
 | `work_traj_json` | `work_traj.json` | 4.3 输出 |
 | `tool_calib_json` | `tool_calibration.json` | 工具标定结果（原环境变量） |
-| `audit_log_dir` | `logs` | 审计日志目录（原环境变量） |
 | `realtime_record_dir` | 现场绝对路径 | `record_*.json` / `servo_diag_*.csv` 落点，也是 `8` 的默认搜索目录 |
 | `vision_calib_dir` | `vision_calib` | 标定图（`calib_*` / `handeye_*`，**本地时间**目录名） |
+
+## Y.8 仿真参数（`simulink`）
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `direct` | false | `true` = Bullet DIRECT（无窗口，批量跑）；`false` = GUI 窗口。`5 仿真预览` / `7 仿真同步` /「仿真」页签都读它 |
+| `steps` | 0 | 仿真总步数上限；0 = 不限，按轨迹时长自动推算 |
+
+## Y.9 可视化前端（`ui`）
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `trace_enable` | true | 过程快照（20 阶段）落盘总开关。关掉时所有入口立刻返回：不建目录、不写文件，`3.2` 的终端输出与结果逐字不变；关掉后前端「视觉过程」页签没有新数据可看 |
