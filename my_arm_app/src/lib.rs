@@ -11,7 +11,11 @@ pub mod public;     // 跨端公共层（输入中枢 / 菜单框架 / 会话 / 
 pub mod kernel;     // 工序领域模型（曲面工作面 + 工序文件）。被五端共用，**不得 use 任何端模块**。
 pub mod app;        // 一级菜单编排层（唯一入口 examples/arm_app.rs 调它）
 pub mod analysis;   // 记录/轨迹分析模块：对外只导出 `analysis::run` 与 `analysis::AnalysisInput`。
-pub mod sim;        // 仿真端（与生成/执行/视觉/分析同级）：Bullet 场景（基准网格 / 工作面 / 障碍 / 工作点 / 工具）与轨迹回放。不连控制器。
+// 仿真**可视化**端（与生成/执行/视觉/分析同级）：Bullet 场景（基准网格 / 工作面 / 障碍 / 工作点 / 工具）与轨迹回放。不连控制器。
+// 名字与它的页签 `ui/sim_view.rs` 对齐；`sim_lab` 是另一个东西（仿真实验环境，只算数据、不开 Bullet）。
+pub mod sim_view;
+// 仿真实验环境（数据侧）：形状场 + 深度渲染 + 视位生成。**不开 Bullet**，所以与 `sim_view` 不互斥。
+pub mod sim_lab;
 pub mod execution;  // 实机执行端：三个方案（PTP / 笛卡尔 / 伺服）、记录线程、背压、FK、推送裁剪等。
 pub mod planning;   // 轨迹规划端：运动学、生成器、重采样、抽稀、校验、轨迹文件写出、automode 推荐。
 pub mod tool;       // 工具坐标系：工具参数表 + 正/逆变换、4/6 点标定与校验、实机标定菜单。规划端在工具空间采样后逆变换回法兰，分析端把法兰 FK 正变换到工具空间。

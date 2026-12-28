@@ -18,7 +18,7 @@ use nalgebra as na;
 use serde_json::{json, Value};
 use std::path::Path;
 
-use super::common::{quantile, Rnd};
+use super::common::quantile;
 use super::depth_noise::*;
 
 const NFRAMES: usize = 15; // 与生产默认 3 段 × 5 帧一致
@@ -828,7 +828,8 @@ pub fn r33fusion(out: &Path) -> Result<String> {
         let mut fronto_frames: Option<Vec<Vec<u16>>> = None;
         for (vi, vg) in views.iter().enumerate() {
             let seed = 0x5233_3300u64 ^ ((si as u64 + 1) * 0x9E37_79B9_7F4A_7C15) ^ ((vi as u64 + 1) * 7919);
-            let mut eng = NoiseEngine::new(model.clone(), &vg.render, seed);
+            let mut eng =
+                NoiseEngine::new(model.clone(), &vg.render.z, &vg.render.kind, seed);
             let mut frames: Vec<Vec<u16>> = Vec::with_capacity(NFRAMES);
             for _ in 0..NFRAMES {
                 frames.push(eng.next_depth());
@@ -1270,7 +1271,3 @@ fn fit_eval_surface_only(surf: &Surface, export_surface: Option<&Path>) -> Resul
     Ok(Value::Object(out))
 }
 
-#[allow(dead_code)]
-fn _unused_rnd_guard(mut r: Rnd) -> f64 {
-    r.normal()
-}

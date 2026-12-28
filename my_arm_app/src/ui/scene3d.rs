@@ -46,6 +46,21 @@ pub struct Marker {
     pub label: Option<String>,
 }
 
+/// 点云（基座系，mm）。**逐点色**：仿真深度图按深度着色，与深度图配色一致，
+/// 这样"图上看哪里红、3D 里也红"，不用记两套色标。
+///
+/// 为什么不用 `mesh`：点云是整个视位的可见面，行优先网格会在无效像素处
+/// 拉出跨越整幅图的假三角形（背景被连成一片）。点云没有这个问题。
+#[derive(Clone)]
+pub struct PointCloud {
+    pub pts: Vec<[f32; 3]>,
+    /// 与 `pts` 等长；空表示统一用 `color`
+    pub colors: Vec<egui::Color32>,
+    pub color: egui::Color32,
+    /// 屏幕上的点边长（px）。1.5~2.5 之间看起来最像"点云"。
+    pub size_px: f32,
+}
+
 /// 轨道相机：偏航 / 俯仰 / 缩放。拖动改前两个、滚轮改第三个、双击复位。
 pub struct View3d {
     pub yaw: f32,
@@ -78,6 +93,7 @@ impl View3d {
         polylines: &[Polyline],
         mesh: Option<&MeshGrid>,
         markers: &[Marker],
+        points: Option<&PointCloud>,
     ) -> egui::Response {
         let size = ui.available_size().max(egui::vec2(80.0, 80.0));
         let (rect, resp) =
@@ -146,6 +162,23 @@ impl View3d {
                     }
                     stroke_run(&painter, &mut run, stroke);
                 }
+            }
+        }
+
+        // ---- 点云（画在折线之前：点云是"底图"，轨迹要压在它上面） ----
+        if let Some(pc) = points {
+            let s = pc.size_px.max(1.0);
+            let half = s * 0.5;
+            for (i, p) in pc.pts.iter().enumerate() {
+                let Some(q) = project(*p) else { continue };
+                if !rect.contains(q) {
+                    continue;
+                }
+                let col = pc.colors.get(i).copied().unwrap_or(pc.color);
+                painter.rect_filled(egui::Rect::from_min_max(
+                    egui::pos2(q.x - half, q.y - half),
+                    egui::pos2(q.x + half, q.y + half),
+                ), 0.0, col);
             }
         }
 
@@ -297,7 +330,7 @@ mod tests {
         for _ in 0..2 {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    v.draw(ui, [0.0; 3], 100.0, &lines, Some(&mesh), &markers);
+                    v.draw(ui, [0.0; 3], 100.0, &lines, Some(&mesh), &markers, None);
                 });
             });
         }
@@ -324,7 +357,7 @@ mod tests {
         ];
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                v.draw(ui, [0.0; 3], 50.0, &lines, None, &[]);
+                v.draw(ui, [0.0; 3], 50.0, &lines, None, &[], None);
             });
         });
         let paths = out
@@ -344,7 +377,7 @@ mod tests {
             v.pitch = pitch;
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    v.draw(ui, [120.0, 80.0, 400.0], 60.0, &[], None, &[]);
+                    v.draw(ui, [120.0, 80.0, 400.0], 60.0, &[], None, &[], None);
                 });
             });
             let segs = out

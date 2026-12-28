@@ -961,6 +961,7 @@ impl PlanView {
             &self.data.polylines,
             self.data.mesh.as_ref(),
             &self.data.markers,
+            None,
         );
     }
 

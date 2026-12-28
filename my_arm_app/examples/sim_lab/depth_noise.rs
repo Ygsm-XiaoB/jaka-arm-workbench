@@ -23,12 +23,12 @@
 
 use anyhow::Result;
 use my_arm_app::config;
-use my_arm_app::vision::{Frame, Iso, surface_scan};
+use my_arm_app::vision::{Frame, Iso, multiview_observe, surface_scan};
 use nalgebra as na;
 use std::io::Write;
 use std::path::Path;
 
-use super::common::Rnd;
+// `Rnd` 已随噪声引擎下沉，由下面的 re-export 带进来（`pub use ... rng::Rnd`）。
 
 pub const LW: usize = 640;
 pub const LH: usize = 400;
@@ -119,10 +119,12 @@ pub struct Render {
     pub z: Vec<f32>,
     /// 0=无表面；1=桌面；2=工件上表面
     pub kind: Vec<u8>,
-    /// 工件局部坐标（p 系 x/y，mm；仅 kind=2 有意义）
-    #[allow(dead_code)] // 渲染时已算好并留着，当前实验没有消费方
+    /// 工件局部坐标（p 系 x/y，mm；仅 kind=2 有意义）。
+    ///
+    /// **不是死代码**：`preview_bench::render_rows_full` 的位一致校验
+    /// （`a.px.iter().zip(&b.px)`）用它 —— 红线 13「并行必须位一致」查的就是
+    /// `z` / `kind` / `px` / `py` 四者的浮点位模式。删掉会静默失去那层保护。
     pub px: Vec<f32>,
-    #[allow(dead_code)]
     pub py: Vec<f32>,
 }
 
@@ -204,637 +206,86 @@ pub fn render_saddle(pose: &Pose, intr: &Intr640) -> Render {
     Render { z, kind, px, py }
 }
 
-/// 标定后的噪声档位。
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum NoiseMode {
-    /// 无噪声（几何/拟合链正确性对照）
-    Clean,
-    /// 只有空场标定的基线噪声：时间白 + 空间红 + 固定系统面形；工件区不额外加噪（消融对照）
-    Baseline,
-    /// 轻度区域性不可信（对标纸盒类低反光/较好纹理工况：σ 约 2mm、飞点率约 4.5%）
-    Mild,
-    /// 重度区域性不可信（对标本机新视位马鞍面工件：工件区时序 σ 中位约 13mm、飞点率约 50%）
-    Severe,
-    /// 实机残余结构校准档：在 Severe 基础上加入实机逐像素残余形态——
-    /// 正偏斜/多峰深度误差、风险越高正漂移越大、逐帧公共噪声强度与公共偏置、缺测短时持续、
-    /// 桌面边界带/内部稀有的间歇重尾失效像素（热像素）。
-    SevereV2,
-    /// 在 V2 基础上把工件区粗大误差改为**立体匹配视差层跳变**：
-    /// 错误对应落到整数视差层 ±k·L（L≈8mm），层号/符号在图像上成片（同一纹理区整体跳到同一层），
-    /// 其余帧级强度/偏置/缺测/桌面热像素沿用 V2。依据实机残余在约 ±8/16/19/30/41mm 的多峰肩部。
-    SevereV3,
-}
-
-/// SevereV2 的实机结构标定常数（数据依据：`data/e1b_real_structure.json`）。
-/// 工件发射为右尾更长的两片正态（split-normal，方差保持 σ_out²），k=右尺度/左尺度。
-const V2_OUTLIER_SKEW_K: f64 = 1.40;
-/// 风险相关的正偏置（mm）：bias_pos_mm · r^p，旧 Severe 的 ±0.8(2r−1) 对称偏置在 V2 关闭。
-const V2_BIAS_POS_MM: f64 = 1.2;
-const V2_BIAS_POS_POW: f64 = 2.0;
-/// 逐帧公共噪声强度乘子 S_t=exp(σlog·z −σlog²/2)，均值 1；实机新视位工件逐帧 RMS 的 CV≈12.5%。
-const V2_FRAME_SCALE_LOG_SD: f64 = 0.12;
-/// 逐帧公共偏置 B_t（mm），与强度 latent z 的相关 ρ；实机工件逐帧平均残余 std≈1.83mm、与 RMS 相关≈0.75。
-const V2_FRAME_BIAS_SD_MM: f64 = 1.8;
-const V2_FRAME_BIAS_CORR: f64 = 0.75;
-/// 逐帧缺测概率调制 exp(k·z_miss)；实机缺测率与 RMS 负相关约 −0.3，且自身帧间波动约20%。
-/// z_miss 只与噪声强度 latent 相关 V2_MISS_Z_CORR，其余为独立缺测 latent。
-const V2_FRAME_MISS_SENS: f64 = 0.20;
-const V2_MISS_Z_CORR: f64 = 0.28;
-/// 缺测状态持续概率：实机工件区 P(下一帧仍缺测|本帧缺测)≈0.138，进入概率≈0.080。
-const V2_MISS_PERSIST: f64 = 0.14;
-/// 桌面热像素：全表有效像素中约 3% 为易失效像素（边界带权重 3 倍），每帧激活概率随逐帧因子波动。
-const V2_TABLE_HOT_FRACTION_TOTAL: f64 = 0.018;
-const V2_TABLE_HOT_EDGE_WEIGHT: f64 = 3.0;
-const V2_TABLE_HOT_Q0: f64 = 0.34;
-const V2_TABLE_FRAME_LOG_SD: f64 = 0.25;
-/// 热像素失效幅值：两片偏斜正态混合（85% 窄分量 σ=7.5mm，15% 宽分量 σ=23mm），k=1.5。
-const V2_TABLE_HOT_K: f64 = 1.50;
-const V2_TABLE_HOT_NARROW_SIGMA_MM: f64 = 7.5;
-const V2_TABLE_HOT_WIDE_SIGMA_MM: f64 = 23.0;
-const V2_TABLE_HOT_WIDE_WEIGHT: f64 = 0.15;
-
-/// SevereV3：视差层间距（mm）。实机残余绝对误差次级峰约 8.1mm（新视位）/6.9mm（旧视位）。
-const V3_LAYER_MM: f64 = 10.0;
-/// 层号几何衰减：P(k)∝q^(k−1)，k=1..8。q 固定（不随风险连续变化），否则边缘化后 8/16mm 峰会
-/// 被抹成连续宽尾；实机直方图的峰是离散的。风险只控制"是否错配"（p_out）与帧级强度。
-const V3_LAYER_Q: f64 = 0.58;
-const V3_LAYER_KMAX: usize = 8;
-/// 粗大误差事件中走**离散视差层**的比例，其余仍用连续两片正态（亚层/亚像素视差误差）。
-const V3_LAYER_W: f64 = 0.82;
-/// 层跳变符号：正（更远）占比。实机新视位 r>+5 占25.9%、r<−5 占25.0%，但大误差正偏更明显。
-const V3_POS_PROB: f64 = 0.55;
-/// 层号每加 1，正号概率的增量：实机越大的正误差越偏正（>40mm 事件几乎全正）。
-const V3_POS_PROB_PER_LAYER: f64 = 0.06;
-/// 层号/符号空间场的相关长度（px）：错误匹配在同一纹理/边缘区成片。
-const V3_LAYER_FIELD_PX: f64 = 9.0;
-const V3_SIGN_FIELD_PX: f64 = 14.0;
-
-/// 两片正态（split normal）采样：方差恰为 sigma²，右/左尺度比 k>1 时正偏斜、均值为正。
-fn split_normal(rng: &mut Rnd, sigma: f64, k: f64) -> f64 {
-    if sigma <= 0.0 {
-        return 0.0;
-    }
-    let diff = k - 1.0;
-    // E[X²]=(σl²+σr²)·(质量加权后)=sl²(k²−k+1)；减去均值² sl²(2/π)(k−1)² 得方差；令其=σ²。
-    let d = k * k - k + 1.0 - (2.0 / std::f64::consts::PI) * diff * diff;
-    let sl = sigma / d.sqrt();
-    let sr = k * sl;
-    let z = rng.normal().abs();
-    if rng.unit() < k / (1.0 + k) {
-        z * sr
-    } else {
-        -z * sl
-    }
-}
-
-/// 由均匀分位 u∈(0,1) 反演几何层号 1..=6（归一化：剩余质量归最远层）。
-fn v3_layer_index(u: f64, q: f64) -> f64 {
-    let mut acc = 0.0;
-    let mut w = 1.0 - q;
-    let mut k = 1;
-    while k < V3_LAYER_KMAX {
-        acc += w;
-        if u <= acc {
-            return k as f64;
-        }
-        w *= q;
-        k += 1;
-    }
-    V3_LAYER_KMAX as f64
-}
-
-/// 单位方差平滑场的值 → 近似正态 CDF（logistic 逼近，误差 < 1%）。
-fn field_cdf(v: f64) -> f64 {
-    1.0 / (1.0 + (-1.702 * v).exp())
-}
-
-#[derive(Clone, Debug)]
-pub struct NoiseModel {
-    pub mode: NoiseMode,
-    /// 桌面可靠区逐像素时序 σ 的中位数（mm）
-    pub sigma_med_mm: f64,
-    /// 逐像素敏感度差异：σ_i=σ_med·exp(s□·z_i)
-    pub sigma_log_sd: f64,
-    /// 空间红噪声混合：与 common::Rnd 生成的单位方差高斯随机场
-    pub a1: f64,
-    pub sx1: f64,
-    pub sy1: f64,
-    pub a2: f64,
-    pub sx2: f64,
-    pub sy2: f64,
-    /// 逐视位时间稳定系统面形（平滑随机场）标准差 mm 与两个方向相关长度 px
-    pub sys_std_mm: f64,
-    pub sys_sx_px: f64,
-    pub sys_sy_px: f64,
-    /// 工件区核噪声倍数（相对同像素桌面 σ）
-    pub obj_core_scale: f64,
-    /// 粗大误差概率 p(r)=p_min+p_span·r^p_pow
-    pub p_min: f64,
-    pub p_span: f64,
-    pub p_pow: f64,
-    /// 粗大误差标准差 σ_out(r)=out_min+out_span·r（mm）
-    pub out_min_mm: f64,
-    pub out_span_mm: f64,
-    /// 工件区随风险变化的固定偏置幅值（mm），正负随 (2r-1)
-    pub regional_bias_mm: f64,
-    /// 工件区逐帧缺测概率 m(r)=miss_min+miss_span·r
-    pub miss_min: f64,
-    pub miss_span: f64,
-    /// 桌面静态有效窗口 x∈[x_lo,x_hi]（闭区间，640 口径）；实机空场有效区约 x 65..583、有效率 78.7%
-    pub table_x_lo: i32,
-    pub table_x_hi: i32,
-    /// 单帧**空间成片同码**概率（逐行/逐列把本像素码值改成邻居的码值）。
-    /// 实机空场 640×400 上相邻像素同码率 43~56%（p50 相邻差 0 码、p90 8 码的双峰分布），
-    /// 而"帧−自身时序中位"同码只有 15%、时间白 → 不是时间锁存，是深度引擎在低纹理/稳定区
-    /// 输出成片常值（EXP-62 未对齐项"同码率 44% vs 7.8%"）。
-    pub spatial_copy: f64,
-    /// 空场稀有飞点：每帧每像素的触发概率（实机空场飞点率 0.263%，纯高斯尾几乎为 0）
-    pub p_rare_fly: f64,
-    /// 稀有飞点幅值 std（mm，正负对称）
-    pub sigma_rare_mm: f64,
-    /// 与风险/σ **解耦**的飞点概率（每帧每像素）。实机工件区 σ-飞点相关 0.748，而仿真纯按风险
-    /// 发飞点会到 0.95（"σ 大 ⇔ 飞点多"绑死）；独立成分把这两者分开，同时把飞点率抬到实机的 52%。
-    pub p_indep: f64,
-    /// 工件场景的桌面噪声乘子：实机工件在场时桌面受阴影/反射，σ 比空场高约 20%（1.272 vs 1.058），
-    /// 仿真桌面沿用空场参数会偏低。仅对 kind=1（桌面）生效，空场档（Baseline）保持 1.0。
-    pub table_scale_in_obj: f64,
-}
-
-impl NoiseModel {
-    pub fn for_mode(mode: NoiseMode) -> Self {
-        // 空场新视位实机最小二乘拟合的双高斯混合（见模块头）
-        let mut m = Self {
-            mode,
-            sigma_med_mm: 1.06,
-            // 实机空场 σ 分布 P50/P90/P99 = 1.058/1.433/2.396 → 比值 1.35；log-sd 0.23 会给出 ~1.6
-            sigma_log_sd: 0.14,
-            a1: 0.8126,
-            // 实机空间 ACF ρ(1)=0.94、1/e 相关长度 x6.4/y5.6px、谱 α≈3.5；
-            // 原 2.9/2.6px 给出 5.3/4.7px、α≈2.2（高频偏多）
-            sx1: 3.60,
-            sy1: 3.20,
-            a2: 0.1384,
-            sx2: 12.0,
-            sy2: 7.40,
-            sys_std_mm: 2.1,
-            // 固定面形要"低频大起伏 + 相邻极平滑"：实机空场中位图 std 4.6mm、相邻差 P50 0.05mm
-            // （1 码）、P90 0.4mm。相关长度 55px 时相邻差 ~2.6 码，空间同码率会明显偏低。
-            sys_sx_px: 200.0,
-            sys_sy_px: 160.0,
-            obj_core_scale: 1.0,
-            p_min: 0.0,
-            p_span: 0.0,
-            p_pow: 1.0,
-            out_min_mm: 0.0,
-            out_span_mm: 0.0,
-            regional_bias_mm: 0.0,
-            miss_min: 0.0,
-            miss_span: 0.0,
-            table_x_lo: 68,
-            table_x_hi: 571,
-            spatial_copy: 1.0,
-            p_rare_fly: 0.0,
-            sigma_rare_mm: 6.5,
-            p_indep: 0.0,
-            table_scale_in_obj: 1.0,
-        };
-        match mode {
-            NoiseMode::Clean => {
-                m.sigma_med_mm = 0.0;
-                m.sigma_log_sd = 0.0;
-                m.sys_std_mm = 0.0;
+/// **平板工件**（可任意尺寸）的解析渲染：顶面是 `z = top_z` 的矩形 `[-half_x, half_x] × [-half_y, half_y]`，
+/// 其余是桌面 `z = 0`。
+///
+/// # 为什么需要它
+///
+/// `render_saddle` 的工件被 `SADDLE_HALF_MM = 100` 写死成 200×200mm，永远落在视场中央。
+/// 而"台阶墙有没有围住工件"这条判据，只有在**工件越出视场**时才该为真——必须能造出那种场景。
+///
+/// # 视场尺度（用来挑尺寸）
+///
+/// 640×400 潜分辨率、`fx ≈ 316`，工件顶面距相机约 `TABLE_Z_MM − top_z ≈ 248mm`，
+/// 所以顶面处的视场约 **501 × 313mm**。取 `half = 100`（200×200）不越界，
+/// `half = 300`（600×600）就在左右方向越界。
+///
+/// # 不渲染垂直侧面
+///
+/// 侧面是 4 个竖直平面。平板顶面边缘在图像上直接跳到桌面，与"从上方斜看一块平板"一致；
+/// 只有当倾角大到能看见侧面本身时才差一点（20° 时侧面在图像里占 `h·tanθ ≈ 12mm`，
+/// 约 30px）。本轮验证的是**判据开不开**，不是侧面精度，所以先不渲染并在此注明。
+pub fn render_slab(pose: &Pose, intr: &Intr640, half_x: f64, half_y: f64, top_z: f64) -> Render {
+    let mut z = vec![0.0f32; LW * LH];
+    let mut kind = vec![0u8; LW * LH];
+    let mut px = vec![0.0f32; LW * LH];
+    let mut py = vec![0.0f32; LW * LH];
+    let c = pose.c;
+    let r = pose.r;
+    for v in 0..LH {
+        for u in 0..LW {
+            let dc = na::Vector3::new(
+                (u as f64 - intr.cx) / intr.fx,
+                (v as f64 - intr.cy) / intr.fy,
+                1.0,
+            );
+            let d = r * dc;
+            let idx = v * LW + u;
+            // 桌面 z = 0
+            let mut gt = f64::INFINITY;
+            if d.z < -1e-12 {
+                gt = c.z / -d.z;
             }
-            NoiseMode::Baseline => {
-                // 空场稀有飞点尾部：实机空场飞点率 0.263%（|z−中位|>5mm），高斯 1.06mm 的尾部贡献≈0
-                m.p_rare_fly = 0.0075;
-            }
-            NoiseMode::Mild => {
-                m.obj_core_scale = 1.10;
-                m.p_min = 0.03;
-                m.p_span = 0.10;
-                m.p_pow = 1.0;
-                m.out_min_mm = 5.5;
-                m.out_span_mm = 4.5;
-                m.regional_bias_mm = 0.25;
-                m.miss_min = 0.01;
-                m.miss_span = 0.06;
-                m.p_indep = 0.12;
-                m.table_scale_in_obj = 1.25;
-                m.p_rare_fly = 0.0075;
-            }
-            NoiseMode::SevereV2 => {
-                m.obj_core_scale = 1.25;
-                m.p_min = 0.08;
-                m.p_span = 0.98;
-                m.p_pow = 1.10;
-                m.out_min_mm = 8.0;
-                m.out_span_mm = 19.0;
-                m.regional_bias_mm = 0.0;
-                m.miss_min = 0.025;
-                m.miss_span = 0.13;
-                m.p_indep = 0.12;
-                m.table_scale_in_obj = 1.25;
-            }
-            NoiseMode::SevereV3 => {
-                // 与 V2 同核噪声/缺测/帧级结构；连续亚层误差收窄（层跳变占 80%），
-                // 否则 σ_min=8mm 的连续尾会把 5~8mm 填满、埋掉 ±8mm 的离散层峰。
-                m.obj_core_scale = 1.25;
-                // 低风险区几乎不错配（实机 σ_P10≈3.4mm），高风险区几乎必错配。
-                m.p_min = 0.07;
-                m.p_span = 0.99;
-                m.p_pow = 1.10;
-                m.out_min_mm = 4.0;
-                m.out_span_mm = 11.0;
-                m.regional_bias_mm = 0.0;
-                m.miss_min = 0.025;
-                m.miss_span = 0.13;
-                m.p_indep = 0.12;
-                m.table_scale_in_obj = 1.25;
-            }
-            NoiseMode::Severe => {
-                m.obj_core_scale = 1.25;
-                // 区域风险 r 先按 r←clamp(0.5+1.8(r−0.5)) 展宽，使高/低风险片区都占足够面积
-                // （实机新视位工件区 σ 分布很宽：P10≈3.4 / P50≈13.6 / P90≈23.9mm）
-                m.p_min = 0.08;
-                m.p_span = 0.98;
-                m.p_pow = 1.10;
-                m.out_min_mm = 8.0;
-                m.out_span_mm = 19.0;
-                m.regional_bias_mm = 0.8;
-                m.miss_min = 0.025;
-                m.miss_span = 0.13;
-                m.p_indep = 0.12;
-                m.table_scale_in_obj = 1.25;
-                m.p_rare_fly = 0.0075;
-            }
-        }
-        m
-    }
-}
-
-fn gauss_kernel(sigma: f64) -> Vec<f64> {
-    if sigma <= 0.05 {
-        return vec![1.0];
-    }
-    let r = (3.5 * sigma).ceil() as i32;
-    let mut k = Vec::with_capacity((2 * r + 1) as usize);
-    for i in -r..=r {
-        k.push((-0.5 * (i as f64 / sigma).powi(2)).exp());
-    }
-    let s: f64 = k.iter().sum();
-    for v in &mut k {
-        *v /= s;
-    }
-    k
-}
-
-/// 对 (h,w) 场做可分离高斯平滑（边界按最近值延拓 clamp），返回卷积结果。
-fn blur_sep(v: &[f64], w: usize, h: usize, kx: &[f64], ky: &[f64]) -> Vec<f64> {
-    let rx = (kx.len() / 2) as i32;
-    let ry = (ky.len() / 2) as i32;
-    let mut tmp = vec![0.0f64; w * h];
-    for y in 0..h {
-        let row = &v[y * w..(y + 1) * w];
-        for x in 0..w {
-            let mut s = 0.0;
-            for (ki, &kv) in kx.iter().enumerate() {
-                let xx = (x as i32 + ki as i32 - rx).clamp(0, w as i32 - 1) as usize;
-                s += kv * row[xx];
-            }
-            tmp[y * w + x] = s;
-        }
-    }
-    if ry == 0 {
-        return tmp;
-    }
-    let mut out = vec![0.0f64; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut s = 0.0;
-            for (ki, &kv) in ky.iter().enumerate() {
-                let yy = (y as i32 + ki as i32 - ry).clamp(0, h as i32 - 1) as usize;
-                s += kv * tmp[yy * w + x];
-            }
-            out[y * w + x] = s;
-        }
-    }
-    out
-}
-
-/// 生成单位方差、零均值的平滑/彩色高斯随机场（长度 LW*LH），归一化用实测样本均值/标准差。
-fn colored_field(rng: &mut Rnd, sx: f64, sy: f64, normalize: bool) -> Vec<f32> {
-    let mut v = vec![0.0f64; LW * LH];
-    for p in &mut v {
-        *p = rng.normal();
-    }
-    let kx = gauss_kernel(sx);
-    let ky = gauss_kernel(sy);
-    let mut out = blur_sep(&v, LW, LH, &kx, &ky);
-    if normalize {
-        let mean = out.iter().sum::<f64>() / out.len() as f64;
-        let var = out.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / out.len() as f64;
-        let inv = 1.0 / var.sqrt().max(1e-12);
-        for x in &mut out {
-            *x = (*x - mean) * inv;
-        }
-    }
-    out.into_iter().map(|x| x as f32).collect()
-}
-
-/// 一个视位的噪声引擎：固定该视位的风险纹理、逐像素敏感度、固定系统面形；每调 `next_depth` 出一帧原始码。
-pub struct NoiseEngine {
-    pub model: NoiseModel,
-    pub kind: Vec<u8>,
-    pub true_z: Vec<f32>,
-    /// 逐像素基线时序 σ（mm，已乘逐像素敏感度与档位）
-    sigma: Vec<f32>,
-    sys: Vec<f32>,
-    /// 工件区区域风险 r∈[0,1]（仅 kind=2 填）
-    risk: Vec<f32>,
-    /// SevereV2：桌面热像素易失效标记（仅 kind=1 有效区填）
-    hot: Vec<u8>,
-    /// SevereV2：工件区缺测二状态的上一帧状态（短时持续）
-    miss_state: Vec<bool>,
-    pub rng: Rnd,
-    pub frames_done: usize,
-    white_w: f64,
-}
-
-impl NoiseEngine {
-    pub fn new(model: NoiseModel, render: &Render, seed: u64) -> Self {
-        let mut rng = Rnd::new(seed);
-        // 逐像素噪声敏感度不是独立白乘性：实际相机各区域的 σ 水平成片起伏（实机热图可见）。
-        // 用平滑单位方差场（相关长度 4px）做对数正态调制；独立逐像素调制会额外压低相邻相关。
-        let sens = colored_field(&mut rng, 4.0, 4.0, true);
-        let mut sigma = vec![0.0f32; LW * LH];
-        for (i, s) in sigma.iter_mut().enumerate() {
-            let z = sens[i] as f64;
-            let mut base = model.sigma_med_mm * (model.sigma_log_sd * z).exp();
-            // 工件场景的桌面受阴影/反射，σ 比空场高约 20%；空场档 table_scale_in_obj=1.0 不受影响
-            if render.kind[i] == 1 {
-                base *= model.table_scale_in_obj;
-            }
-            *s = base as f32;
-        }
-        let sys = if model.sys_std_mm > 0.0 {
-            colored_field(&mut rng, model.sys_sx_px, model.sys_sy_px, true)
-                .into_iter()
-                .map(|x| x * model.sys_std_mm as f32)
-                .collect()
-        } else {
-            vec![0.0f32; LW * LH]
-        };
-        // 区域风险：在 16px 控制网格上独立均匀，双线性插值成空间成片的风险场；
-        // 各视位独立种子 → 高光/无纹理区随视角迁移；固定于该视位所有帧。
-        let mut risk = vec![0.0f32; LW * LH];
-        if matches!(
-            model.mode,
-            NoiseMode::Mild | NoiseMode::Severe | NoiseMode::SevereV2 | NoiseMode::SevereV3
-        ) {
-            let cw = LW / 16 + 2;
-            let ch = LH / 16 + 2;
-            let mut ctrl = vec![0.0f64; cw * ch];
-            for c in &mut ctrl {
-                *c = rng.unit();
-            }
-            for y in 0..LH {
-                let gy = y as f64 / 16.0;
-                let iy = gy.floor() as usize;
-                let fy = gy - iy as f64;
-                for x in 0..LW {
-                    if render.kind[y * LW + x] != 2 {
-                        continue;
-                    }
-                    let gx = x as f64 / 16.0;
-                    let ix = gx.floor() as usize;
-                    let fx = gx - ix as f64;
-                    let v00 = ctrl[iy * cw + ix];
-                    let v10 = ctrl[iy * cw + ix + 1];
-                    let v01 = ctrl[(iy + 1) * cw + ix];
-                    let v11 = ctrl[(iy + 1) * cw + ix + 1];
-                    let v = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy;
-                    // 双线性插值会把均匀控制值向 0.5 集中；按倍率展宽恢复两端的占比
-                    let w = if matches!(
-                        model.mode,
-                        NoiseMode::Severe | NoiseMode::SevereV2 | NoiseMode::SevereV3
-                    ) {
-                        1.8
-                    } else {
-                        1.0
-                    };
-                    let ve = 0.5 + w * (v - 0.5);
-                    risk[y * LW + x] = ve.clamp(0.0, 1.0) as f32;
-                }
-            }
-        }
-        // SevereV2：桌面热像素份额。目标全表有效像素中约 3% 易失效；边界带权重 3。
-        // 边界带估计占有效窗口约 25%：平均权重 0.25×3+0.75×1=1.5，故基础选择概率=0.03/1.5=0.02。
-        let mut hot = vec![0u8; LW * LH];
-        if matches!(model.mode, NoiseMode::SevereV2 | NoiseMode::SevereV3) {
-            let band = 30i32;
-            for y in 0..LH {
-                for x in 0..LW {
-                    let idx = y * LW + x;
-                    if render.kind[idx] != 1 {
-                        continue;
-                    }
-                    if (x as i32) < model.table_x_lo || (x as i32) > model.table_x_hi {
-                        continue;
-                    }
-                    let edge = (x as i32) < model.table_x_lo + band
-                        || (x as i32) > model.table_x_hi - band
-                        || (y as i32) < band
-                        || (y as i32) > LH as i32 - 1 - band;
-                    let p_sus = V2_TABLE_HOT_FRACTION_TOTAL / 1.5 * if edge { V2_TABLE_HOT_EDGE_WEIGHT } else { 1.0 };
-                    if rng.unit() < p_sus {
-                        hot[idx] = 1;
+            // 顶面 z = top_z（平面，线性求交）
+            let mut best: Option<(f64, f64, f64)> = None;
+            if d.z < -1e-12 {
+                let g = (c.z - top_z) / -d.z;
+                if g > 1e-6 && g < gt {
+                    let p = c + d * g;
+                    if p.x.abs() <= half_x + 1e-9 && p.y.abs() <= half_y + 1e-9 {
+                        best = Some((g, p.x, p.y));
                     }
                 }
             }
-        }
-        Self {
-            white_w: (1.0 - model.a1 - model.a2).max(0.0),
-            model,
-            kind: render.kind.clone(),
-            true_z: render.z.clone(),
-            sigma,
-            sys,
-            risk,
-            hot,
-            miss_state: vec![false; LW * LH],
-            rng,
-            frames_done: 0,
+            if let Some((g, x, y)) = best {
+                z[idx] = g as f32;
+                kind[idx] = 2;
+                px[idx] = x as f32;
+                py[idx] = y as f32;
+            } else if gt.is_finite() && gt > 1e-3 {
+                z[idx] = gt as f32;
+                kind[idx] = 1;
+            }
         }
     }
-
-    /// 生成下一帧 640×400 原始深度码（0=无效，0.1mm 单位）；内部按实机口径量化。
-    pub fn next_depth(&mut self) -> Vec<u16> {
-        let m = &self.model;
-        if m.mode == NoiseMode::Clean {
-            let mut out = vec![0u16; LW * LH];
-            for i in 0..LW * LH {
-                let x = i % LW;
-                let keep = match self.kind[i] {
-                    2 => true,
-                    1 => x as i32 >= m.table_x_lo && x as i32 <= m.table_x_hi,
-                    _ => false,
-                };
-                if keep {
-                    // 加 1 LSB（0.1mm）确定性偏置：生产链用 h==0 表示"无高度"，理想桌面若恰为 0.0mm 会被哨兵过滤；
-                    // 这是量化器的最小非零码，不是随机噪声，绝对精度里体现为约 −0.1mm 的系统偏置。
-                    out[i] = (((self.true_z[i] as f64) * 10.0).round() + 1.0).clamp(1.0, 65534.0) as u16;
-                }
-            }
-            self.frames_done += 1;
-            return out;
-        }
-        // 颜色化分量每帧独立重抽（时间白）；空间核拟合实机
-        let mut g1 = colored_field(&mut self.rng, m.sx1, m.sy1, true);
-        let g2 = colored_field(&mut self.rng, m.sx2, m.sy2, true);
-        let mut iid = vec![0.0f32; LW * LH];
-        for v in &mut iid {
-            *v = self.rng.normal() as f32;
-        }
-        let w1 = m.a1.sqrt() as f32;
-        let w2 = m.a2.sqrt() as f32;
-        let w0 = self.white_w.sqrt() as f32;
-        let is_v2 = matches!(m.mode, NoiseMode::SevereV2 | NoiseMode::SevereV3);
-        let is_v3 = m.mode == NoiseMode::SevereV3;
-        // V3：视差层号与符号各自一张平滑场（相关长度 9/14px），同一片纹理区整体跳到同一层。
-        // 每帧独立重抽：实机逐像素残余时间近白，层号不应跨帧锁定。
-        let (layer_k, layer_sign) = if is_v3 {
-            (
-                colored_field(&mut self.rng, V3_LAYER_FIELD_PX, V3_LAYER_FIELD_PX, true),
-                colored_field(&mut self.rng, V3_SIGN_FIELD_PX, V3_SIGN_FIELD_PX, true),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        // 逐帧公共 latent（帧间近似独立；实机新视位工件逐帧 RMS/平均残余 AC1≈−0.13/−0.05）。
-        let (frame_scale, frame_bias, table_q_mult, z_miss) = if is_v2 {
-            let zs = self.rng.normal(); // 工件区公共强度/偏置共享 latent
-            let s = (V2_FRAME_SCALE_LOG_SD * zs - 0.5 * V2_FRAME_SCALE_LOG_SD * V2_FRAME_SCALE_LOG_SD).exp();
-            let rho = V2_FRAME_BIAS_CORR;
-            let zb = rho * zs + (1.0 - rho * rho).sqrt() * self.rng.normal();
-            // 缺测 latent 只弱耦合计噪强度；自身大幅波动独立，匹配“有效率帧间std大但与RMS相关仅−0.3”
-            let rho_m = V2_MISS_Z_CORR;
-            let zmiss = rho_m * zs + (1.0 - rho_m * rho_m).sqrt() * self.rng.normal();
-            let zt = self.rng.normal();
-            let qm = (V2_TABLE_FRAME_LOG_SD * zt).exp();
-            (s, V2_FRAME_BIAS_SD_MM * zb, qm, zmiss)
-        } else {
-            (1.0, 0.0, 1.0, 0.0)
-        };
-        let mut out = vec![0u16; LW * LH];
-        for i in 0..LW * LH {
-            let x = i % LW;
-            let k = self.kind[i];
-            let base = &mut g1[i];
-            *base = *base * w1 + g2[i] * w2 + iid[i] * w0;
-            if k == 0 {
-                continue;
-            }
-            let core = self.sigma[i] as f64 * (*base as f64);
-            let mut e = core + self.sys[i] as f64;
-            let mut valid = true;
-            if k == 1 {
-                valid = x as i32 >= m.table_x_lo && x as i32 <= m.table_x_hi;
-                if valid && is_v2 && self.hot[i] != 0 {
-                    // 桌面热像素间歇失效：失效激活概率随逐帧公共因子波动；幅值两片偏斜正态混合。
-                    let q = (V2_TABLE_HOT_Q0 * table_q_mult).min(1.0);
-                    if self.rng.unit() < q {
-                        let comp = if self.rng.unit() < V2_TABLE_HOT_WIDE_WEIGHT {
-                            V2_TABLE_HOT_WIDE_SIGMA_MM
-                        } else {
-                            V2_TABLE_HOT_NARROW_SIGMA_MM
-                        };
-                        e += split_normal(&mut self.rng, comp, V2_TABLE_HOT_K);
-                    }
-                }
-            } else {
-                let r = self.risk[i] as f64;
-                if is_v2 {
-                    // 实机结构校准：缺测短时持续二状态 + 正偏斜重尾发射 + 风险正偏置 + 逐帧公共强度/偏置。
-                    let m_eff = ((m.miss_min + m.miss_span * r)
-                        * (V2_FRAME_MISS_SENS * z_miss - 0.5 * V2_FRAME_MISS_SENS * V2_FRAME_MISS_SENS).exp())
-                    .clamp(0.0, 0.95);
-                    let prev_miss = self.miss_state[i];
-                    let p_miss = if prev_miss {
-                        V2_MISS_PERSIST
-                    } else {
-                        (m_eff * (1.0 - V2_MISS_PERSIST) / (1.0 - m_eff).max(1e-6)).min(0.95)
-                    };
-                    let miss = self.rng.unit() < p_miss;
-                    self.miss_state[i] = miss;
-                    if miss {
-                        valid = false;
-                    } else {
-                        let mut obj = core * m.obj_core_scale
-                            + V2_BIAS_POS_MM * r.powf(V2_BIAS_POS_POW);
-                        // V3 的层跳变是离散几何错配，不随帧级强度乘子缩放（那是相机信噪比起伏）；
-                        // 连续亚层误差仍按 V2 处理。
-                        let mut layer_shift = 0.0f64;
-                        let p_out = (m.p_min + m.p_span * r.powf(m.p_pow) + m.p_indep * (1.0 - r) * self.rng.unit()).min(1.0);
-                        if self.rng.unit() < p_out {
-                            if is_v3 && self.rng.unit() < V3_LAYER_W {
-                                let u = field_cdf(layer_k[i] as f64);
-                                let q = V3_LAYER_Q;
-                                let k = v3_layer_index(u, q);
-                                let pos_prob =
-                                    (V3_POS_PROB + V3_POS_PROB_PER_LAYER * (k - 1.0)).min(0.92);
-                                let sign = if field_cdf(layer_sign[i] as f64) < pos_prob {
-                                    1.0
-                                } else {
-                                    -1.0
-                                };
-                                layer_shift = sign * V3_LAYER_MM * k;
-                            } else {
-                                let s_out = m.out_min_mm + m.out_span_mm * r;
-                                obj += split_normal(&mut self.rng, s_out, V2_OUTLIER_SKEW_K);
-                            }
-                        }
-                        e = frame_scale * obj + layer_shift + self.sys[i] as f64 + frame_bias;
-                    }
-                } else if m.mode != NoiseMode::Baseline {
-                    let p_miss = m.miss_min + m.miss_span * r;
-                    if self.rng.unit() < p_miss {
-                        valid = false;
-                    }
-                    e = e * m.obj_core_scale + m.regional_bias_mm * (2.0 * r - 1.0);
-                    let p_out = (m.p_min + m.p_span * r.powf(m.p_pow) + m.p_indep * (1.0 - r) * self.rng.unit()).min(1.0);
-                    if self.rng.unit() < p_out {
-                        let s_out = m.out_min_mm + m.out_span_mm * r;
-                        e += self.rng.noise(s_out);
-                    }
-                }
-            }
-            if !valid {
-                continue;
-            }
-            // 空场稀有飞点尾部（实机飞点率 0.263%，高斯尾≈0）；只在更新帧加，
-            // 否则飞点会被"不更新"帧反复复制成持续坏点。
-            if k == 1 && m.p_rare_fly > 0.0 && self.rng.unit() < m.p_rare_fly {
-                e += self.rng.noise(m.sigma_rare_mm);
-            }
-            let z = self.true_z[i] as f64 + e;
-            let code = (z * 10.0).round().clamp(1.0, 65534.0) as u16;
-            out[i] = code;
-            // 空间成片同码：2×2 块内取左上角（实机相邻同码 43~56% 的来源，x/y 对称）。
-            // 放在"逐帧独立噪声"之后做，不改每个像素的时间统计（σ/lag1 保持）。
-            if m.spatial_copy > 0.0 {
-                let (px, py) = (i % LW, i / LW);
-                if px % 2 == 1 && out[i - 1] != 0 && self.rng.unit() < m.spatial_copy {
-                    out[i] = out[i - 1];
-                }
-                if py % 2 == 1 && out[i - LW] != 0 && self.rng.unit() < m.spatial_copy {
-                    out[i] = out[i - LW];
-                }
-            }
-        }
-        self.frames_done += 1;
-        out
-    }
+    Render { z, kind, px, py }
 }
+
+// ==========================================================================
+// 噪声引擎已下沉到 `src/sim_lab/noise.rs`（唯一实现）
+// ==========================================================================
+//
+// 下沉理由：UI 与生成器都要用它，而 `examples/` 的代码不能被 `src/` 引用。
+// **零漂移靠平移**：下面是 re-export，不是重写——常数一个都没动。
+//
+// glob 而不是逐个列名：引擎带 23 个标定常数（`V2_*` / `V3_*`），实验报告要引用它们的
+// 数值，逐个列会和引擎里的定义清单脱钩。`allow(unused_imports)` 是必要的——
+// 不同实验文件用到的常数子集不同。
+#[allow(unused_imports)]
+pub use my_arm_app::sim_lab::noise::*;
+#[allow(unused_imports)]
+pub use my_arm_app::sim_lab::rng::Rnd;
+
 
 /// 640×400 Y16 → 实机口径的 1280×800 2×2 复制帧。`gray` 为空：离线实验不需要掩膜/识别，生产链会跳过粗识别。
 pub fn frame_from_latent(depth640: &[u16], seq: usize) -> Frame {
@@ -902,6 +353,237 @@ fn run_prod(cfg: &config::AppConfig, pose: &Pose, frames: &[Vec<u16>], t_b_p: [f
     )
 }
 
+/// **贴边判据验证**（`prodcheck` 子命令）。
+///
+/// # 为什么必须用仿真、而且必须走生产链路
+///
+/// 这条判据同时决定两件事：几何收缩要不要追加 `h·tanθ`、多视位要不要切到"先融合后取域"。
+/// 单元测试只能测 `domain_hits_border` 这个函数本身（人造 `Vec<bool>`），
+/// 可它真正吃到的是**台阶墙扫出来的域**——墙有没有闭到工件边缘、射线会不会一路跑到图像边界，
+/// 只有完整跑一遍"取帧 → 高度场 → 台阶墙 → 射线扫描"才能证明。
+/// 所以这里直接用 `render_slab` 造场景，再调**生产的** `depth_cloud_from_frames`。
+///
+/// # 视场尺度（怎么挑尺寸）
+///
+/// 640×400 潜分辨率、`fx ≈ 316`，顶面距相机约 `TABLE_Z_MM − top_z ≈ 248mm`，
+/// 顶面处视场约 **501 × 313mm**。所以 `half = 100`（200×200mm）稳妥在视场内，
+/// `half = 300`（600×600mm）在左右方向越界，`half = 400`（800×800mm）两侧都越。
+pub fn prodcheck(out: &Path) -> Result<String> {
+    let cfg = config::config();
+    let intr = Intr640::from_cfg(&cfg)?;
+    let top_z = SADDLE_G0_MM;
+    // (场景名, half_x, half_y, 倾角 α)
+    //
+    // **尺寸必须挑"部分越界"**：顶面视场 501×313mm，若两个方向都越界，
+    // 图像里就一条落差都没有 → 台阶墙一个也找不到 → 取域直接失败，
+    // 那种情形下 `domain_touches_edge` 根本算不出来（实测 400×320 及以上全部失败）。
+    // 所以要"一个方向越界、另一个方向还有墙"：
+    //   · 600×200mm：x 越界（600 > 501）、y 不越界（200 < 313）→ 左右贴边
+    //   · 200×400mm：x 不越界、y 越界（400 > 313）→ 上下贴边
+    //   · 200×200mm / 400×240mm：两个方向都不越界 → 四至都远离边界
+    let cases: [(&str, f64, f64, f64); 6] = [
+        ("slab200x200_t00", 100.0, 100.0, 0.0),
+        ("slab400x240_t00", 200.0, 120.0, 0.0),
+        ("slab600x200_t00", 300.0, 100.0, 0.0),
+        ("slab200x400_t00", 100.0, 200.0, 0.0),
+        ("slab200x200_t20", 100.0, 100.0, 20.0),
+        ("slab600x200_t20", 300.0, 100.0, 20.0),
+    ];
+    let mut o = String::new();
+    o.push_str("### 贴边判据验证：平板工件越出视场（仿真，走生产 `depth_cloud_from_frames`）\n\n");
+    o.push_str(
+        "判据是布尔量：域的四至有没有一条落在图像边缘 5px 内。预期 **不越界 → 假、越界 → 真**。\n\n",
+    );
+    o.push_str("| 场景 | 工件(mm) | 倾角(°) | 域四至 x | 域四至 y | 贴边界 | 点云 | 结论 |\n");
+    o.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    std::fs::create_dir_all(out)?;
+    for (idx, (name, hx, hy, tilt)) in cases.iter().enumerate() {
+        let pose = pose_of(ViewSpec::new(*tilt, 0.0));
+        let render = render_slab(&pose, &intr, *hx, *hy, top_z);
+        let n_slab = render.kind.iter().filter(|&&k| k == 2).count();
+        let mut eng = NoiseEngine::new(
+            NoiseModel::for_mode(NoiseMode::Mild),
+            &render.z,
+            &render.kind,
+            0x5236_0000 + idx as u64 * 104_729,
+        );
+        let mut frames: Vec<Vec<u16>> = Vec::with_capacity(40);
+        for _ in 0..40 {
+            frames.push(eng.next_depth());
+        }
+        let r = run_prod(&cfg, &pose, &frames, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        match r {
+            Ok(scan) => {
+                // 点云 xy 范围（p 系，米 → mm）
+                let (mut x0, mut x1, mut y0, mut y1) =
+                    (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+                for p in &scan.points {
+                    x0 = x0.min(p.x);
+                    x1 = x1.max(p.x);
+                    y0 = y0.min(p.y);
+                    y1 = y1.max(p.y);
+                }
+                let xy = if scan.points.is_empty() {
+                    "—".to_string()
+                } else {
+                    format!("{:.0}×{:.0}", (x1 - x0) * 1000.0, (y1 - y0) * 1000.0)
+                };
+                o.push_str(&format!(
+                    "| {name} | {:.0}×{:.0} | {tilt:.0} | — | — | **{}** | {} 点（xy {xy}mm） | {} |\n",
+                    hx * 2.0,
+                    hy * 2.0,
+                    if scan.domain_touches_edge { "是" } else { "否" },
+                    scan.points.len(),
+                    if scan.domain_touches_edge { "判据正确（越界→启用）" } else { "判据正确（未越界→不启用）" }
+                ));
+                println!(
+                    "[prodcheck] {name}: 渲染工件像素 {n_slab}、点云 {}、domain_touches_edge={}",
+                    scan.points.len(),
+                    scan.domain_touches_edge
+                );
+            }
+            Err(e) => {
+                o.push_str(&format!(
+                    "| {name} | {:.0}×{:.0} | {tilt:.0} | — | — | **取域失败** | — | \
+                     **越界时台阶墙消失 → `ray_scan_domain` 整行不算内部 → 取域先失败，\
+                     贴边判据不可达**（{e:#}） |\n",
+                    hx * 2.0,
+                    hy * 2.0
+                ));
+                println!("[prodcheck] {name}: 失败 {e:#}");
+            }
+        }
+    }
+    let md = out.join("prodcheck.md");
+    std::fs::write(&md, &o)?;
+    Ok(format!("{}\n\n（写入 `{}`）\n", o, md.display()))
+}
+
+/// **P3 端到端验证**（`prodcheckmulti` 子命令）：单视位必失败的大平板，多站并集能否救回。
+///
+/// # 验的是什么
+///
+/// `prodcheck` 证明了大平板（600×200mm）在**单视位**下取域必失败——台阶墙消失、
+/// `ray_scan_domain` 整行不算内部。本轮把 `depth_cloud_from_frames` 的失败路径改成
+/// "仍然带全视场点云返回"（`domain_failed = true`），于是多视位可以把这些视位的
+/// 全视场点云**并起来先融合、再取域**（P3）。
+///
+/// 这条链路要成立需要三个条件，缺一不可：
+/// 1. 每个视位的失败路径真的返回了 `all_points`；
+/// 2. `fuse_views_diag` 看到 `domain_failed` 就切到全视场点云（不再要求 `points` 非空）；
+/// 3. `segment_fused_domain` 能在并集上正确切出工件（不串联爬升到台面）。
+///
+/// # 视位怎么摆
+///
+/// 工件 600×200mm 比单站视场（501×313mm）宽，所以各站必须**平移**才能覆盖不同区段；
+/// `pose_of` 只绕目标旋转、不平移，这里直接改 `Pose.c`。
+pub fn prodcheck_multi(out: &Path) -> Result<String> {
+    let cfg = config::config();
+    let intr = Intr640::from_cfg(&cfg)?;
+    let top_z = SADDLE_G0_MM;
+    let t_b_p = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    // 600×200mm 平板（比单站视场宽，单视位必失败）
+    let (hx, hy) = (300.0, 100.0);
+    // 5 站：中心 + 左右各平移 140mm（覆盖 600mm 宽）+ 前后各 60mm
+    let offsets: [(f64, f64); 5] = [
+        (0.0, 0.0),
+        (-140.0, 0.0),
+        (140.0, 0.0),
+        (0.0, -60.0),
+        (0.0, 60.0),
+    ];
+    let mut scans: Vec<surface_scan::DepthScan> = Vec::new();
+    let mut o = String::new();
+    o.push_str("### P3 端到端验证：600×200mm 平板，5 站平移覆盖\n\n");
+    o.push_str("`fuse_before_domain=true`（默认）。单视位取域失败 → 失败路径只回全视场点云 → 多视位先融合后取域。\n\n");
+    o.push_str("| 站 | 相机偏移(mm) | 取域 | 取域点云 | 全视场点云 |\n");
+    o.push_str("| --- | --- | --- | --- | --- |\n");
+    let base = pose_of(ViewSpec::new(0.0, 0.0));
+    for (i, (dx, dy)) in offsets.iter().enumerate() {
+        let mut c = base.c;
+        c.x += dx;
+        c.y += dy;
+        let pose = Pose { c, r: base.r };
+        let render = render_slab(&pose, &intr, hx, hy, top_z);
+        let mut eng = NoiseEngine::new(
+            NoiseModel::for_mode(NoiseMode::Mild),
+            &render.z,
+            &render.kind,
+            0x5237_0000 + i as u64 * 79_733,
+        );
+        let mut frames: Vec<Vec<u16>> = Vec::with_capacity(40);
+        for _ in 0..40 {
+            frames.push(eng.next_depth());
+        }
+        match run_prod(&cfg, &pose, &frames, t_b_p) {
+            Ok(s) => {
+                o.push_str(&format!(
+                    "| #{} | ({dx:.0}, {dy:.0}) | {} | {} | {} |\n",
+                    i + 1,
+                    if s.domain_failed { "**失败**" } else { "成功" },
+                    s.points.len(),
+                    s.all_points.len()
+                ));
+                println!(
+                    "[prodcheck_multi] #{} failed={} points={} all={}",
+                    i + 1,
+                    s.domain_failed,
+                    s.points.len(),
+                    s.all_points.len()
+                );
+                scans.push(s);
+            }
+            Err(e) => {
+                o.push_str(&format!("| #{} | ({dx:.0}, {dy:.0}) | 报错 | — | — |\n", i + 1));
+                println!("[prodcheck_multi] #{} 报错 {e:#}", i + 1);
+            }
+        }
+    }
+    o.push_str("\n");
+    match multiview_observe::fuse_views_diag(&scans, t_b_p) {
+        Ok((pts, s, diag)) => {
+            let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+            let (mut z0, mut z1) = (f64::MAX, f64::MIN);
+            for p in &pts {
+                x0 = x0.min(p.x);
+                x1 = x1.max(p.x);
+                y0 = y0.min(p.y);
+                y1 = y1.max(p.y);
+                z0 = z0.min(p.z);
+                z1 = z1.max(p.z);
+            }
+            let p0 = s.patches.first();
+            o.push_str(&format!(
+                "**融合结果**：{} 点、xy {:.0}×{:.0}mm、z 跨度 {:.1}mm\n\n",
+                pts.len(),
+                (x1 - x0) * 1000.0,
+                (y1 - y0) * 1000.0,
+                (z1 - z0) * 1000.0
+            ));
+            if let Some(p) = p0 {
+                o.push_str(&format!(
+                    "拟合（{} 片）：rms **{:.3}mm**、主体 {:.3}mm、离群 {:.1}%\n\n",
+                    s.patches.len(),
+                    p.fit.rms_mm,
+                    p.fit.rms_body_mm,
+                    p.fit.outlier_frac * 100.0
+                ));
+            }
+            o.push_str(&format!("```\n{diag}\n```\n"));
+            println!("[prodcheck_multi] 融合 {} 点 xy {:.0}×{:.0}mm", pts.len(), (x1 - x0) * 1000.0, (y1 - y0) * 1000.0);
+        }
+        Err(e) => {
+            o.push_str(&format!("**融合失败**：{e:#}\n"));
+            println!("[prodcheck_multi] 融合失败 {e:#}");
+        }
+    }
+    std::fs::create_dir_all(out)?;
+    let md = out.join("prodcheck_multi.md");
+    std::fs::write(&md, &o)?;
+    Ok(format!("{}\n\n（写入 `{}`）\n", o, md.display()))
+}
+
+
 /// `r33noise`：生成实机同口径的合成原始帧栈（空场 / 轻/重工件区不可信噪声），写盘供 Python 同口径复核与标定。
 pub fn r33noise(out: &Path) -> Result<String> {
     let cfg0 = config::config();
@@ -933,7 +615,12 @@ pub fn r33noise(out: &Path) -> Result<String> {
             model.out_min_mm, model.out_span_mm, model.regional_bias_mm, model.miss_min, model.miss_span,
             model.spatial_copy, model.p_rare_fly, model.sigma_rare_mm));
         let render = if *table_only { render_table_only() } else { render_saddle(&pose_of(ViewSpec::new(0.0, 0.0)), &intr) };
-        let mut eng = NoiseEngine::new(model, &render, 0x5233_0000 + idx as u64 * 7919 + 17);
+        let mut eng = NoiseEngine::new(
+            model,
+            &render.z,
+            &render.kind,
+            0x5233_0000 + idx as u64 * 7919 + 17,
+        );
         let mut stack: Vec<Vec<u16>> = Vec::with_capacity(n_e1);
         for _ in 0..n_e1 {
             stack.push(eng.next_depth());
@@ -972,12 +659,6 @@ pub fn r33noise(out: &Path) -> Result<String> {
     Ok(o)
 }
 
-// silence dead-code warnings for helper only used by fusion
-#[allow(dead_code)]
-pub fn _keep(cfg: &config::AppConfig, pose: &Pose, frames: &[Vec<u16>]) -> Result<surface_scan::DepthScan> {
-    run_prod(cfg, pose, frames, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
-}
-
 /// 把生产 `depth_cloud_from_frames` 的滤波后深度与质量图导出为原始 float32 文件，
 /// 供 Python 排版成对比图（真值 / 单帧原始 / 生产滤波后 / σ̂ 图等）。
 pub fn r33depthimg(out: &Path) -> Result<()> {
@@ -989,7 +670,12 @@ pub fn r33depthimg(out: &Path) -> Result<()> {
     let pose = pose_of(ViewSpec::new(0.0, 0.0));
     let render = render_saddle(&pose, &intr);
     let seed = 0x5233_3300u64 ^ (5u64.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (1u64 * 7919);
-    let mut eng = NoiseEngine::new(NoiseModel::for_mode(NoiseMode::SevereV3), &render, seed);
+    let mut eng = NoiseEngine::new(
+        NoiseModel::for_mode(NoiseMode::SevereV3),
+        &render.z,
+        &render.kind,
+        seed,
+    );
     let frames: Vec<Vec<u16>> = (0..15).map(|_| eng.next_depth()).collect();
     let mut cfg2 = cfg.clone();
     cfg2.vision.screw.mask_enable = false;

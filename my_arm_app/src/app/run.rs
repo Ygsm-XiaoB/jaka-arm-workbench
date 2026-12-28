@@ -21,12 +21,12 @@ fn ask_traj_path(what: &str) -> anyhow::Result<String> {
 
 /// 5 仿真预览：只问文件，不连控制器。
 ///
-/// 场景与播放器在 [`crate::sim::scene`]（与执行端分开）。这里直接给口径：
+/// 场景与播放器在 [`crate::sim_view::scene`]（与执行端分开）。这里直接给口径：
 /// 从起点播到末帧就返回，且**不接管 stdin**（全进程唯一读 stdin 的是 `input_hub`）。
 pub fn sim_preview() -> anyhow::Result<()> {
     let path = ask_traj_path("仿真预览")?;
     println!("[仿真] 轨迹文件：{path}");
-    crate::sim::scene::run(crate::sim::scene::ScenePlayback {
+    crate::sim_view::scene::run(crate::sim_view::scene::ScenePlayback {
         traj: Some(path),
         // 显式关掉终端控制：全进程唯一读 stdin 的是 `public::input::input_hub`。
         // 谁再起一个 `io::stdin()` 线程都会和它抢锁，而且 stdin 内部是 8KB BufReader——

@@ -3,7 +3,7 @@
 //! 参数解析放这里而不是入口文件：入口只该有一行 `main`，而"哪些开关、默认值是什么"
 //! 属于仿真端自己的约定，跟 `scene.rs` 放在一起才不会两处漂移。
 
-use crate::sim::scene::ScenePlayback;
+use crate::sim_view::scene::ScenePlayback;
 
 /// 用法文本（`--help` 与前端"找不到参数"提示共用）。
 pub const USAGE: &str = "用法：sim_preview [--traj <轨迹.json>] [--record <record_*.json>] \
@@ -62,7 +62,7 @@ pub fn run() -> anyhow::Result<()> {
         opt.traj.as_deref().unwrap_or("（无）"),
         opt.record.as_deref().unwrap_or("（无）")
     );
-    crate::sim::scene::run(opt)
+    crate::sim_view::scene::run(opt)
 }
 
 #[cfg(test)]

@@ -226,7 +226,7 @@ impl ShapeSpec {
 
 /// 相机绕目标中心 (0,0,`center_z`) 倾斜 α（绕 p-X）/β（绕 p-Y），光心离目标 `dist_mm`。
 /// 旋转基与 [`pose_of`] 完全一致，保证与既有 r33 实验可比。
-fn pose_aim(center_z: f64, dist_mm: f64, alpha_deg: f64, beta_deg: f64) -> Pose {
+pub(crate) fn pose_aim(center_z: f64, dist_mm: f64, alpha_deg: f64, beta_deg: f64) -> Pose {
     let a = alpha_deg.to_radians();
     let b = beta_deg.to_radians();
     let rx = na::Rotation3::from_euler_angles(a, 0.0, 0.0).into_inner();
@@ -242,7 +242,12 @@ fn pose_aim(center_z: f64, dist_mm: f64, alpha_deg: f64, beta_deg: f64) -> Pose 
 /// 射线在参数 γ 处与解析高度场的差 `z_ray − z_surface`，以及该处 (x,y)。
 ///
 /// γ 是"沿相机 −Z 的倍数"：`p = c + d·γ`，其中 `d` 未单位化，故 γ 就是沿光轴的深度（mm）。
-fn ray_gap(spec: &ShapeSpec, c: &na::Vector3<f64>, d: &na::Vector3<f64>, g: f64) -> (f64, f64, f64) {
+pub(crate) fn ray_gap(
+    spec: &ShapeSpec,
+    c: &na::Vector3<f64>,
+    d: &na::Vector3<f64>,
+    g: f64,
+) -> (f64, f64, f64) {
     let p = c + d * g;
     (p.z - spec.z(p.x, p.y), p.x, p.y)
 }
@@ -253,21 +258,128 @@ fn ray_gap(spec: &ShapeSpec, c: &na::Vector3<f64>, d: &na::Vector3<f64>, g: f64)
 /// **为什么要限制在桌面以上**：`γ_table` 是射线打到桌面（z=0）的位置，工件在桌面上方，
 /// 所以首个交点必在 `(0, γ_table)` 内；越过它就只剩桌面。
 pub fn render_shape(spec: &ShapeSpec, pose: &Pose, intr: &Intr640) -> Render {
-    let mut z = vec![0.0f32; LW * LH];
-    let mut kind = vec![0u8; LW * LH];
-    let mut px = vec![0.0f32; LW * LH];
-    let mut py = vec![0.0f32; LW * LH];
+    render_shape_at(spec, pose, intr, LW, LH)
+}
+
+/// 同 [`render_shape`]，但分辨率由调用方给（预览分级用）。
+///
+/// `intr` 一律按 **640×400 口径**解释（与 [`Intr640::from_cfg`] 的语义一致），内部按
+/// `w/640`、`h/400` 缩放焦距与主点；`w = LW`、`h = LH` 时与 [`render_shape`] 逐字节相同。
+///
+/// **降分辨率只改采样密度**：`MARCH` / `BISECT` 与求交逻辑一个字不动，
+/// 所以粗档与细档的差别是"采样稀"，不是"几何精度变了"。
+pub fn render_shape_at(
+    spec: &ShapeSpec,
+    pose: &Pose,
+    intr: &Intr640,
+    w: usize,
+    h: usize,
+) -> Render {
+    let mut z = vec![0.0f32; w * h];
+    let mut kind = vec![0u8; w * h];
+    let mut px = vec![0.0f32; w * h];
+    let mut py = vec![0.0f32; w * h];
+    render_rows(
+        spec,
+        pose,
+        scaled_intr(intr, w, h),
+        w,
+        0,
+        h,
+        &mut z,
+        &mut kind,
+        &mut px,
+        &mut py,
+    );
+    Render { z, kind, px, py }
+}
+
+/// 同 [`render_shape_at`]，但按行分块、多线程并行。
+///
+/// **为什么可以直接并行**：像素之间没有任何依赖——每个像素只读 `spec` / `pose` / 内参，
+/// 只写自己那个下标；没有累加、没有共享可变状态、没有随机数。
+/// 每个像素的运算序列与串行版**逐条相同**，所以浮点结果**逐位相同**，不是"近似"。
+///
+/// 这条与 `附录L §L.10.1(3)` 的"Bullet 是进程级共享世界"无关：解析求交不碰 Bullet，
+/// 所以它能并行，而 Bullet 渲染不能。
+///
+/// `threads <= 1` 退化为串行。
+pub fn render_shape_par(
+    spec: &ShapeSpec,
+    pose: &Pose,
+    intr: &Intr640,
+    w: usize,
+    h: usize,
+    threads: usize,
+) -> Render {
+    let nt = threads.max(1).min(h.max(1));
+    if nt == 1 {
+        return render_shape_at(spec, pose, intr, w, h);
+    }
+    let mut z = vec![0.0f32; w * h];
+    let mut kind = vec![0u8; w * h];
+    let mut px = vec![0.0f32; w * h];
+    let mut py = vec![0.0f32; w * h];
+    let intr_s = scaled_intr(intr, w, h);
+    let rows_per = h.div_ceil(nt);
+    std::thread::scope(|s| {
+        // 四份输出按同样的行块切开：每块只被一个线程写，互不重叠、无需加锁。
+        let mut zc = z.chunks_mut(rows_per * w);
+        let mut kc = kind.chunks_mut(rows_per * w);
+        let mut xc = px.chunks_mut(rows_per * w);
+        let mut yc = py.chunks_mut(rows_per * w);
+        let mut v0 = 0usize;
+        while let (Some(zz), Some(kk), Some(xx), Some(yy)) =
+            (zc.next(), kc.next(), xc.next(), yc.next())
+        {
+            let rows = zz.len() / w;
+            let start = v0;
+            let end = (v0 + rows).min(h);
+            v0 = end;
+            s.spawn(move || {
+                render_rows(spec, pose, intr_s, w, start, end, zz, kk, xx, yy);
+            });
+        }
+    });
+    Render { z, kind, px, py }
+}
+
+/// 内参按目标分辨率缩放（`intr` 恒按 640×400 口径解释）。
+pub(crate) fn scaled_intr(intr: &Intr640, w: usize, h: usize) -> (f64, f64, f64, f64) {
+    let sx = w as f64 / LW as f64;
+    let sy = h as f64 / LH as f64;
+    (intr.fx * sx, intr.fy * sy, intr.cx * sx, intr.cy * sy)
+}
+
+/// 渲染 `[v0, v1)` 行，写入长度 `(v1 - v0) * w` 的输出切片。
+///
+/// 串行与并行**共用这一段循环**：两份循环各写一遍，迟早会走偏。
+#[allow(clippy::too_many_arguments)]
+fn render_rows(
+    spec: &ShapeSpec,
+    pose: &Pose,
+    intr: (f64, f64, f64, f64),
+    w: usize,
+    v0: usize,
+    v1: usize,
+    z: &mut [f32],
+    kind: &mut [u8],
+    px: &mut [f32],
+    py: &mut [f32],
+) {
+    let (fx, fy, cx, cy) = intr;
     const MARCH: usize = 96;
     const BISECT: usize = 60;
-    for v in 0..LH {
-        for u in 0..LW {
+    for v in v0..v1 {
+        let base = (v - v0) * w;
+        for u in 0..w {
             let dc = na::Vector3::new(
-                (u as f64 - intr.cx) / intr.fx,
-                (v as f64 - intr.cy) / intr.fy,
+                (u as f64 - cx) / fx,
+                (v as f64 - cy) / fy,
                 1.0,
             );
             let d = pose.r * dc;
-            let idx = v * LW + u;
+            let idx = base + u;
             // 桌面（z=0）交点：工件一定在它之前
             let g_table = if d.z < -1e-9 { pose.c.z / (-d.z) } else { f64::INFINITY };
             if !g_table.is_finite() || g_table <= 1e-3 {
@@ -315,7 +427,6 @@ pub fn render_shape(spec: &ShapeSpec, pose: &Pose, intr: &Intr640) -> Render {
             }
         }
     }
-    Render { z, kind, px, py }
 }
 
 // ==========================================================================
@@ -1288,7 +1399,7 @@ fn run_case(meta: &CaseMeta, cfg: &config::AppConfig, intr: &Intr640) -> Row {
             "{}|{}|{}|{}|{}|{}|{:.1}",
             meta.series, meta.noise, meta.view, meta.curv, label, meta.size_mm, meta.alpha
         ));
-        let mut eng = NoiseEngine::new(meta.model.clone(), &render, seed);
+        let mut eng = NoiseEngine::new(meta.model.clone(), &render.z, &render.kind, seed);
         let frames: Vec<Vec<u16>> = (0..NFRAMES).map(|_| eng.next_depth()).collect();
 
         let mut cfg2 = cfg.clone();
@@ -1450,7 +1561,7 @@ fn run_case(meta: &CaseMeta, cfg: &config::AppConfig, intr: &Intr640) -> Row {
 // 场景矩阵与产物
 // ==========================================================================
 
-fn shape_of(kind: ShapeKind, half_mm: f64) -> ShapeSpec {
+pub(crate) fn shape_of(kind: ShapeKind, half_mm: f64) -> ShapeSpec {
     let amp = match kind {
         ShapeKind::Plane | ShapeKind::Saddle => 0.0,
         ShapeKind::Dome | ShapeKind::Bowl => 0.30 * half_mm,

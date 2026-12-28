@@ -1,6 +1,7 @@
 //! 可视化前端外壳（`ui` feature，入口 `examples/arm_view.rs`）。
 //!
 //! 页签：视觉过程（期 2）/ 仿真（期 3）/ 规划（轨迹制作 + 3D）/ 分析（期 4）/
+//! 实验（图像级实验环境，`sim_lab_view.rs`，**不开 Bullet 故与「仿真」不互斥**）/
 //! 参数配置（`config.json` 的表格式编辑，右对齐）。
 //!
 //! 设计要点：
@@ -14,6 +15,7 @@ pub mod config_view;
 pub mod ops;
 pub mod plan_view;
 pub mod scene3d;
+pub mod sim_lab_view;
 pub mod sim_view;
 pub mod trace_view;
 pub mod vision;
@@ -46,6 +48,8 @@ enum Tab {
     /// 规划：轨迹制作的四条入口 + 手动输入参数表 + 右侧 3D。
     Plan,
     Analysis,
+    /// 实验：形状 / 视位参数台 + 点「生成」出一张深度图（不开 Bullet，与「仿真」不互斥）。
+    SimLab,
     /// 参数配置：`config.json` 全部键的列表式编辑。
     Config,
 }
@@ -61,6 +65,7 @@ pub struct ArmView {
     picked: Option<String>,
     analysis: analysis_view::AnalysisView,
     sim: sim_view::SimView,
+    sim_lab: sim_lab_view::SimLabView,
     plan: plan_view::PlanView,
     config: config_view::ConfigView,
     trace: trace_view::TraceView,
@@ -85,6 +90,7 @@ impl ArmView {
             picked: None,
             analysis: analysis_view::AnalysisView::new(record_dir),
             sim,
+            sim_lab: sim_lab_view::SimLabView::new(),
             plan,
             config,
             trace: trace_view::TraceView::new(),
@@ -472,6 +478,7 @@ impl ArmView {
                 ui.selectable_value(&mut self.tab, Tab::Sim, "仿真");
                 ui.selectable_value(&mut self.tab, Tab::Plan, "规划");
                 ui.selectable_value(&mut self.tab, Tab::Analysis, "分析");
+                ui.selectable_value(&mut self.tab, Tab::SimLab, "实验");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // 右对齐：参数配置贴在页签行最右侧（先画的在最右）
                     ui.selectable_value(&mut self.tab, Tab::Config, "参数配置");
@@ -492,6 +499,7 @@ impl ArmView {
                     self.plan.ui(ui, &mut self.ops, &log_path);
                 }
                 Tab::Analysis => self.analysis.ui(ui),
+                Tab::SimLab => self.sim_lab.ui(ui, ctx),
                 Tab::Config => self.config.ui(ui),
             }
         });
