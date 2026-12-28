@@ -155,7 +155,16 @@ pub(crate) fn run(cfg: &AppConfig, dir: &Path) -> Result<()> {
     crate::trace::set_tag(&format!("视位{}_{}", i + 1, view.label));
     match scan_view(cfg, view, ds.t_b_p) {
             Ok(scan) => {
-                println!("[离线多视位] #{} 点云 {} 点", i + 1, scan.points.len());
+                if scan.domain_failed {
+                    // `fuse_before_domain` 打开时取域失败不再报错，改成只交全视场点云
+                    println!(
+                        "[离线多视位] #{} **取域失败** → 仅交全视场点云 {} 点（等融合后取域）",
+                        i + 1,
+                        scan.all_points.len()
+                    );
+                } else {
+                    println!("[离线多视位] #{} 点云 {} 点", i + 1, scan.points.len());
+                }
                 scans.push(scan);
             }
             Err(e) => println!("[离线多视位] #{} 失败：{e:#}", i + 1),
@@ -263,6 +272,84 @@ mod tests {
             .collect();
         dirs.sort();
         dirs.pop()
+    }
+
+    /// 环境变量 `MY_ARM_OFFLINE_BATCH` 指定的批次（按**目录名子串**匹配，如 `201210`）。
+    ///
+    /// 为什么需要它：`latest_mv_raw()` 按目录名取最新，而数据仓库里最新的那批可能是
+    /// **空场**（`scene_note = "空场"`）——空场没有台阶墙，9 个视位有 4 个取域直接失败，
+    /// 且 P3 会把整块台面当工件拟合（实测 rms 0.367mm 其实是台面平面度）。
+    /// 拿它做 A/B 会得出完全错误的结论，所以批次必须能显式指定。
+    fn batch_by_env() -> Option<PathBuf> {
+        let want = std::env::var("MY_ARM_OFFLINE_BATCH").ok()?;
+        if want.trim().is_empty() {
+            return None;
+        }
+        let root = crate::public::path::data_warehouse_root()?.join("实机深度图像");
+        let mut hits: Vec<PathBuf> = std::fs::read_dir(root)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.join("meta.json").is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains(want.trim()))
+            })
+            .collect();
+        hits.sort();
+        if hits.len() > 1 {
+            println!("MY_ARM_OFFLINE_BATCH={want} 匹配到 {} 个批次，取最后一个", hits.len());
+        }
+        hits.pop()
+    }
+
+    /// **完整 9 视位离线链路**：走生产 `depth_cloud_from_frames` + `fuse_views_diag`，
+    /// 是验证自适应改造（P0-2 域收缩 / P1-1 分层 / P1-2 自由空间剔除 / P2-1 梯度剔除 /
+    /// P3 先融合后取域）的唯一真实数据入口。
+    ///
+    /// 改 `config.json` 里的那五个键后重跑本测试即可做 A/B。
+    #[test]
+    #[ignore = "需要真实 mv_raw_* 目录；跑完整 9 视位链路"]
+    fn run_full_offline_latest() {
+        let picked = batch_by_env();
+        let by_env = picked.is_some();
+        let Some(d) = picked.or_else(latest_mv_raw) else {
+            println!("找不到 mv_raw_* 批次");
+            return;
+        };
+        println!(
+            "== 批次来源：{} ==",
+            if by_env {
+                "环境变量 MY_ARM_OFFLINE_BATCH"
+            } else {
+                "默认（latest_mv_raw 取目录名最大）"
+            }
+        );
+        let cfg = (*crate::config::config()).clone();
+        let dep = &cfg.vision.camera.depth;
+        println!("== 自适应配置 ==");
+        println!(
+            "  domain_shrink_auto    = {}（固定比例 {}）",
+            dep.domain_shrink_auto, dep.domain_shrink_frac
+        );
+        println!("  fuse_layer_gate_frac  = {}", dep.fuse_layer_gate_frac);
+        println!("  fuse_carve_margin_mm  = {}", dep.fuse_carve_margin_mm);
+        println!("  grad_cull_k           = {}", dep.grad_cull_k);
+        println!("  fuse_before_domain    = {}", dep.fuse_before_domain);
+        println!("  批次：{}", d.display());
+        // 场景说明必须进日志：`空场` 批次没有工件，取域会大面积失败、P3 会把台面当工件拟合，
+        // 拿它做 A/B 会得出反向结论（实测踩过）。
+        if let Ok(s) = std::fs::read_to_string(d.join("meta.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+                println!(
+                    "  场景：{}",
+                    v.get("scene_note").and_then(|x| x.as_str()).unwrap_or("（未记录）")
+                );
+            }
+        }
+        super::run(&cfg, &d).expect("离线链路失败");
     }
 
     #[test]

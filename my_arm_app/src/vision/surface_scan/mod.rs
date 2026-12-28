@@ -416,7 +416,7 @@ mod tests {
         // 工件内部一道"噪声墙"
         wall[4 * w + 4] = true;
 
-        let (inside, margin) = ray_scan_domain(&wall, w, h, 0.0);
+        let (inside, margin) = ray_scan_domain(&wall, w, h, 0.0, 0);
         assert_eq!(margin, [0, 0], "不收缩时 margin 必须是 0（老行为逐位不变）");
         assert!(inside[4 * w + 4], "内部碎墙也在域内（射线只认最外侧）");
         assert!(inside[3 * w + 3], "碎墙左侧仍是内部");
@@ -433,7 +433,7 @@ mod tests {
                 partial[y * w + x] = false;
             }
         }
-        let (inside2, _) = ray_scan_domain(&partial, w, h, 0.0);
+        let (inside2, _) = ray_scan_domain(&partial, w, h, 0.0, 0);
         assert!(!inside2[3 * w + 4], "该行连同射线带都没有墙，不能凭空判成内部");
     }
 
@@ -450,13 +450,13 @@ mod tests {
             wall[i * w + 2] = true;
             wall[i * w + 18] = true;
         }
-        let (base, m0) = ray_scan_domain(&wall, w, h, 0.0);
+        let (base, m0) = ray_scan_domain(&wall, w, h, 0.0, 0);
         assert_eq!(m0, [0, 0]);
         assert!(base[10 * w + 10], "中心在域内");
         assert!(base[3 * w + 3], "不收缩时贴边（墙内第 1px）也在域内");
 
         // 17px × 0.2 ≈ 3px 内缩
-        let (shrunk, m) = ray_scan_domain(&wall, w, h, 0.2);
+        let (shrunk, m) = ray_scan_domain(&wall, w, h, 0.2, 0);
         assert_eq!(m, [3, 3], "17px bbox × 0.2 = 3.4 → 四舍五入 3");
         assert!(shrunk[10 * w + 10], "中心仍在域内");
         assert!(!shrunk[5 * w + 5], "收缩后原边缘带（墙内第 3px）落在域外");
@@ -471,9 +471,9 @@ mod tests {
             tiny[i * w + 8] = true;
             tiny[i * w + 12] = true;
         }
-        let (t0, _) = ray_scan_domain(&tiny, w, h, 0.0);
+        let (t0, _) = ray_scan_domain(&tiny, w, h, 0.0, 0);
         assert!(t0[10 * w + 10], "不收缩时 3×3 内空有域");
-        let (t1, mt) = ray_scan_domain(&tiny, w, h, 0.45);
+        let (t1, mt) = ray_scan_domain(&tiny, w, h, 0.45, 0);
         assert_eq!(mt, [0, 0], "收缩吃没域时必须退回不收缩");
         assert!(t1[10 * w + 10], "退回后与本收缩一致，不至于直接失败");
     }

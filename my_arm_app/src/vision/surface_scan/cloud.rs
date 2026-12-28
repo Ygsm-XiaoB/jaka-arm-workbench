@@ -92,6 +92,39 @@ pub struct DepthScan {
     pub quality: DepthQuality,
     /// 与 `points` 同序的逐点时域尺度 σ̂（mm）：来自采样块内被选中像素的 σ̂。
     pub point_sigma_mm: Vec<f32>,
+    /// **未取域的全视场点云**（`p` 系，米）：`fuse_before_domain` 时多视位用它融合。
+    ///
+    /// 为什么需要第二份：单视位取域要求"工件全在视场内 + 四周有台阶墙"。大工件越出视场时
+    /// 四方向射线取交必然只剩一条带（R36-02 实测行带 146057 格 vs 列带 374571 格），
+    /// 域会按视位各自裁一刀，融合时交界处出现缝。用全视场点云先融合、再统一取域，
+    /// 域判据拿到的是整片工件的高度图（实测覆盖率 56.9% → 61.6% = 真值足迹）。
+    ///
+    /// 代价：点数约 ×1.76（含台面/背景），所以融合后**必须重新取域**，否则台面会进拟合。
+    pub all_points: Vec<na::Vector3<f64>>,
+    /// 与 `all_points` 同序的逐像素 σ̂（mm）。
+    pub all_sigma_mm: Vec<f32>,
+    /// **工作面域的四至是否贴到图像边界**（任一边落在边缘 5px 内即为真）。
+    ///
+    /// 判据是**布尔**不是比例：比例会被域面积稀释，单边贴边只占 1%、
+    /// 四边全贴也才 ~3.4%，">8%" 在真实尺寸的域上永远打不开（第一版就是这么写的，
+    /// 详见 `domain::domain_hits_border` 的注释）。
+    ///
+    /// 这是 `fuse_before_domain`（P3）的**自动启用判据**：贴边意味着工件被视场裁断，
+    /// 四方向射线取交只剩一条带（R36-02 实测行带 146057 格 vs 列带 374571 格），
+    /// 单视位取域不可用，必须改成"先融合后取域"。
+    ///
+    /// 不贴边时（工件完整落在视场内）P3 只有坏处：全视场点云含台面，
+    /// 融合后取域一旦不严就会把台面整块拟合进来（201210 实测 xy 从 224×216mm 涨到 540×380mm）。
+    pub domain_touches_edge: bool,
+    /// **本视位取域失败**（`points` 为空，只带 `all_points`）。
+    ///
+    /// 为什么会有这种"半个结果"：`fuse_before_domain` 打开时，取域失败不再直接报错，
+    /// 而是把**全视场点云**交给多视位，由融合层"先融合后取域"。
+    ///
+    /// 这是 P3 唯一**可达**的启用信号：仿真证明"域四至贴边"在成功路径里不可达
+    /// （越界时台阶墙消失 → `ray_scan_domain` 整行不算内部 → 取域先失败，
+    /// 连 400×240mm 的平板在 501×313mm 视场里都取不出域）。
+    pub domain_failed: bool,
 }
 
 /// 逐像素时域质量图（工作分辨率 `width × height`，行优先）。
@@ -261,8 +294,123 @@ where
         cfg.vision.camera.depth.below_base_exclude_mm,
     );
     trace_depth_stages(&cap.stats, &z_mm, &z_median, &z_smooth, &view);
-    let dom = find_work_domain(cfg, &h_plane, &z_smooth, dw, dh)?;
+    // ---- P3 前置：**先算不依赖取域的两样东西**（质量图 + 全视场点云）----
+    //
+    // 取域一旦失败，如果直接 `?` 返回 `Err`，`all_points` 与 `quality` 就永远拿不到，
+    // 而"先融合后取域"恰恰需要它们——**取域失败本身就是 P3 该介入的信号**
+    // （仿真：工件越出视场时台阶墙消失，`ray_scan_domain` 整行不算内部，取域先失败）。
+    // 所以顺序必须是：算 quality + 全视场点云 → 再取域。
+    let quality = build_depth_quality(&cap, &z_mm, &z_smooth, dw, dh);
+    let (all_points, all_sigma_mm) = unproject_all(
+        &z_mm,
+        &view,
+        &t_b_p,
+        cfg.vision.camera.depth.below_base_exclude_mm,
+        &quality.sigma_mm,
+    );
+    // ---- 几何信号（域收缩自适应 + 梯度剔除的可见性判据都要它）----
+    let gs = geom_signals(&h_plane, &t_b_ci, &t_b_p, intr, dw, dh);
+    let geom_shrink_px = if cfg.vision.camera.depth.domain_shrink_auto {
+        gs.shrink_px
+    } else {
+        0
+    };
+    let dom = match find_work_domain(cfg, &h_plane, &z_smooth, dw, dh, geom_shrink_px) {
+        Ok(d) => d,
+        // 取域失败：`fuse_before_domain` 打开时**不报错**，把这个视位的全视场点云交给多视位，
+        // 由融合层"先融合后取域"。`points` 留空，下游只看 `all_points`。
+        Err(e) if cfg.vision.camera.depth.fuse_before_domain && all_points.len() >= 64 => {
+            // 粗识别/像素检出仍要保留：融合后按**新面**把它们重投影成工作点，与取域无关。
+            let mask = mask_feature_circles(cfg, robot, &z_smooth, &view, &cap.cached_frames);
+            println!(
+                "[深度] 取域失败（{e:#}）—— `fuse_before_domain` 已开，改交**全视场点云 {} 点**\
+                 给多视位（先融合后取域）",
+                all_points.len()
+            );
+            return Ok(DepthScan {
+                points: Vec::new(),
+                t_b_p,
+                t_b_ci,
+                rough: mask.rough,
+                pixel_dets: mask.pixel_dets,
+                t_ci_p: mask.t_ci_p,
+                quality,
+                point_sigma_mm: Vec::new(),
+                all_points,
+                all_sigma_mm,
+                domain_touches_edge: true,
+                domain_failed: true,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let dom = apply_domain_layers(cfg, &z_mm, &z_smooth, dom, dw, dh);
+    // ---- 梯度剔除（方形/带棱边工件的侧面带）：只在「侧面可见 且 域内陡变格不多」时才动手 ----
+    let dom = {
+        let k_cfg = cfg.vision.camera.depth.grad_cull_k;
+        if k_cfg == 0.0 {
+            dom
+        } else {
+            // 侧面可见性 ρ = 相机到面距离·sinθ / 域等效半径。>1 才可能看到垂直侧面。
+            let area_mm2 = (dom.best_n as f64) * gs.mm_per_px * gs.mm_per_px;
+            let half_mm = (area_mm2 / std::f64::consts::PI).sqrt().max(1.0);
+            let rho = gs.dist_mm * gs.sin_tilt / half_mm;
+            // 域内陡变格占比 γ：先粗算一遍，决定自动模式要不要开
+            let k_eff = if k_cfg < 0.0 {
+                if rho > 1.0 {
+                    println!(
+                        "[深度] 梯度剔除：自动开启（ρ={rho:.2}>1，侧面可见；倾斜 {:.1}°、域等效半径 {half_mm:.0}mm）",
+                        gs.tilt_deg
+                    );
+                    2.0
+                } else {
+                    println!(
+                        "[深度] 梯度剔除：自动跳过（ρ={rho:.2}≤1，倾斜 {:.1}° 时侧面看不到，剔了纯误伤）",
+                        gs.tilt_deg
+                    );
+                    0.0
+                }
+            } else {
+                k_cfg
+            };
+            if k_eff > 0.0 {
+                let (d, _n) = super::domain::cull_steep_band(
+                    dom,
+                    &h_plane,
+                    dw,
+                    dh,
+                    k_eff,
+                    cfg.vision.camera.depth.domain_layer_min_keep,
+                );
+                d
+            } else {
+                dom
+            }
+        }
+    };
+    // 域是否贴视场边界：P3（先融合后取域）的**自动启用判据**。
+    // 贴边 = 工件被视场裁断，单视位取域只剩一条带，必须改用全视场点云融合；
+    // 不贴边 = 工件完整在视场内，老行为够用，开 P3 只会把台面带进拟合（实测踩过）。
+    let domain_touches_edge = {
+        // 判据是**四至是否贴到图像边界**（布尔），不是"边缘像素占比"——
+        // 比例会被域面积稀释，单边贴边只占 1%，">8%" 永远打不开（见 `domain_hits_border`）。
+        const M: usize = 5;
+        let inside: Vec<bool> = dom.label.iter().map(|&l| l == dom.best_label).collect();
+        let hit = super::domain::domain_hits_border(&inside, dw, dh, M);
+        if hit {
+            let bb = super::domain::domain_bbox(&inside, dw, dh);
+            println!(
+                "[深度] 工作面域四至 x[{}, {}] y[{}, {}] 贴视场边界（{}×{}，{M}px 判据）→ \
+                 工件被视场裁断，多视位将改用**先融合后取域**",
+                bb.map(|b| b.0).unwrap_or(0),
+                bb.map(|b| b.1).unwrap_or(0),
+                bb.map(|b| b.2).unwrap_or(0),
+                bb.map(|b| b.3).unwrap_or(0),
+                dw, dh
+            );
+        }
+        hit
+    };
     let mask = mask_feature_circles(
         cfg,
         robot,
@@ -307,7 +455,7 @@ where
         "最大连通面抽稀后只剩 {} 个点，拟合不了面：把相机正对工件、避开反光/超量程区再试",
         out.len()
     );
-    let quality = build_depth_quality(&cap, &z_mm, &z_smooth, dw, dh);
+    // `quality` 与全视场点云已在取域之前算好（取域失败时 P3 要用，见上面的注释）
     // `unproject_picked` 已直接产出 `p` 系点云（识别链的唯一坐标系）
     Ok(DepthScan {
         points: out,
@@ -318,6 +466,10 @@ where
         t_ci_p: mask.t_ci_p,
         quality,
         point_sigma_mm: out_sigma,
+        all_points,
+        all_sigma_mm,
+        domain_touches_edge,
+        domain_failed: false,
     })
 }
 
@@ -854,6 +1006,7 @@ fn pick_sigma_min_pixels(
                     if best.map_or(true, |b| sig < b.2) {
                         best = Some((xx, yy, sig));
                     }
+
                 }
             }
             let Some((bx, by, sig)) = best else { continue };
@@ -864,6 +1017,49 @@ fn pick_sigma_min_pixels(
 }
 
 /// 阶段 9：把选中的工作像素反投影到 `p` 系（基准面系，米），顺带产出抽样掩膜与逐点 σ̂。
+/// **全视场点云**：不做域过滤，把所有有效深度像素反投影到 `p` 系（米）。
+///
+/// 与 [`unproject_picked`] 的唯一区别是"不按域选点"：后者只投 `picks`（域内抽稀点），
+/// 前者投整幅图。两者共用同一套 b→p 换算与"基准面下 >N mm 剔除"的第二层判据，
+/// 保证融合时两套点云的坐标口径一致——否则同一格会因换算差而被判成两个面。
+fn unproject_all(
+    z_mm: &[f64],
+    m: &ViewMeta,
+    t_b_p: &[f64; 7],
+    below_mm: f64,
+    sigma_mm: &[f32],
+) -> (Vec<na::Vector3<f64>>, Vec<f32>) {
+    let b_to_p_m = match crate::public::geom::pose7_to_iso(t_b_p) {
+        Ok(iso) => {
+            let mut x = iso.inverse();
+            x.translation.vector *= 0.001;
+            x
+        }
+        Err(_) => na::Isometry3::identity(),
+    };
+    let n = (m.dw * m.dh).min(z_mm.len());
+    let mut out = Vec::with_capacity(n / 2);
+    let mut sig = Vec::with_capacity(n / 2);
+    for idx in 0..n {
+        let z = z_mm[idx];
+        if !(z > 0.0) {
+            continue;
+        }
+        let (bx, by) = (idx % m.dw, idx / m.dw);
+        let u = bx as f64 * m.fw as f64 / m.dw as f64;
+        let v = by as f64 * m.fh as f64 / m.dh as f64;
+        let p_cam_mm = crate::vision::pnp::unproject(u, v, z, m.intr);
+        let p_b_mm = m.t_b_ci.transform_point(&na::Point3::from(p_cam_mm)).coords;
+        let p_p_m = b_to_p_m.transform_point(&na::Point3::from(p_b_mm * 0.001)).coords;
+        if p_p_m.z * 1000.0 < below_mm {
+            continue;
+        }
+        out.push(p_p_m);
+        sig.push(*sigma_mm.get(idx).unwrap_or(&1.0));
+    }
+    (out, sig)
+}
+
 fn unproject_picked(
     picks: &[(usize, f32)],
     z_mm: &[f64],
@@ -991,6 +1187,88 @@ fn report_roi_efficiency(
              拟合残差可能偏大；可调整视角或补光后重来"
         );
     }
+}
+
+/// 几何信号：由**高度场 + 相机位姿 + 内参**算出的与尺度无关的量。
+///
+/// 全部只用深度/位姿算、不用真值——这是「自适应」能上产线的底线。
+/// 三个用途：① 域收缩的几何项（`h·tanθ`）；② 侧面可见性 `ρ`；③ 诊断打印。
+struct GeomSignals {
+    /// 工件高度跨度（高度场 P2~P98，mm）
+    h_est: f64,
+    /// 光轴相对基准面法向的倾斜角（度）
+    tilt_deg: f64,
+    /// `sin(倾斜角)`
+    sin_tilt: f64,
+    /// 相机到基准面距离（mm）
+    dist_mm: f64,
+    /// 基准面处 1 像素对应的毫米数
+    mm_per_px: f64,
+    /// 域收缩的几何项（像素，来自 `h·tanθ`；0 = 不用）
+    shrink_px: usize,
+}
+
+
+/// 计算 [`GeomSignals`]。
+///
+/// **倾斜角必须从光轴取，不能用相机平移量**：`tilt=0` 的多站是"光轴仍垂直、只平移"，
+/// 那种布置看不到侧面，用位移量会把可见性判成 `>1`（实测踩过）。
+fn geom_signals(
+    h_plane: &[f64],
+    t_b_ci: &crate::vision::Iso,
+    t_b_p: &[f64; 7],
+    intr: &crate::config::CameraIntrinsics,
+    _dw: usize,
+    _dh: usize,
+) -> GeomSignals {
+    let mut out = GeomSignals {
+        h_est: 1.0,
+        tilt_deg: 0.0,
+        sin_tilt: 0.0,
+        dist_mm: 300.0,
+        mm_per_px: 0.5,
+        shrink_px: 0,
+    };
+    // ① 工件高度跨度 P2~P98（R36-04 实测 40mm 方块与 15mm 薄板都估对；
+    //    有孔/槽时会低估，所以下面还有上限夹持）
+    let mut hs: Vec<f64> = h_plane
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && v.abs() < 1e5)
+        .collect();
+    if hs.len() >= 100 {
+        hs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let q = |p: f64| hs[((hs.len() - 1) as f64 * p).round() as usize];
+        out.h_est = (q(0.98) - q(0.02)).max(1.0);
+    }
+    // ② 光轴 vs 基准面法向
+    let axis_b = t_b_ci.rotation * na::Vector3::z();
+    if let Ok(p_iso) = crate::public::geom::pose7_to_iso(t_b_p) {
+        let n_p = p_iso.rotation * na::Vector3::z();
+        let cos_t = axis_b.dot(&n_p).abs().clamp(0.0, 1.0);
+        out.sin_tilt = (1.0 - cos_t * cos_t).sqrt();
+        out.tilt_deg = out.sin_tilt.asin().to_degrees();
+        // 相机到基准面距离：|(c − p0)·n|
+        let c = t_b_ci.translation.vector;
+        let p0 = p_iso.translation.vector;
+        out.dist_mm = ((c - p0).dot(&n_p)).abs().max(50.0);
+    }
+    out.mm_per_px = out.dist_mm / intr.fx.max(1.0);
+    // ③ 域收缩几何项 = h·tanθ。斜视时工件在**远侧**挡住一片台面，带宽就是这个值；
+    //    固定比例（200mm 边 × 2% = 4mm）在 40mm 方块 30° 时只够覆盖 23mm 的 1/6。
+    //    上界交给 `ray_scan_domain` 按 bbox 1/3 夹（防把工件切光）。
+    let cos_t = (1.0 - out.sin_tilt * out.sin_tilt).max(1e-6).sqrt();
+    if out.sin_tilt > 1e-3 && out.mm_per_px > 1e-6 {
+        let mm = out.h_est * out.sin_tilt / cos_t;
+        let px = (mm / out.mm_per_px).round() as usize;
+        out.shrink_px = px.min(200);
+        println!(
+            "[深度] 域收缩几何项：h_est {:.1}mm × tan{:.1}° = {:.1}mm → {}px\
+             （mm/px {:.3}、相机到面 {:.0}mm）",
+            out.h_est, out.tilt_deg, mm, out.shrink_px, out.mm_per_px, out.dist_mm
+        );
+    }
+    out
 }
 
 /// 阶段 10：逐像素质量图（有效帧数 / 被拒帧数 / 飞点比例 / 合成尺度 σ̂ / 滤波后深度）。

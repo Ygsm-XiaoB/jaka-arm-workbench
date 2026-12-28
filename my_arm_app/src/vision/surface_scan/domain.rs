@@ -28,6 +28,54 @@ use super::skel::label_components;
 use super::stat::{cmp_f64, quantile_sorted};
 use super::wall::{dump_mask_to, depth_step_wall, repair_walls, WallRepair};
 
+/// 域的四至（`min_x, max_x, min_y, max_y`）；空域返回 `None`。
+pub(super) fn domain_bbox(
+    inside: &[bool],
+    w: usize,
+    h: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0usize, usize::MAX, 0usize);
+    let mut any = false;
+    for y in 0..h {
+        for x in 0..w {
+            if inside[y * w + x] {
+                any = true;
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    any.then_some((x0, x1, y0, y1))
+}
+
+/// 域的四至是否**贴到图像边界**（`m` 像素内视为贴边）。
+///
+/// # 这个判据在判断什么
+///
+/// **台阶墙有没有把工件围住。** 围住了，域就是被四面墙夹出来的，四至都远离图像边缘；
+/// 没围住（工件越出视场），那个方向没有墙，射线扫描会让域一路扩到图像边界。
+///
+/// # 为什么用四至而不是"边缘像素占比"（第一版用的是比例，实测有致命弱点）
+///
+/// 比例会被域的面积稀释：**单边**贴边时，域贴左边一列只占 `5/域宽`。以 1280×800、
+/// 域 492×469 为例，贴左边是 `5×469/230748 = 1.0%`，贴上下是 `0.7%`——**四边全贴也才 ~3.4%**。
+/// 也就是说 ">8%" 这道门在真实尺寸的域上几乎永远打不开，"工件越出视场"反而判不出来。
+/// 四至是**布尔**信号，不随域大小稀释：只要有一条边落在图像边界 `m` px 内就成立。
+///
+/// # 阈值
+///
+/// `m = 5px`：`ray_scan_domain` 用 5px 宽的射线带（`RAY_HALF = 2`）并内缩 1px，
+/// 所以墙即使贴在最外侧，域的四至至少离边缘 3px；取 5 给 2px 余量。
+pub(super) fn domain_hits_border(inside: &[bool], w: usize, h: usize, m: usize) -> bool {
+    match domain_bbox(inside, w, h) {
+        Some((x0, x1, y0, y1)) => x0 < m || y0 < m || x1 + m >= w || y1 + m >= h,
+        None => false,
+    }
+}
+
+
 /// 阶段 5：台阶墙 + 四方向射线扫描取域（域选不出来时按 `3/4 → 2/4 → 1/4` 逐档收紧重扫，
 /// 连同初值一共 4 次尝试）。
 pub(super) fn find_work_domain(
@@ -36,6 +84,7 @@ pub(super) fn find_work_domain(
     z_smooth: &[f64],
     dw: usize,
     dh: usize,
+    geom_shrink_px: usize,
 ) -> Result<WorkDomain> {
     // ---- 2.3) 窗口累积差找台阶（墙）----
     //
@@ -94,6 +143,19 @@ pub(super) fn find_work_domain(
     let mut picked: Option<DomainPick> = None;
     // 定案那次的墙图，给域内分层用（"两层交界是否落在台阶墙上"是它的核心判据）
     let mut wall_used: Option<Vec<bool>> = None;
+    // ---- 几何收缩的**自动判据**（只在第一次尝试时定，4 档共用）----
+    //
+    // 几何项 `h·tanθ` 补的是"斜视时工件远侧挡住的那条台面带"。但台阶墙一旦**闭合到了
+    // 工件真实边缘**，那条带就已经被射线扫描排除了，再按 `h·tanθ` 收一遍切掉的是
+    // **工件本身**。判据就是"域贴不贴视场边界"：
+    //   · 贴边 → 台阶墙没闭合，域其实延伸到了视场外，必须追加几何项；
+    //   · 不贴边 → 台阶墙找到了真实边缘，几何项纯属损伤。
+    //
+    // 实测（201210 泡沫塑料，工件 224×216mm 完整在视场内、高 38mm、倾角 1.5~21°）：
+    // 无条件追加几何项时单视位点云 107949 → 97517（-9.7%），rms 几乎不变（0.667→0.664），
+    // 但**外推稳定性 S5 从 3.53mm 恶化到 7.05mm（+100%）**——面参数域被切小，边缘外推变差。
+    let mut geom_used = 0usize;
+    let mut geom_decided = false;
     for k in 0..4 {
         // k=0 原值、k=1 ×3/4、k=2 ×2/4、k=3 ×1/4
         let jump_try = jump0 * (4 - k) as f64 / 4.0;
@@ -108,7 +170,39 @@ pub(super) fn find_work_domain(
         // 扩张这一步就是用来吸掉"逐行独立落点"之间的 1~2px 缝，不需要外面先膨胀一次。
         let (wall, rep) = repair_walls(h_plane, &wall_judged, dw, dh, jump_try, win);
         let n_wall = wall.iter().filter(|&&b| b).count();
-        let (inside, margin) = ray_scan_domain(&wall, dw, dh, shrink);
+        if !geom_decided {
+            geom_decided = true;
+            if geom_shrink_px > 0 {
+                let (probe, _) = ray_scan_domain(&wall, dw, dh, shrink, 0);
+                let hits = domain_hits_border(&probe, dw, dh, 5);
+                if hits {
+                    geom_used = geom_shrink_px;
+                    let bb = domain_bbox(&probe, dw, dh);
+                    println!(
+                        "[深度] 几何收缩：工作面四至 x[{}, {}] y[{}, {}] 贴视场边界（{}×{}）—— \
+                         台阶墙未闭合，追加几何项 {geom_shrink_px}px",
+                        bb.map(|b| b.0).unwrap_or(0),
+                        bb.map(|b| b.1).unwrap_or(0),
+                        bb.map(|b| b.2).unwrap_or(0),
+                        bb.map(|b| b.3).unwrap_or(0),
+                        dw, dh
+                    );
+                } else {
+                    let bb = domain_bbox(&probe, dw, dh);
+                    println!(
+                        "[深度] 几何收缩：工作面四至 x[{}, {}] y[{}, {}] 未贴边界（{}×{}）—— \
+                         台阶墙已找到真实边缘，**不追加**几何项\
+                         （再收缩会切掉工件本身：实测 S5 3.53→7.05mm）",
+                        bb.map(|b| b.0).unwrap_or(0),
+                        bb.map(|b| b.1).unwrap_or(0),
+                        bb.map(|b| b.2).unwrap_or(0),
+                        bb.map(|b| b.3).unwrap_or(0),
+                        dw, dh
+                    );
+                }
+            }
+        }
+        let (inside, margin) = ray_scan_domain(&wall, dw, dh, shrink, geom_used);
         let n_inside = inside.iter().filter(|&&b| b).count();
         let (label, _max_label, _max_n) = label_components(&inside, dw, dh);
         let n_dom = label.iter().copied().max().unwrap_or(0);
@@ -321,6 +415,104 @@ pub(super) fn apply_domain_layers(
     }
 }
 
+/// **梯度剔除**：把域内陡变带（垂直侧面投影 + 棱边混合像素）从工作面里剔掉。
+///
+/// # 与台阶墙的分工
+///
+/// 台阶墙找的是"每行/列**最外侧**那道墙"，也就是域的**边界**；而方形工件的侧面在高度场上
+/// 是一条落在**域内部**的垂直带（1 格宽），台阶墙看不见它——它两侧都有实体，射线扫描会
+/// 把整条带都算进域内。梯度剔除补的正是这个缺口。
+///
+/// # 判据
+///
+/// `|∇z| > k × P99(|∇z|)`，只在**域内**算。侧面带在 1mm 网格上的 `|∇z| ≈ h/格`（40mm/格），
+/// 而顶面自身起伏只有 1~2mm/格、噪声 1mm/格——信噪比 20:1，比逐点法向（Gemini 305 孔间
+/// 法向夹角 p50 18.3°）可靠得多。所以这条路线**不违反**"法向永远由拟合面给"的架构决定：
+/// 它用的是高度场的梯度，不是逐点法向。
+///
+/// # 上不上由 `ρ/γ` 决定（见 `cloud.rs`）
+///
+/// `ρ = D·sinθ / sqrt(域面积/π) > 1` 才可能有可见侧面；小倾角下侧面一个点都没有（实测
+/// 15° 档侧面点占比 0.00%），此时剔除纯属误伤。
+///
+/// # 保护
+///
+/// 剔完只剩不到 `min_keep × 原面积` 时**放弃**：宁可留着侧面，也不要把工件削掉半块
+/// （与 `split_domain_layers` 第 4 道门同思路）。
+pub(super) fn cull_steep_band(
+    mut dom: WorkDomain,
+    h_plane: &[f64],
+    w: usize,
+    h: usize,
+    k: f64,
+    min_keep: f64,
+) -> (WorkDomain, usize) {
+    let area0 = dom.label.iter().filter(|&&l| l == dom.best_label).count();
+    if area0 < 400 || k <= 0.0 {
+        return (dom, 0);
+    }
+    // 域内 |∇z|（用中心差分；四邻任一无效则跳过该像素）
+    let mut gmap = vec![f64::NAN; w * h];
+    let mut grads: Vec<f64> = Vec::new();
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let i = y * w + x;
+            if dom.label[i] != dom.best_label {
+                continue;
+            }
+            let (l, r, u, d) = (i - 1, i + 1, i - w, i + w);
+            let ok = [i, l, r, u, d]
+                .iter()
+                .all(|&j| h_plane[j].is_finite() && h_plane[j].abs() < 1e5);
+            if !ok {
+                continue;
+            }
+            let gx = (h_plane[r] - h_plane[l]) * 0.5;
+            let gy = (h_plane[d] - h_plane[u]) * 0.5;
+            let g = (gx * gx + gy * gy).sqrt();
+            gmap[i] = g;
+            grads.push(g);
+        }
+    }
+    if grads.len() < 200 {
+        return (dom, 0);
+    }
+    grads.sort_by(cmp_f64);
+    let thr = k * quantile_sorted(&grads, 0.99);
+    if !(thr > 0.0) {
+        return (dom, 0);
+    }
+    let mut to_cull: Vec<usize> = Vec::new();
+    for i in 0..w * h {
+        if dom.label[i] == dom.best_label && gmap[i].is_finite() && gmap[i] > thr {
+            to_cull.push(i);
+        }
+    }
+    let n_cull = to_cull.len();
+    let area1 = area0.saturating_sub(n_cull);
+    if (area1 as f64) < min_keep * area0 as f64 {
+        // 剔得太多 → 认为"被剔的其实是工件主体"，整体放弃（此时 label 还没动，直接返回）
+        println!(
+            "[深度] 梯度剔除：阈值 {thr:.1}mm/px 会剔掉 {} px（占 {:.0}%），超过上限 → **放弃剔除**",
+            n_cull,
+            100.0 * n_cull as f64 / area0 as f64
+        );
+        return (dom, 0);
+    }
+    for i in to_cull {
+        dom.label[i] = 0;
+    }
+    dom.best_n = area1;
+    println!(
+        "[深度] 梯度剔除：阈值 {thr:.1}mm/px（{k:.1}×P99），域 {} → {} px（剔 {n_cull}，{:.1}%）",
+        area0,
+        area1,
+        100.0 * n_cull as f64 / area0 as f64
+    );
+    (dom, n_cull)
+}
+
+
 /// 一次"台阶判据 + 域选择"尝试的结果（失败回退时并排打印，见调用点）。
 struct DomainTry {
     jump: f64,
@@ -407,9 +599,20 @@ fn adaptive_jump_traced(h: &[f64], cap_mm: f64) -> (f64, String) {
 /// 属于该失败的情形。
 ///
 /// `shrink_frac` 是按**墙的 bbox 边长**向内收缩的比例（0 = 不收缩），见调用点
-/// （`domain_shrink_frac`）的说明。返回值第二项是实际用上的 `[mx, my]`（像素），
-/// 供日志核对"配置的比例到底落成了几个像素"。
-pub(super) fn ray_scan_domain(wall: &[bool], w: usize, h: usize, shrink_frac: f64) -> (Vec<bool>, [usize; 2]) {
+/// （`domain_shrink_frac`）的说明。
+///
+/// `geom_px` 是**几何自适应追加的收缩量**（像素，来自 `h·tanθ`，见 `domain_shrink_auto`）：
+/// 斜视时工件在**远侧**挡住一片台面，带宽是 `h·tanθ`，固定比例（200mm 边 × 2% = 4mm）
+/// 在 40mm 高方块 30° 斜视时只够覆盖 23mm 的 1/6。取 `max(比例像素, geom_px)`。
+///
+/// 返回值第二项是实际用上的 `[mx, my]`（像素），供日志核对"配置的比例到底落成了几个像素"。
+pub(super) fn ray_scan_domain(
+    wall: &[bool],
+    w: usize,
+    h: usize,
+    shrink_frac: f64,
+    geom_px: usize,
+) -> (Vec<bool>, [usize; 2]) {
     // 每行最左/最右的墙；每列最上/最下的墙。`usize::MAX` 表示该行/列没有墙。
     let mut left = vec![usize::MAX; h];
     let mut right = vec![usize::MAX; h];
@@ -466,8 +669,20 @@ pub(super) fn ray_scan_domain(wall: &[bool], w: usize, h: usize, shrink_frac: f6
         return (vec![false; w * h], [0, 0]);
     }
     let f = shrink_frac.clamp(0.0, 0.45);
-    let mx = (((bx1 - bx0 + 1) as f64) * f).round() as usize;
-    let my = (((by1 - by0 + 1) as f64) * f).round() as usize;
+    let (bw, bh) = (bx1 - bx0 + 1, by1 - by0 + 1);
+    let frac_x = ((bw as f64) * f).round() as usize;
+    let frac_y = ((bh as f64) * f).round() as usize;
+    // `geom_px == 0`（老行为 / 自适应关闭）时**逐位不变**：老逻辑允许比例项把域吃没，
+    // 再由下面的 build 回退到不收缩。cap 只约束**几何项**——它来自 `h·tanθ`，
+    // 在极端形状上可能远大于 bbox，需要挡住（上界 = bbox 边长 1/3，两侧各 1/3 才到中心）。
+    let (mx, my) = if geom_px > 0 {
+        (
+            frac_x.max(geom_px).min((bw / 3).max(1)),
+            frac_y.max(geom_px).min((bh / 3).max(1)),
+        )
+    } else {
+        (frac_x, frac_y)
+    };
 
     // 按 `[mx, my]` 生成内部区域：逐行把左右各内缩 `mx`，逐列把上下各内缩 `my`。
     let build = |mx: usize, my: usize| -> Vec<bool> {

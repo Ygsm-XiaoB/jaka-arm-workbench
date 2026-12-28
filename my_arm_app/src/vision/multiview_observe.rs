@@ -203,6 +203,328 @@ pub(crate) fn extrap_stability_mm(s: &Surface) -> f64 {
     s5
 }
 
+/// **同格多值分离**：一格被两个面穿过时，只保留**离相机近**的那一簇。
+///
+/// # 为什么必须放在一致性门**之前**
+///
+/// 一致性门动作时保留的是「中位 ± thr/2」。若放在门之后，异簇早已被剔掉，分层等于没做；
+/// 更糟的是**中位本身可能落在台面一侧**（该格多数视位看到背景时），那时门保留的正是错的那层。
+/// R36-02 实测踩过这个坑：先门后分层，分层从未触发。
+///
+/// # 判据
+///
+/// 观测按 z 排序，找**最大相邻间隔**；`间隔 > gap` 就认为该格被两个面穿过，保留 `z` 大的一簇。
+/// `gap` 由调用方给（`max(10mm, 4×格内极差中位)`），**不用固定 20mm**——小工件落差只有
+/// 12.7~18.7mm，20mm 直接跨不过去（R36-03 实测触发 0 格）。
+///
+/// # 两道保护（缺一不可）
+///
+/// 1. 近簇至少 2 个视位：防止单站飞点被当成一个面；
+/// 2. 近簇站数占比 ≥ `min_keep`：等价于域内分层的 `domain_layer_min_keep`。格内没有空间邻接，
+///    用不了"交界是否落在台阶墙上"那道门，只能靠占比兜底。
+fn split_near_cluster(
+    obs: &[(usize, [f64; 3])],
+    gap_m: f64,
+    min_keep: f64,
+) -> Vec<(usize, [f64; 3])> {
+    if obs.len() < 2 || !(gap_m > 0.0) {
+        return obs.to_vec();
+    }
+    let mut idx: Vec<usize> = (0..obs.len()).collect();
+    idx.sort_by(|&a, &b| obs[a].1[2].partial_cmp(&obs[b].1[2]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut best_gap = 0.0f64;
+    let mut best_i = 0usize;
+    for j in 0..idx.len() - 1 {
+        let gp = obs[idx[j + 1]].1[2] - obs[idx[j]].1[2];
+        if gp > best_gap {
+            best_gap = gp;
+            best_i = j;
+        }
+    }
+    if best_gap <= gap_m {
+        return obs.to_vec();
+    }
+    let near: Vec<(usize, [f64; 3])> = idx[(best_i + 1)..].iter().map(|&i| obs[i]).collect();
+    let far_n = best_i + 1;
+    // 保护 1 + 2
+    if near.len() < 2 || (near.len() as f64) < min_keep * (near.len() + far_n) as f64 {
+        return obs.to_vec();
+    }
+    near
+}
+
+/// **融合后取域**（P3）：在 `p` 系 1mm 网格上从"最高的一片"生长出工件主体，剔除台面/背景。
+///
+/// # 为什么不用台阶墙
+///
+/// 工件抬高或悬空后，四周台面会被工件**自身遮挡**：R36-02 实测 `x>±500` 处融合高度图上
+/// 一个观测都没有（`(515,0)/(530,0)/(545,0)` 三格计数为 0）。台阶墙落在无观测区，
+/// 四方向射线取交必然只剩一条 56mm 窄带（行带 146057 格 vs 列带 374571 格）。
+///
+/// # 为什么是"曲面连续性生长"
+///
+/// 高度分层（Otsu 一分二）在**连续曲面**上会切在曲面中部：R36-02 实测 Otsu 切在 124mm，
+/// 把真实曲面 `z∈[100,124]` 削掉了。生长法只要求相邻格 `|Δz| ≤ tol`，曲面再陡也是连续的，
+/// 而工件与台面之间有真实的 100mm 落差 → 生长不会越界。
+///
+/// # 三道门
+///
+/// 1. 种子 = 带内最高 3% 的格（工件一定比背景更靠近相机，这是本链路一直在用的物理先验）；
+/// 2. 8 邻域 `|Δz| ≤ tol` **且** 相对种子 `|z − 种子| ≤ tol_rel`（见下）；
+/// 3. 取最大连通域后，把 `z < P2 − 10mm` 的格回剔（被生长顺带吃进来的背景填充）。
+///
+/// # 为什么必须有第 2 道的「相对种子」约束（串联爬升）
+///
+/// 只用逐格相邻差挡不住**串联爬升**：真实深度图的台阶过渡带被飞点与 D2C 摊到 5~20 像素，
+/// 一个 28mm 的真落差落在 3~4 个 1mm 格上，每格只有 7~9mm，全都 ≤ `tol`（实测 9.6mm），
+/// 于是 BFS 一格格爬到台面上。201210 实测：主体 xy 从工件真实的 **224×216mm** 涨到
+/// **540×380mm**、z 从 34.4~39.2mm 涨到 6.6~38.2mm——台面被整块吃进来，
+/// 而因为台面又平又大，拟合 rms 反而从 0.667mm「降」到 0.714mm 区间，是**假改善**。
+///
+/// `tol_rel = max(12mm, 6×格内极差中位)`：真实数据 `med_range` 2.4mm → 14.6mm，
+/// 两批工件（z 跨度 4.7 / 21.7mm）都保得住，台面（低 28mm）被挡在外面。
+///
+/// 返回与 `pts` 等长的保留标志。
+fn segment_fused_domain(
+    pts: &[na::Vector3<f64>],
+    cell_m: f64,
+    tol_m: f64,
+    tol_rel_m: f64,
+) -> Vec<bool> {
+    let n = pts.len();
+    let mut keep = vec![true; n];
+    if n < 64 {
+        return keep;
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for p in pts {
+        x0 = x0.min(p.x);
+        x1 = x1.max(p.x);
+        y0 = y0.min(p.y);
+        y1 = y1.max(p.y);
+    }
+    let cell = cell_m.max(1e-4);
+    let nx = (((x1 - x0) / cell).ceil() as usize + 1).min(4000);
+    let ny = (((y1 - y0) / cell).ceil() as usize + 1).min(4000);
+    if nx < 3 || ny < 3 || nx * ny > 16_000_000 {
+        return keep;
+    }
+    // 每格 z 均值与计数
+    let mut zs = vec![0.0f64; nx * ny];
+    let mut cnt = vec![0u32; nx * ny];
+    let mut idx_of = vec![usize::MAX; n];
+    for (i, p) in pts.iter().enumerate() {
+        let ix = (((p.x - x0) / cell) as isize).clamp(0, nx as isize - 1) as usize;
+        let iy = (((p.y - y0) / cell) as isize).clamp(0, ny as isize - 1) as usize;
+        let c = iy * nx + ix;
+        zs[c] += p.z;
+        cnt[c] += 1;
+        if idx_of[i] == usize::MAX {
+            idx_of[i] = c;
+        }
+    }
+    for c in 0..nx * ny {
+        if cnt[c] > 0 {
+            zs[c] /= cnt[c] as f64;
+        }
+    }
+    // 种子：有效格 z 的最高 3%
+    let mut v: Vec<f64> = (0..nx * ny).filter(|&c| cnt[c] > 0).map(|c| zs[c]).collect();
+    if v.len() < 32 {
+        return keep;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+    let seed_thr = q(0.97);
+    let z_low = q(0.02) - 0.010;
+    // 生长（8 邻域，BFS）
+    let mut vis = vec![false; nx * ny];
+    let mut best: Vec<usize> = Vec::new();
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for c in 0..nx * ny {
+        if cnt[c] == 0 || vis[c] || zs[c] < seed_thr {
+            continue;
+        }
+        vis[c] = true;
+        queue.clear();
+        queue.push_back(c);
+        let mut comp: Vec<usize> = Vec::new();
+        while let Some(k) = queue.pop_front() {
+            comp.push(k);
+            let (ix, iy) = (k % nx, k / nx);
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let (jx, jy) = (ix as i32 + dx, iy as i32 + dy);
+                    if jx < 0 || jy < 0 || jx >= nx as i32 || jy >= ny as i32 {
+                        continue;
+                    }
+                    let j = jy as usize * nx + jx as usize;
+                    if vis[j] || cnt[j] == 0 {
+                        continue;
+                    }
+                    if (zs[j] - zs[k]).abs() > tol_m {
+                        continue;
+                    }
+                    // 相对种子的绝对约束：防串联爬升（见头注释）
+                    if (zs[j] - seed_thr).abs() > tol_rel_m {
+                        continue;
+                    }
+                    vis[j] = true;
+                    queue.push_back(j);
+                }
+            }
+        }
+        if comp.len() > best.len() {
+            best = comp;
+        }
+    }
+    if best.is_empty() {
+        return keep;
+    }
+    let mut in_dom = vec![false; nx * ny];
+    for &c in &best {
+        in_dom[c] = true;
+    }
+    for i in 0..n {
+        let c = idx_of[i];
+        keep[i] = c != usize::MAX && in_dom[c] && pts[i].z >= z_low;
+    }
+    // ---- 硬证据：主体的 z 分布与 xy 尺寸 ----
+    //
+    // 只看"主体格数/百分比"分不清这批点到底是**工件**还是**整块台面**——台面又平又大，
+    // 拟合它的 rms 反而更小（201210 实测：全开 rms 0.802 vs 全关 0.667，但全开的域面积是 4.3 倍）。
+    // 所以必须把 z 的 P2/P50/P98 与 xy 尺寸一起打出来：工件有真实高度差（本例 38~45mm），
+    // 台面只有噪声起伏（<2mm）。
+    let mut zb: Vec<f64> = best.iter().map(|&c| zs[c]).collect();
+    zb.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let qb = |p: f64| zb[((zb.len() - 1) as f64 * p).round() as usize];
+    let (mut ix0, mut ix1, mut iy0, mut iy1) = (usize::MAX, 0usize, usize::MAX, 0usize);
+    for &c in &best {
+        let (ix, iy) = (c % nx, c / nx);
+        ix0 = ix0.min(ix);
+        ix1 = ix1.max(ix);
+        iy0 = iy0.min(iy);
+        iy1 = iy1.max(iy);
+    }
+    println!(
+        "[多视位] 融合后取域：网格 {nx}×{ny}（cell {:.2}mm）、tol 相邻 {:.1}mm / 相对种子 {:.1}mm、\
+         种子 z≥{:.1}mm、主体 {} 格（{:.1}% 有效格）",
+        cell * 1000.0,
+        tol_m * 1000.0,
+        tol_rel_m * 1000.0,
+        seed_thr * 1000.0,
+        best.len(),
+        100.0 * best.len() as f64 / v.len().max(1) as f64
+    );
+    println!(
+        "[多视位] 融合后取域·主体几何：z P2/P50/P98 = {:.1}/{:.1}/{:.1}mm（跨度 {:.1}mm）、\
+         xy {}×{}mm、面积约 {} mm²、有效格总 z 跨度 {:.1}mm",
+        qb(0.02) * 1000.0,
+        qb(0.50) * 1000.0,
+        qb(0.98) * 1000.0,
+        (qb(0.98) - qb(0.02)) * 1000.0,
+        ix1.saturating_sub(ix0) + 1,
+        iy1.saturating_sub(iy0) + 1,
+        best.len(),
+        (q(0.98) - q(0.02)) * 1000.0
+    );
+    keep
+}
+
+/// **自由空间剔除**：站 A 看到点 P ⇒ A→P 射线全程为空。
+///
+/// 若某格的代表观测在射线上被**更高表面**挡住（`z_grid > z_ray + margin`），说明这条观测
+/// 与"更近处有实体"矛盾。典型场景：斜视透过**悬空工件下方的缝隙**看到台面——台面格的射线
+/// 必须穿过工件，而工件格的高度更高，于是台面格被判不可信。
+///
+/// **为什么只在格级做**：逐点做是 `点数×视位×步数`（本例 176 万 × 9 × 300 ≈ 47 亿次），
+/// 产线等不起。格级只做 `格数×步数`（34 万 × 300 ≈ 1 亿次），一次约 0.3 秒；
+/// 格内各视位共用同一空间位置，遮挡关系相同，精度损失很小。
+///
+/// 返回 `(剔除后的 by_cell, 剔掉的观测数, 总观测数)`。
+#[allow(clippy::type_complexity)]
+fn carve_free_space_views(
+    by_cell: &HashMap<usize, Vec<(usize, [f64; 3])>>,
+    nx: usize,
+    ny: usize,
+    cell_m: f64,
+    cam_p: &[(f64, f64, f64)],
+    margin_m: f64,
+) -> (HashMap<usize, Vec<(usize, [f64; 3])>>, usize, usize) {
+    let n_cells = nx * ny;
+    if n_cells == 0 || cam_p.is_empty() {
+        return (by_cell.clone(), 0, 0);
+    }
+    // 每格取最高 z 作"该格表面高度"（近层代表）
+    let mut z_grid = vec![f64::NAN; n_cells];
+    let mut total = 0usize;
+    for (&c, obs) in by_cell.iter() {
+        if c >= n_cells {
+            continue;
+        }
+        total += obs.len();
+        let mut zmax = f64::NEG_INFINITY;
+        for o in obs {
+            if o.1[2] > zmax {
+                zmax = o.1[2];
+            }
+        }
+        z_grid[c] = zmax;
+    }
+    let cell_m = cell_m.max(1e-4);
+    let mut out: HashMap<usize, Vec<(usize, [f64; 3])>> = HashMap::with_capacity(by_cell.len());
+    let mut dropped = 0usize;
+    for (&c, obs) in by_cell.iter() {
+        if c >= n_cells || obs.is_empty() {
+            out.insert(c, obs.clone());
+            continue;
+        }
+        // 该格代表观测：z 最大的那条（最近层），用它的视位相机定射线
+        let mut best = 0usize;
+        for (i, o) in obs.iter().enumerate() {
+            if o.1[2] > obs[best].1[2] {
+                best = i;
+            }
+        }
+        let (vi, p) = (obs[best].0, obs[best].1);
+        let Some(&(cx, cy, cz)) = cam_p.get(vi) else {
+            out.insert(c, obs.clone());
+            continue;
+        };
+        let (dx, dy, dz) = (p[0] - cx, p[1] - cy, p[2] - cz);
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !(dist > 2.0 * cell_m) {
+            out.insert(c, obs.clone());
+            continue;
+        }
+        let steps = ((dist / cell_m).ceil() as usize).clamp(1, 600);
+        let mut blocked = false;
+        // 从相机侧向点推进（跳过离点很近的最后 2 步，避免自遮挡）
+        for s in 1..steps.saturating_sub(2) {
+            let t = s as f64 / steps as f64;
+            let (qx, qy, qz) = (cx + dx * t, cy + dy * t, cz + dz * t);
+            let iz = ((qy / cell_m).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            let ix = ((qx / cell_m).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let j = iz * nx + ix;
+            let zj = z_grid[j];
+            if zj.is_finite() && zj > qz + margin_m {
+                blocked = true;
+                break;
+            }
+        }
+        if blocked {
+            dropped += obs.len();
+            continue;
+        }
+        out.insert(c, obs.clone());
+    }
+    (out, dropped, total)
+}
+
+
 pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::Vector3<f64>>, Surface, String)> {
     anyhow::ensure!(!views.is_empty(), "没有可融合的视位");
     // 识别链统一在 `p` 系：点云用各视位的 `points`（米，p 系），分格/一致性门/平均都在 p 系里做。
@@ -220,15 +542,68 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
     let mut raw_sig: Vec<f32> = Vec::new();
     let mut raw_view: Vec<u16> = Vec::new();
     let mut raw_zcam: Vec<f64> = Vec::new();
+    // ---- P3 先融合后取域：有全视场点云就用它（域判据要全局视野，取域后的点云则没有台面）----
+    //
+    // **自动启用判据**：`fuse_before_domain=true` 只表示"允许"，真正要不要走还看两点——
+    // ① 有视位的工作面域**贴到视场边界**（工件被裁断，单视位取域不可用）；
+    // ② 各视位都带上了全视场点云。
+    // 工件完整落在视场内时（域 492×469px 在 1280×800 图中央，不贴边），老行为够用，
+    // 开 P3 只有坏处：全视场点云含台面，融合后取域一旦不严就把台面整块拟合进来
+    // （201210 实测 xy 从工件真实的 224×216mm 涨到 540×380mm、z 从 34.4~39.2mm
+    //  涨到 6.6~38.2mm，「rms 改善」全是拟合台面的假象）。
+    let edge_hit = views.iter().any(|v| v.domain_touches_edge);
+    // 取域失败的视位（`points` 空、只带全视场点云）——这是 P3 **真正会被触发**的那条路。
+    // 失败视位会把 `domain_touches_edge` 置真，所以 `edge_hit` 已覆盖，这里只为日志分开统计。
+    let n_failed = views.iter().filter(|v| v.domain_failed).count();
+    let have_all = views
+        .iter()
+        .all(|v| v.all_points.len() >= 64 && v.all_sigma_mm.len() == v.all_points.len());
+    let use_all = dcfg.fuse_before_domain && edge_hit && have_all;
+    if n_failed > 0 {
+        println!(
+            "[多视位] 有 {n}/{total} 个视位**取域失败**（只带全视场点云），已改由先融合后取域接管",
+            n = n_failed,
+            total = views.len()
+        );
+    }
+    if dcfg.fuse_before_domain && !use_all {
+        println!(
+            "[多视位] 先融合后取域：**自动跳过**（{}）——工件完整落在视场内，沿用单视位取域",
+            if !have_all {
+                "有视位缺少全视场点云"
+            } else {
+                "没有视位的工作面域四至贴图像边界"
+            }
+        );
+    }
+    println!(
+        "[多视位] 融合输入：{}（各视位 {} 点，合计约 {} 万点）",
+        if use_all {
+            "**全视场点云**（先融合后取域）"
+        } else {
+            "各视位已取域点云（先域后融合）"
+        },
+        if use_all { "全视场" } else { "取域后" },
+        views
+            .iter()
+            .map(|v| if use_all { v.all_points.len() } else { v.points.len() })
+            .sum::<usize>()
+            / 10_000
+    );
     for (vi, v) in views.iter().enumerate() {
+        let (pts_v, sig_v): (&[na::Vector3<f64>], &[f32]) = if use_all {
+            (v.all_points.as_slice(), v.all_sigma_mm.as_slice())
+        } else {
+            (v.points.as_slice(), v.point_sigma_mm.as_slice())
+        };
         anyhow::ensure!(
-            v.point_sigma_mm.len() == v.points.len(),
+            sig_v.len() == pts_v.len(),
             "点云（{}）与逐点σ̂（{}）长度不一致",
-            v.points.len(),
-            v.point_sigma_mm.len()
+            pts_v.len(),
+            sig_v.len()
         );
         let inv_c = v.t_b_ci.inverse();
-        for (p, sg) in v.points.iter().zip(v.point_sigma_mm.iter()) {
+        for (p, sg) in pts_v.iter().zip(sig_v.iter()) {
             raw_p.push(*p);
             raw_sig.push(*sg);
             raw_view.push(vi as u16);
@@ -392,6 +767,35 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
             by_cell.entry(c).or_default().push((vi, [e[0] / n, e[1] / n, e[2] / n]));
         }
     }
+    // ---- P1-2 自由空间剔除（在分层与一致性门**之前**）----
+    //
+    // 自动余量取 5mm：R36-02 仿真实测用 10mm（100mm 悬空落差场景）能剔掉 5.8% 伪观测，
+    // 但产线工件落差普遍更小，取 5mm 更保守（余量越大剔得越狠，也越容易误伤）。
+    let carve_cfg = dcfg.fuse_carve_margin_mm;
+    let carve_margin_m = if carve_cfg < 0.0 { 0.005 } else { carve_cfg };
+    let (by_cell, carve_dropped, carve_total) = if carve_margin_m > 0.0 {
+        let p_from_b = b_to_p_iso.inverse();
+        let cam_p: Vec<(f64, f64, f64)> = views
+            .iter()
+            .map(|v| {
+                let c_b = v.t_b_ci.translation.vector;
+                let c_p = p_from_b.transform_point(&na::Point3::from(c_b)).coords * 0.001;
+                (c_p.x, c_p.y, c_p.z)
+            })
+            .collect();
+        let (bc, drop, tot) =
+            carve_free_space_views(&by_cell, nx, ny, cell * 0.001, &cam_p, carve_margin_m);
+        println!(
+            "[多视位] 自由空间剔除：余量 {:.1}mm，剔除 {} / {} 个视位观测（{:.1}%）",
+            carve_margin_m * 1000.0,
+            drop,
+            tot,
+            100.0 * drop as f64 / tot.max(1) as f64
+        );
+        (bc, drop, tot)
+    } else {
+        (by_cell, 0, 0)
+    };
     let mut fused: Vec<na::Vector3<f64>> = Vec::new();
     let mut total_obs = 0usize;
     let mut gate_rejected = 0usize;
@@ -400,7 +804,9 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
     // 原判据 `max(2mm, 3×MAD)` 在只有 2~3 视位的格上几乎不触发（200803 剔 0 个）；
     // 新判据：极差 > k×全局中位时，剔偏离格中位超过 阈值/2 的视位观测。
     let consist_k = crate::config::config().vision.camera.depth.fuse_consist_gate_k;
-    let med_range = if consist_k > 0.0 {
+    // `med_range` **无条件算**：一致性门用它定阈值，融合层分层用它定 `gap`。
+    // 原来只在 `consist_k > 0` 时算，导致门关闭时分层拿不到 `gap` 只能退回死值。
+    let med_range = {
         let mut ranges: Vec<f64> = Vec::new();
         for obs in by_cell.values() {
             if obs.len() >= 2 {
@@ -411,10 +817,66 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
         }
         ranges.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         if ranges.is_empty() { 0.0 } else { ranges[ranges.len() / 2] }
-    } else {
-        0.0
     };
     let thr_global = consist_k * med_range;
+
+    // ---- P1-1 融合层分层的**自适应判据** ----
+    //
+    // 三个候选信号在 R36-04 都被实测检验过，只有第三个能用：
+    // ① `med_range`（格内极差中位）：各场景 1.6~2.3mm，区分不了（就是上面这个值）；
+    // ② 中位对齐率 α：弧面 0.81 **反而最高** → "弧面多数站看到台面"的推理是错的；
+    // ③ 门保留中间值的比例 β：弧面 2.5% **最低**，与收益方向相反。
+    // 真正决定收益的是「混层格是否落在工件域内、进了拟合」。融合层还没取域，
+    // 这里用两个**可算且方向正确**的替代：φ（同格多值率）+ 多值格的**平均跨度**。
+    //
+    // `跨度 > 50mm` 这一条是关键：噪声不会让同一格的不同视位差出 50mm，
+    // 差出来了就一定是"两个面"（弧面 100mm、悬空小件 100mm、贴台面小件 15mm、方块 40mm）。
+    // 只靠 φ 会把贴台面小件（8.1%）也打开，加了跨度就干净排除。
+    let (phi, med_span, n_multi_cells) = {
+        let thr_big = thr_global.max(0.050); // ≥50mm 才算"两个面"
+        let (mut nm, mut nb, mut ss) = (0usize, 0usize, 0.0f64);
+        for obs in by_cell.values() {
+            if obs.len() < 2 {
+                continue;
+            }
+            nm += 1;
+            let mut zs: Vec<f64> = obs.iter().map(|o| o.1[2]).collect();
+            zs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let r = zs[zs.len() - 1] - zs[0];
+            if r > thr_big {
+                nb += 1;
+                ss += r;
+            }
+        }
+        (
+            if nm > 0 { nb as f64 / nm as f64 } else { 0.0 },
+            if nb > 0 { ss / nb as f64 } else { 0.0 },
+            nm,
+        )
+    };
+    let lcfg = dcfg.fuse_layer_gate_frac;
+    let layer_on = if lcfg < 0.0 {
+        phi > 0.05 && med_span > 0.050
+    } else {
+        lcfg > 0.0 && phi > lcfg
+    };
+    // `gap` = max(10mm, 4×格内极差中位)：自适应、不做死值
+    let gap_m = (4.0 * med_range).max(0.010);
+    let layer_min_keep = dcfg.domain_layer_min_keep;
+    println!(
+        "[多视位] 融合层分层：{}（判据 {}；同格≥2视位 {n_multi_cells} 格、φ {:.1}%、\
+         多值格平均跨度 {:.0}mm、gap {:.1}mm、近簇占比下限 {:.2}）",
+        if layer_on { "开启" } else { "跳过" },
+        if lcfg < 0.0 {
+            format!("自动：φ>5% 且 跨度>50mm")
+        } else {
+            format!("固定 φ>{lcfg:.2}")
+        },
+        100.0 * phi,
+        med_span * 1000.0,
+        gap_m * 1000.0,
+        layer_min_keep
+    );
     if consist_k > 0.0 {
         println!(
             "[多视位] 一致性门：格内极差中位 {:.2}mm × {:.1} → 阈值 {:.2}mm（关闭时为 max(2mm,3×MAD)）",
@@ -423,8 +885,22 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
             thr_global * 1000.0
         );
     }
-    for obs in by_cell.values() {
-        total_obs += obs.len();
+    let mut layer_touched = 0usize;
+    let mut layer_obs_total = 0usize;
+    for obs0 in by_cell.values() {
+        total_obs += obs0.len();
+        // ---- P1-1 同格多值分离（**在一致性门之前**，理由见 `split_near_cluster` 的头注释）----
+        let layer_buf;
+        let obs: &[(usize, [f64; 3])] = if layer_on && obs0.len() >= 2 {
+            layer_buf = split_near_cluster(obs0, gap_m, layer_min_keep);
+            if layer_buf.len() != obs0.len() {
+                layer_touched += 1;
+                layer_obs_total += obs0.len() - layer_buf.len();
+            }
+            &layer_buf
+        } else {
+            obs0.as_slice()
+        };
         let keep_idx: Vec<usize> = if obs.len() >= 2 {
             cells_consensus += 1;
             let mut zs: Vec<f64> = obs.iter().map(|o| o.1[2]).collect();
@@ -480,6 +956,63 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
         fused.push(na::Vector3::new(x / m, y / m, z / m));
     }
     anyhow::ensure!(fused.len() >= 12, "硬剔除后只剩 {} 个网格点，不足以拟合", fused.len());
+    // ---- P3 融合后取域：只有"全视场点云"才需要（取域后的点云本来就不含台面）----
+    let mut domain_dropped = 0usize;
+    if use_all {
+        // `tol` 自适应：`max(6mm, 4×格内极差中位)`。曲面自身起伏是连续的，4×噪声足够跨过去；
+        // 工件与台面之间是 100mm 级真实落差，生长不会越界。
+        let tol_m = (4.0 * med_range).max(0.006);
+        // 相对种子的绝对容差：防串联爬升（`med_range` 2.4mm → 14.6mm，见 `segment_fused_domain`）
+        let tol_rel_m = (6.0 * med_range).max(0.012);
+        let keep = segment_fused_domain(&fused, cell * 0.001, tol_m, tol_rel_m);
+        let before = fused.len();
+        let mut it = keep.into_iter();
+        fused.retain(|_| it.next().unwrap_or(true));
+        domain_dropped = before - fused.len();
+        println!(
+            "[多视位] 融合后取域：{} → {} 点（剔 {:.1}%）",
+            before,
+            fused.len(),
+            100.0 * domain_dropped as f64 / before.max(1) as f64
+        );
+        anyhow::ensure!(
+            fused.len() >= 12,
+            "融合后取域只剩 {} 个网格点（剔除 {}），
+             说明曲面连续性生长把工件也吃掉了：检查 `fuse_before_domain` 或抬高工件",
+            fused.len(),
+            domain_dropped
+        );
+    }
+    // ---- A/B 公共口径：拟合输入的几何范围 ----
+    //
+    // 这一条是判断"拟合的是工件还是整块台面"的**唯一可靠口径**，A/B 两态都会打印。
+    // 只看 rms 会被骗：台面又平又大，拟合它的 rms 更小（201210 实测全开 0.802 vs 全关 0.667，
+    // 但全开的 xy 范围是 4.3 倍）。所以必须把 z 跨度与 xy 尺寸一起比。
+    {
+        let mut za: Vec<f64> = fused.iter().map(|p| p.z).collect();
+        za.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let qz = |p: f64| za[((za.len() - 1) as f64 * p).round() as usize] * 1000.0;
+        let (mut fx0, mut fx1, mut fy0, mut fy1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for p in &fused {
+            fx0 = fx0.min(p.x);
+            fx1 = fx1.max(p.x);
+            fy0 = fy0.min(p.y);
+            fy1 = fy1.max(p.y);
+        }
+        println!(
+            "[多视位] 融合点几何：{} 点，z P2/P50/P98 = {:.1}/{:.1}/{:.1}mm（跨度 {:.1}mm）、\
+             xy {:.0}×{:.0}mm、面积约 {} mm²",
+            fused.len(),
+            qz(0.02),
+            qz(0.50),
+            qz(0.98),
+            qz(0.98) - qz(0.02),
+            (fx1 - fx0) * 1000.0,
+            (fy1 - fy0) * 1000.0,
+            fused.len()
+        );
+    }
+
     // **输出顺序固定为 Hilbert 曲线序**：上面 `for obs in by_cell.values()` 的迭代顺序由
     // HashMap 随机种子决定，`fused` 的先后顺序每次运行都不同；下游 `from_points` 的
     // `thin(…,5000)` 等步长抽稀与偶/奇索引两折留出集因此抽到不同子样本——在全局
@@ -504,7 +1037,10 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
         );
     }
     let diag = format!(
-        "自适应门限 τ={:.1}mm（目标覆盖{:.0}%），占用格 {}，过门限格 {}（{:.1}%），原始点 {}（剔低可信 {}、剔深度窗口 {}）保留 {}（{:.1}%），网格 cell={:.2}mm {}×{}；相机深度窗口 [{:.1},{:.1}]mm；跨视位一致性门（k={:.1}，阈值 {:.2}mm）：多视位格 {}、视位观测 {} 个剔除 {} 个 → 融合点 {}；外推稳定性 S5={:.2}mm",
+        "自适应门限 τ={:.1}mm（目标覆盖{:.0}%），占用格 {}，过门限格 {}（{:.1}%），原始点 {}（剔低可信 {}、剔深度窗口 {}）保留 {}（{:.1}%），网格 cell={:.2}mm {}×{}；相机深度窗口 [{:.1},{:.1}]mm；\
+         融合输入={}；自由空间剔除（余量 {:.1}mm）剔 {} / {} 观测（{:.1}%）；\
+         融合层分层={}（φ {:.1}%、多值格平均跨度 {:.0}mm、gap {:.1}mm）：改判 {} 格、剔除 {} 个远景观测；\
+         跨视位一致性门（k={:.1}，阈值 {:.2}mm）：多视位格 {}、视位观测 {} 个剔除 {} 个 → 融合点 {}（融合后取域剔 {}）；外推稳定性 S5={:.2}mm",
         chosen,
         target_cov * 100.0,
         n_used,
@@ -520,12 +1056,24 @@ pub fn fuse_views_diag(views: &[DepthScan], t_b_p: [f64; 7]) -> Result<(Vec<na::
         ny,
         z_window.0,
         z_window.1,
+        if use_all { "全视场点云" } else { "各视位取域后" },
+        carve_margin_m * 1000.0,
+        carve_dropped,
+        carve_total,
+        100.0 * carve_dropped as f64 / carve_total.max(1) as f64,
+        if layer_on { "开启" } else { "跳过" },
+        100.0 * phi,
+        med_span * 1000.0,
+        gap_m * 1000.0,
+        layer_touched,
+        layer_obs_total,
         consist_k,
         thr_global * 1000.0,
         cells_consensus,
         total_obs,
         gate_rejected,
         fused.len(),
+        domain_dropped,
         s5
     );
     Ok((fused, s, diag))
@@ -978,7 +1526,14 @@ fn check_view_consistency(first: &DepthScan, new: &DepthScan, idx: usize) -> boo
         return false;
     };
     let Some(si) = cloud_stat(&new.points) else {
-        println!("[多视位] ⚠ #{idx} 一致性（仅提示）：第 {idx} 个视位点云为空，无法比较");
+        println!(
+            "[多视位] ⚠ #{idx} 一致性（仅提示）：第 {idx} 个视位{}，无法比较",
+            if new.domain_failed {
+                "取域失败（只有全视场点云）"
+            } else {
+                "点云为空"
+            }
+        );
         return false;
     };
     let dc = (si.center - s0.center).norm();
