@@ -22,7 +22,7 @@ serde = { version = "1.0", features = ["derive"] }
 
 # 视觉伺服图像编解码（附录 E §8）。
 # 只开 png/jpeg：相机帧与棋盘格图片够用，关掉其余 codec 压缩编译量。
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 
 # 工作面圆孔（黑点）检测：连通域 / 轮廓 / 最小外接矩形。
 # 选 0.26.x 而不是最新 0.27.x，是因为它依赖 nalgebra 0.34，与本项目已用的 0.34 同版本，

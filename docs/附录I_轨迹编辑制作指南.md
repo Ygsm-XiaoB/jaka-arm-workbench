@@ -15,7 +15,7 @@
 |---|---|---|
 | **本质** | **工序描述**：一串"点位 + 每点做什么" | **一段自由轨迹**：一串"段 + 每段用什么方程" |
 | **喂给谁** | `4.3 工序文件`（内部 `op::run_op`） | `4.1 手工规划 → 2 导入文件`（子进程 + stdin） |
-| **产物** | `work_traj.json`（`source="process"`） | `planning_traj.json`（`source="planning"`） |
+| **产物** | `traj_process.json`（`source="process"`） | `traj_planning.json`（`source="planning"`） |
 | **核心概念** | `points[]`（点位表）+ `steps[]`（工序序列） | `segments[]`（段序列，每段一个位置方程 + 一个姿态方程） |
 | **坐标系** | **面内 `(u,v)`**（`w` 系，由 `surface` 求工作点） | **基座系**（相对当前位置的位移，或用 `goto` 给绝对点） |
 | **适合** | 批量点位作业：压装 / 点胶 / 扫掠 / 圆周 / 螺旋 | 单条验证轨迹、调试某个方程、仿真预览 |
@@ -43,7 +43,7 @@
 
 ## 2 `process_targets.json`（工序文件，schema 4）
 
-**路径**：`config.json` 的 `paths.process_targets_json` → 当前 `robot_control\my_arm_app\process_targets.json`
+**路径**：`config.json` 的 `paths.process_targets_json` → 当前 `robot_control\my_arm_app\JSON\process_targets.json`
 
 > ⚠ **2026-11-29 起是 schema 4，与 schema 3 不兼容**：`plane` 改名 `surface`（面模型）、`holes` 改名 `observations`、`points[]` **不再有 `z_mm`/`normal`**（面高与法向由 `surface` 给）。
 > 旧文件读不出来（`schema ≤ 3` 直接拒读），按 §2.10 重建。设计依据见
@@ -301,6 +301,15 @@
 | 换刀/换料后回位 | `home` |
 | 只想核对不改 | 菜单 `4.4 工序摘要`（只读打印数量） |
 
+#### 图形化编辑（可视化终端 · 规划页签）
+
+不必手改 JSON：规划页签点「修改工序…」，选择或加载工序文件（默认 `paths.process_targets_json`，当前即 `JSON/process_targets.json`）后，可逐点改工序（op 切换、参数编辑、添加/删除工序）与 `defaults`；空工序文件可在「＋ 新增工作点位」里填 id（留空自动 `mN`）/ u / v / kind / r / yaw 新增点位，点位卡片右上角「删点」在无工序/多点工序/紧固件标注引用时可删；点位卡片右上角 `↑` / `↓` 手动排序，或在「工作点位排序」里选初始工作点后点「自动排序」：
+
+- 自动排序 = 从初始工作点出发的最近邻（可选 2-opt 优化，起点保持首位）；距离取工作面 `surface.point_at(u, v)` 的三维坐标，无面/域外退回 `(u, v, z)`；
+- 排序把每个点的整套单点工序（`approach` / `sweep` / `retract` / `arc` / `helix`）作为一个组整体移动，组内顺序不变；`raster` / `contour` 等多点/区域工序排在点工序之后，`home` 固定在最后，它们不参与点位排序；
+- 参数留空（显示「默认」）= 不覆盖、沿用 `defaults`；改成具体值才写入该条工序的覆盖值；切换 op 时只保留新 op 允许的字段；
+- 保存时校验（字段白名单、点位引用、`home` 末尾、必填参数），工作面的 `surface` 以磁盘当前版本为准（后台重建的面不会被旧副本覆盖），通过后原子写回工序文件并保留观测、障碍等其它字段；不自动重新生成 `traj_process.json`，仍需走 `4 → 3`。工序、规划、视觉录制与参数/状态类 JSON 现位于 `my_arm_app/JSON/`：`process_targets.json`、`traj_planning.json`、`traj_process.json`、`traj_vision.json`、`spec_traj.json`、`current_state.json`、`screw_table.json`、`tool_calibration.json`。
+
 ### 2.8 校验规则（会被拒跑的情况）
 
 | 情况 | 报错 |
@@ -313,7 +322,7 @@
 | `defaults.fallback_mode` 不在 1~3 | 直接拒跑（1 PTP / 2 笛卡尔 / 3 伺服） |
 | 某点 IK 不可达 / 超限位 | "目标 hX 的 IK 失败" 等 |
 
-**生成是原子的**：任何一步失败都**不写出半份** `work_traj.json`（旧文件保持不变）。
+**生成是原子的**：任何一步失败都**不写出半份** `traj_process.json`（旧文件保持不变）。
 
 ### 2.9 最小可用示例（3 个点，两种工艺）
 
@@ -387,7 +396,7 @@
 
 ## 3 `spec_traj.json`（规格导入）
 
-**路径**：`paths.planning_traj_json` 的**父目录** + `spec_traj.json`（当前即 `robot_control\my_arm_app\spec_traj.json`，文件名**固定**）
+**路径**：`paths.planning_traj_json` 的**父目录** + `spec_traj.json`（当前即 `robot_control\my_arm_app\JSON\spec_traj.json`，文件名**固定**）
 
 **怎么用**：`4.1 手工规划` → 规划方式选 `2 导入文件`。
 程序**起一个自己的子进程**，把这份 JSON 翻译成终端输入行喂进去——**等价于你手敲**，所以"顺序"极度重要（§3.7）。
@@ -534,15 +543,15 @@
 | **拼接失败会降级** | 转角 > 0.9 rad（≈51.6°）、可用长度不足、两侧点数不够 → 批处理下**静默改成独立段 + 1.0s 停顿**（产物与预期不符但退出码 0）。要拼得稳：相邻方向夹角 < 30°、两段都不短 |
 | **序列错位不再静默** | `ask_next` 的 EOF 已改成 `Cancel`：序列提前耗尽会**报错退出**，不再写出半截轨迹 |
 | **失败只回 `Ok(false)`** | 子进程失败时菜单只提示"导入失败"，看不到结构化原因；**看终端输出**（父进程会转发） |
-| **基准是 `planning_traj.json`** | 产物写 `planning_traj.json`（不是 `work_traj.json`），`source="planning"` |
+| **基准是 `traj_planning.json`** | 产物写 `traj_planning.json`（不是 `traj_process.json`），`source="planning"` |
 | **起点** | 读 `config.json` 的 `planning.start_source`（`current_state` / `default_joint` / `zero`），**没有命令行选项** |
 
 ### 3.9 校验方法
 
 1. **先看行序列**：导入时终端会逐行打印"第 N 行 ← 内容"，**核对行数与 §3.6 一致**；
-2. **看产物**：成功后 `planning_traj.json` 的 `segments[].duration` / `automode` 是否合理；
+2. **看产物**：成功后 `traj_planning.json` 的 `segments[].duration` / `automode` 是否合理；
 3. **用日志**：`python _ai_handoff\tools\run_arm_app_logged.py` 起程序，全程落 `logs/log_*.log`；
-4. **体检轨迹**：`python _ai_handoff\tools\inspect_traj.py planning_traj.json`。
+4. **体检轨迹**：`python _ai_handoff\tools\inspect_traj.py traj_planning.json`。
 
 ---
 
@@ -555,7 +564,7 @@
 | 工序 vs 方程 | **op 语义**（approach/sweep/…） | **方程**（line/arc/goto/helix） |
 | 进给速度 | `feed_v_mm_s`（逐 op） | 无（spec 不控制速度，走 S 曲线） |
 | 停顿 | 段末（`dwell_*`） | 段末（`wait_s`） |
-| 产物 | `work_traj.json`，`source="process"` | `planning_traj.json`，`source="planning"` |
+| 产物 | `traj_process.json`，`source="process"` | `traj_planning.json`，`source="planning"` |
 | 失败粒度 | 整份拒跑（带 op 编号） | 子进程 `Ok(false)` |
 | 时间律 | 进给/扫掠 = 笛卡尔等速；过渡 = 关节弧长 | **全部关节弧长**（不定速） |
 

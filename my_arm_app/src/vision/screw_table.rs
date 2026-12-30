@@ -364,7 +364,7 @@ mod tests {
     use super::*;
 
     fn table() -> ScrewTable {
-        ScrewTable::load("screw_table.json").expect("crate 根目录的 screw_table.json 必须可读")
+        ScrewTable::load("JSON/screw_table.json").expect("JSON/screw_table.json 必须可读")
     }
 
     #[test]

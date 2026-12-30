@@ -302,11 +302,11 @@ impl CalibrationRecord {
     }
 }
 
-/// 标定结果文件路径：`paths.tool_calib_json`；配置为空时用当前目录的 `tool_calibration.json`。
+/// 标定结果文件路径：`paths.tool_calib_json`；配置为空时用当前目录下的 `JSON/tool_calibration.json`。
 pub fn calibration_path() -> PathBuf {
     let configured = crate::config::config().paths.tool_calib_json.clone();
     if configured.trim().is_empty() {
-        PathBuf::from("tool_calibration.json")
+        PathBuf::from("JSON/tool_calibration.json")
     } else {
         PathBuf::from(configured)
     }

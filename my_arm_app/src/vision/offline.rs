@@ -11,6 +11,11 @@
 //!
 //! 位姿直接用 meta 里的 `t_b_ci_pose7_mm`（采集时实测，来自对应日志的球面位姿表），
 //! 不再读机械臂、不用 `auto_calib` 的旧表/新表。
+//!
+//! 灰度图按**分目录布局**读取：深度批次 `.../<深度目录>/<批次>/` 同名的灰度批次在
+//! 兄弟目录 `.../<灰度目录>/<批次>/`（如 `仿真深度图像/` ↔ `仿真灰度图像/`、
+//! `实机深度图像/` ↔ `实机灰度图像/`），每个视位目录下按 `frame_NNN_gray.bmp`
+//! 匹配。**不再兼容**灰度图与深度帧混放在深度视位目录里的旧布局；找不到就是没有灰度。
 
 use std::path::{Path, PathBuf};
 
@@ -32,6 +37,8 @@ pub struct OfflineView {
     pub depth_h: u32,
     pub t_b_ci: [f64; 7],
     pub frames: Vec<PathBuf>,
+    /// 与 `frames` 一一对应的灰度图（`frame_NNN_gray.bmp`）；缺失的帧为 `None`
+    pub gray_files: Vec<Option<PathBuf>>,
     pub idx: usize,
 }
 
@@ -41,21 +48,36 @@ impl OfflineView {
         if self.frames.is_empty() {
             return None;
         }
-        let p = &self.frames[self.idx % self.frames.len()];
+        let gi = self.idx % self.frames.len();
+        let p = &self.frames[gi];
         self.idx += 1;
         let bytes = std::fs::read(p).ok()?;
         let depth: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
+        // 分目录布局下有 `frame_NNN_gray.bmp` 就一起读进 `Frame.gray`（8 位灰度，
+        // 尺寸以图为准），供检测/PnP 使用；没有对应灰度图的帧保持空灰度。
+        let mut w = self.depth_w;
+        let mut h = self.depth_h;
+        let mut gray = Vec::new();
+        if let Some(Some(gp)) = self.gray_files.get(gi) {
+            if let Ok(im) = image::open(gp) {
+                let l = im.to_luma8();
+                let (gw, gh) = l.dimensions();
+                w = gw;
+                h = gh;
+                gray = l.into_raw();
+            }
+        }
         Some(Frame {
             seq: self.idx as u64,
             t_host: std::time::Instant::now(),
-            gray: Vec::new(),
+            gray,
             // 彩色/深度同分辨率（1280×800）：fw=fh=0 会让 `u=bx*fw/dw` 恒为 0，
             // 全部点沿同一条相机射线 → 点云退化成一条直线（融合边缘失控的根因）
-            w: self.depth_w,
-            h: self.depth_h,
+            w,
+            h,
             depth: Some(depth),
             depth_w: self.depth_w,
             depth_h: self.depth_h,
@@ -101,6 +123,29 @@ pub(crate) fn load(dir: &Path) -> Result<OfflineDataset> {
             })
             .collect();
         frames.sort();
+        // 灰度批次：把深度父目录名中的「深度」换成「灰度」，再拼同名批次。
+        // 找不到兄弟灰度目录时 gray_files 全为 None（纯深度批次），不回退查深度目录。
+        let gray_vdir = dir
+            .file_name()
+            .and_then(|batch| {
+                let parent = dir.parent()?;
+                let pname = parent.file_name()?.to_string_lossy().to_string();
+                let gname = pname.replace("深度", "灰度");
+                (gname != pname).then(|| parent.parent().map(|w| w.join(gname).join(batch)))
+            })
+            .flatten()
+            .map(|gb| gb.join(dname));
+        let gray_files: Vec<Option<PathBuf>> = frames
+            .iter()
+            .map(|p| {
+                let gdir = gray_vdir.as_ref()?;
+                let gp = gdir.join(format!(
+                    "{}_gray.bmp",
+                    p.file_stem().and_then(|s| s.to_str()).unwrap_or("frame")
+                ));
+                (gp.is_file()).then_some(gp)
+            })
+            .collect();
         views.push(OfflineView {
             label: v["label"].as_str().unwrap_or("?").to_string(),
             dir: vdir,
@@ -108,6 +153,7 @@ pub(crate) fn load(dir: &Path) -> Result<OfflineDataset> {
             depth_h: v["depth_h"].as_u64().unwrap_or(0) as u32,
             t_b_ci: arr7(&v["t_b_ci_pose7_mm"])?,
             frames,
+            gray_files,
             idx: 0,
         });
     }

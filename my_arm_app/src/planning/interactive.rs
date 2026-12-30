@@ -929,7 +929,7 @@ pub fn select_plan_mode() -> anyhow::Result<PlanMode> {
     println!();
     println!("规划方式：");
     println!("  1 | 手动输入   逐段交互选择模式 / 方程参数 / 段间关系（原流程）");
-    println!("  2 | 导入文件   读默认输出目录下的 spec_traj.json，自动完成规划");
+    println!("  2 | 导入文件   读 JSON 输出目录下的 spec_traj.json，自动完成规划");
     println!("  q | 退出       不生成轨迹");
     if !interactive {
         println!(

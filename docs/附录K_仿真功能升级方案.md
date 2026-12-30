@@ -309,7 +309,7 @@ let proj = PhysicsClient::compute_projection_matrix_fov(fov, aspect, near, far);
 | 文件 | 内容 |
 | --- | --- |
 | `process_targets.json` | schema 4；1 个 patch（NURBS `deg=[3,3]`、286 控制点、`rms 3.31mm / max 24mm`）；4 个工作点（全为 `hole`）；**0 个障碍**；14 条观测 |
-| `work_traj.json` | 9 段 / **2216** 个伺服点 / 27.61s；`automode` 2 为主 + 末段 1 |
+| `traj_process.json` | 9 段 / **2216** 个伺服点 / 27.61s；`automode` 2 为主 + 末段 1 |
 | `tool_calibration.json` | 工具 1：`offset_mm_deg = (−0.53, −26.30, 123.35, 0, 0, 0)`，`rms 1.63mm` |
 
 > 注意：`process_targets.json` 的 `patch.params` 是 `[0.0 ×10]`，真实几何在 `nurbs` 里——这是"二次面拟合失败 → 降级全局 NURBS"的结果，采样必须走 `hit_uv` / NURBS，不能按二次面公式算。
@@ -375,7 +375,7 @@ let proj = PhysicsClient::compute_projection_matrix_fov(fov, aspect, near, far);
 | --- | --- |
 | 本文 `附录K_仿真功能升级方案.md` | 定稿配置 + 合成相机 + 升级入口（正本在 `技术文档/`） |
 | `_analysis/R29_analyze_20261205_02/界面文字对照清单_20261205.md` | Bullet 界面英文 → 中文对照（含源码行号） |
-| `check_joint_jump.py` | 只读：统计 `work_traj.json` 相邻帧关节跳变（证明抖动不是数据问题） |
+| `check_joint_jump.py` | 只读：统计 `traj_process.json` 相邻帧关节跳变（证明抖动不是数据问题） |
 | `extract_ui_strings.py` | 只读：从 bullet3 源码提取 UI 字符串 |
 | `scene_shot*.png` | 各阶段截图（`scene_shot_wire.png` 是线框密集版、`scene_shot_max.png` 是最大化版） |
 | `run_live.txt` / `run_stdout.txt` / `err_live.txt` | 运行日志 |
@@ -388,10 +388,10 @@ let proj = PhysicsClient::compute_projection_matrix_fov(fov, aspect, near, far);
 
 > **精度能力边界 / 合成相机做跨视位与重叠孔 / 扩大仿真边界的路线 / 无实机验证清单 L1-L2-L3**，已统一整理进 [`附录L_仿真实验方法与能力边界.md`](附录L_仿真实验方法与能力边界.md)：
 >
-> - 精度边界（能算 / 不能算 / 只能给方向）→ **附录 L §L.6**
-> - 合成相机做跨视位 / 重叠孔 → **附录 L §L.2 + §L.4.2**
-> - 扩大边界的路线与红线 → **附录 L §L.10 + §L.7**
-> - 无实机验证清单与复现命令 → **附录 L §L.7 + §L.8**
+> - 精度边界（能算 / 不能算 / 只能给方向）→ **附录 L §L.7**
+> - 合成相机做跨视位 / 重叠孔 → **附录 L §L.5 + §L.8.1**
+> - 扩大边界的路线与红线 → **附录 L §L.10 + §L.9**
+> - 无实机验证清单与复现命令 → **附录 L §L.9 + §L.6.4/§L.11**
 >
 > 本文以后只负责"**`5 仿真预览` 这个功能怎么实现**"（场景构件 / 渲染 / 六条实现红线 / Bullet API）。
 > 要做实验，读附录 L；要改功能，读本文 §1~§14。

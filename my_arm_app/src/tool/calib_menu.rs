@@ -123,7 +123,7 @@ fn calibrate_menu(robot: &Arc<Mutex<JakaA5>>, method: CalibMethod) -> anyhow::Re
         verify_with(robot, &outcome.tool, outcome.fixed_point_mm)?;
     }
 
-    if prompt::confirm("是否保存这套标定结果到 tool_calibration.json？", true, Eof::Fallback)? {
+    if prompt::confirm("是否保存这套标定结果到 JSON/tool_calibration.json？", true, Eof::Fallback)? {
         let record = CalibrationRecord::from_outcome(&outcome);
         let path = calibrate::save_record(&record)?;
         println!("已保存：{}", path.display());

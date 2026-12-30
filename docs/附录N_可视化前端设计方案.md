@@ -82,7 +82,7 @@
 | 资产 | 位置 | 状态 | 本方案的用法 |
 | --- | --- | --- | --- |
 | 仿真场景（面 / 点 / 障碍 / 工具 / 机器人） | `src/sim/scene.rs`（1264 行） | 可用：16200 个三角面 + 1264 段等参线 + 39 条基准网格线，逐帧回放已验证 2216 帧 | 页签 B 主体，**不重写** |
-| 轨迹文件 | `planning_traj.json` / `work_traj.json`（`TrajFile`） | `segments[].points[].{q,t}` + `keys[]` + `seams[]` | 计划轨迹线 |
+| 轨迹文件 | `traj_planning.json` / `traj_process.json`（`TrajFile`） | `segments[].points[].{q,t}` + `keys[]` + `seams[]` | 计划轨迹线 |
 | 执行记录 | `record_*.json`（schema 2） | `points[].{t, joint_rad, joint_cmd_rad, pose_mm_deg}`，8 ms/125 Hz 采样 | 实际轨迹线 + 页签 C |
 | 工序文件 | `process_targets.json`（schema 4） | `plane`（`Surface`）+ `points[]` + `obstacles[]` + `holes[]` | 面与点的唯一契约，**零新增** |
 | 分析端 | `src/analysis`（`plot2d` / `plot3d` / `pipeline`） | 能出双轴多线图与四象限 3D 图（PNG） | 页签 C 的数据来源 |
@@ -134,7 +134,7 @@
         ▼                          ▼                        ▼
   <run>/trace_<视位名>/       sim 场景（Bullet 窗口）    record_*.json
   process_targets.json        process_targets.json       analysis 导出
-  preview :8080（MJPEG）      work_traj.json
+  preview :8080（MJPEG）      traj_process.json
         │
         └──────────── arm_app.exe（生产，行为不变）────────────┘
 ```
@@ -146,7 +146,7 @@
                   └─→ <run>/trace_<视位名>/（过程，仅调试用）
 
 规划端 2.4 / 4.3 ─┬─→ process_targets.json
-                  └─→ work_traj.json / planning_traj.json
+                  └─→ traj_process.json / traj_planning.json
 
 执行端 6 ─────────→ record_*.json（实机记录，权威档案）
 
@@ -157,7 +157,7 @@
 
 ### 3.3 解耦纪律
 
-1. **可视化是只读消费者**：前端不写 `process_targets.json`、不写 `record_*.json`。
+1. **可视化默认只读**：前端不写 `record_*.json`；`process_targets.json` 唯一可写入口是规划页签的「修改工序…」面板（用户显式打开、校验通过后原子写回所选工序文件，见 §17.9），其余前端代码只读。
 2. **可视化崩溃不影响业务**：`arm_view` 与 Bullet 窗口都是独立进程；异常只打印一行。
 3. **数据即接口**：各页签只认文件格式，不认业务代码；文件格式变更必须同步本文 §4。
 
@@ -170,7 +170,7 @@
 | 视图 | 输入文件 | 必需字段 | 缺省行为 |
 | --- | --- | --- | --- |
 | A 视觉过程 | `<run>/trace_<视位名>/step_NN_*.{json,u16,u8,bin}` | `meta.json` 的阶段号、点数、统计 | 该阶段标 `skipped` 并显示原因，**不静默跳过** |
-| B 仿真 | `process_targets.json` + `work_traj.json`（或 `planning_traj.json`）+ `record_*.json`（可选） | `plane`、`points[]`、`segments[].points[].q` | 无 `plane` 报"先建面"；无记录则只显示计划线 |
+| B 仿真 | `process_targets.json` + `traj_process.json`（或 `traj_planning.json`）+ `record_*.json`（可选） | `plane`、`points[]`、`segments[].points[].q` | 无 `plane` 报"先建面"；无记录则只显示计划线 |
 | C 规划 | 同上 + 后端 stdout（自动填终端）+ `plan_<ts>.log` | 同上 | 后端未运行报"先点启动" |
 | D 分析 | `record_*.json` + `analysis` 导出 JSON | `points[].t` + 通道数组 | 无记录报"先执行一次" |
 | 参数配置 | `config.json` | 键集合与 `config_hints` 表 | 文件缺失直接报错，不回退默认值 |
@@ -438,7 +438,7 @@ struct Channel { name: String, unit: String, t: Vec<f64>, values: Vec<f64> }
 ### 8.1 菜单按钮
 
 - 从菜单输出中解析 `  1 | 上电使能` 这类行，自动生成按钮；菜单改动时前端自动跟随，不硬编码。
-- 二级菜单同理；点击按钮等价于向管道写入该行文本（含参数，如 `6 work_traj.json`）。
+- 二级菜单同理；点击按钮等价于向管道写入该行文本（含参数，如 `6 traj_process.json`）。
 
 ### 8.2 路径与配置
 
@@ -543,7 +543,7 @@ struct Channel { name: String, unit: String, t: Vec<f64>, values: Vec<f64> }
 2. **不在取帧线程做编码或序列化**——`trace` 只入队，编码在落盘线程。
 3. **插桩点绝不阻塞业务**——`trace` 用 `mpsc` 队列 + 独立落盘线程，插桩点只做拷贝；其它共享同理（沿用 `preview.rs` 的"抢不到就丢"纪律）。
 4. **可视化崩溃不影响业务**——独立进程；Bullet 窗口异常只打印一行。
-5. **前端不写业务文件**——`process_targets.json`、`record_*.json` 只读。
+5. **前端不写业务文件（唯一例外：工序文件编辑面板）**——`record_*.json` 只读；`process_targets.json` 只能由规划页签「修改工序…」面板在用户显式保存时写回（先校验，再用 `ProcessFile::save` 原子替换，不碰 `surface`/`observations`/`anchors`/`obstacles`），其余前端代码不得写业务文件。
 6. **`trace` 关闭时行为逐字一致**——不得因新增代码改变终端输出或拟合结果。
 7. **阶段缺失必须显式标记**——写 `skipped` 与原因，不静默跳过。
 8. **不重算已有中间量**——`trace` 只搬既有变量，不在旁路里重新实现算法。
@@ -590,7 +590,7 @@ struct Channel { name: String, unit: String, t: Vec<f64>, values: Vec<f64> }
 | 附录 D《实机数据分析处理说明》 | 页签 C 的曲线口径与判据 |
 | 附录 K《仿真功能升级方案》 | Bullet 场景配置与六条红线，页签 B 的前置 |
 | 附录 Y《配置参数清单》 | 本文 §9 新增键的登记处 |
-| `程序技术说明` | 数据契约（`process_targets.json`、`work_traj.json`、`record_*.json`）的权威描述 |
+| `程序技术说明` | 数据契约（`process_targets.json`、`traj_process.json`、`record_*.json`）的权威描述 |
 | `结构与流程图/程序结构图.html` | `src/ui` 是独立一端（可视化前端，**10 个文件 / 243 函数**：`mod`/`ops`/`vision`/`trace_view`/`sim_view`/`analysis_view`/`plan_view`/`config_view`/`config_hints`/`scene3d`）；看这些函数被谁调用、调用了谁 |
 | `结构与流程图/程序流程图.md` | 末列「u 可视化前端（arm_view）」按 **9 个阶段**展开运行路径（启动与后端 / 菜单驱动 / 日志面板 / 视觉过程页签 / 仿真窗口嵌入 / 分析浏览 / 相机预览 / 规划页签（轨迹制作 + 3D）/ 参数配置页签） |
 
@@ -653,6 +653,8 @@ struct Channel { name: String, unit: String, t: Vec<f64>, values: Vec<f64> }
 
 条件成立才写下一行。**为什么不连发**：后端任何一步失败都会退回上一级菜单，排队的下一行会被那一级菜单吃掉——`4 → 1` 失败后返回一级菜单，接着的 `2` 就变成「基础标定」，现场表现是"点导入文件却开始标定"。状态机最差只是停在原地，60 s 超时后报一句"没等到预期提示"，日志里能直接看到后端实际走到了哪。
 
+**菜单块失效与自动归位（R39-07 补）**：`ops.send` 发出一行后即作废旧菜单块（清 `menu` / `pending_menu`），避免下一帧拿旧一级菜单误判「已退回一级菜单」（发 4 后新菜单尚未打印的窗口）或顶栏继续显示上一级按钮。`advance_flow` 在第一步之前检查：若后端正停在某个子菜单块（标题不含「上位机」，例如上一次生成失败退回的「轨迹制作」），自动发送 `0` 逐层退回主菜单（每级菜单只发一次，发送后等新菜单），再按 `4 → …` 继续；若后端没有菜单块而停在交互问询（未换行提示非空且已等待 >1.2 s），立即中止并提示先在顶部交互条完成或退出（如输入 `q`），不在问询上乱发 0/4。真起后端的回归测试 `flow_recovers_from_submenu` 覆盖「轨迹制作子菜单 → 发 0 → 一级菜单 → 4 → 3」。
+
 ### 17.3 手动输入：与导入文件同构
 
 表单 → 内存里的规格 JSON（键名与 `spec_traj.json` 完全一致）→ `spec_import::build_steps` 译成终端输入行 → 同一 `arm_app.exe` 的 `--internal-planning` 子进程消费。
@@ -662,7 +664,7 @@ struct Channel { name: String, unit: String, t: Vec<f64>, values: Vec<f64> }
 
 "段"与"生成"的语义：
 
-- `planning_traj.json` 只有一份、定稿时一次写出，所以**一次生成 = 从第 1 段重放到第 i 段**；
+- `traj_planning.json` 只有一份、定稿时一次写出，所以**一次生成 = 从第 1 段重放到第 i 段**；
 - 「生成本段（1~i）」→ 重放 `0..=i`；「全部生成」→ 重放 `0..=n-1`；
 - 「删除任意一段」→ 移除后重放剩余段（删掉中间一段自然变成前后两段接起来）；
 - 末段的 `next` 由前端强制 `finish`（与 `build_steps` 的口径一致，避免它再告警改一次）；
@@ -687,20 +689,22 @@ struct Channel { name: String, unit: String, t: Vec<f64>, values: Vec<f64> }
 
 | 图层 | 数据 | 画法 |
 | --- | --- | --- |
-| 轨迹 | `planning_traj.json` 的 `segments[].points[].q` | 逐点纯数学 FK（`execution::calc_cartesian_for_jaka`）→ 工具 TCP，基座系 mm，每段一条折线，段色循环 |
+| 轨迹 | `traj_planning.json` 的 `segments[].points[].q` | 逐点纯数学 FK（`execution::calc_cartesian_for_jaka`）→ 工具 TCP，基座系 mm，每段一条折线，段色循环 |
 | 工作面 | `process_targets.json` 的 `surface` | `Surface::compile()` 后按各片 `domain` 并集采 `33 × 短边` 网格（`point_at(u,v)`），画横向 + 纵向两组线框；域外格记 `NaN`，画线时自动断开 |
 | 工作点 | `process_targets.json` 的 `points` | 小圆点 + `id` 标签；面上点用面高度、离面点用 `z_mm`；配色按 `kind` |
 
-三个图层各有复选框：**轨迹默认开，工作面与工作点默认关**（勾选才读 `process_targets.json`）。
+三个图层各有复选框：**轨迹默认开，工作面与工作点默认关**（默认只看轨迹；勾选工作点才读 `process_targets.json` 的点位，勾选工作面才采 33×33 网格）。工作点标记的坐标与面网格同一套换算（面上点用 `surface.point_at` 返回的 p 系米经 `to_b` 转基座 mm；离面点的 `(u_mm,v_mm,z_mm)` 先 ×1e-3 转米再 `to_b`）；超出面片 domain / 无法求面高的点按 `(u,v)` 切平面位置画成**橙色**标记、标签 `id（域外）`（高度取钳到最近域内点求面高，求不到取 0）。视图上方状态行显示当前轨迹来源的文件名与段/点数、勾选的面/点加载数量（如 `面 1 片 / 工作点 3 个`）；**不含域外点数量或说明文字**（R39-13 恢复状态行，但去掉了“其中 N 个域外…”提示）。
 
-相机：拖动旋转（绕 Z 偏航 → 绕 X 俯仰）、滚轮缩放、双击复位，右下角写操作提示。
+**轨迹来源下拉（R39-10）**：工具栏在「刷新」按钮前有轨迹来源下拉框（`plan_traj_source`），选项为 `规划轨迹 · traj_planning.json`（`paths.planning_traj_json`）、`工序轨迹 · traj_process.json`（`paths.work_traj_json`）、`视觉录制轨迹 · traj_vision.json`（`paths.vision_traj_json`）以及「选择其他轨迹文件…」（`rfd` 选任意 `.json`，初始目录为当前轨迹所在目录，否则 cwd；选过其他文件后列表里保留「其他轨迹 · 文件名」）。选中/自选后自动勾选「轨迹」图层并重建 3D；轨迹图层（`load_traj_lines`）读取当前选择，状态行带当前轨迹文件名与段/点数；「刷新」重读当前轨迹文件、工作面与工作点。
+
+相机：左键拖动旋转（绕 Z 偏航 → 绕 X 俯仰）、**中键拖动平移**（`View3d::pan`，屏幕像素偏移；中键按下位置须在画布内才生效，拖出画布仍继续）、滚轮缩放、双击或「视角复位」同时清零旋转/缩放/平移，右下角操作提示为「左键拖动旋转 · 中键拖动平移 · 滚轮缩放 · 双击复位」。
 **偏航与俯仰都连续（不夹持）**：上下也能转满 360°，越过顶底会翻面——这是有意的，看工件底部与背面不必再绕偏航。
 
 **世界坐标轴画在基座系原点**（`(0,0,0)`，X 红 / Y 绿 / Z 蓝，带字母标注），臂长固定 **120 mm**，**不随定标半径缩放**、也不跟着画面中心走：它表示的是机器人基座系本身，缩放它会让"这轴有多长"变成随数据变化的量。视野里看不到原点时轴自然在画面外（不裁剪、不漂移）。
 
 **定标以轨迹为主**：中心取逐轴中位数、半径取到中心的 P98。轨迹只占工作面的一小块，按整份面定标会把轨迹缩成一个小点——所以有轨迹就只用轨迹定标，没有轨迹才退回面与点。
 
-**刷新节奏**：700 ms 轮询 `paths.planning_traj_json` 与 `paths.process_targets_json` 的 mtime，指纹（两个 mtime + 三个开关）变了才重建，不每帧算。重建一次的实测代价：2683 点 FK ≈ 0.22 s、面网格 33×33 ≈ 1 ms。正运动学求解器是进程级静态、首次构造要约 0.75 s，所以在 `PlanView::new` 里起一个后台线程预热，避免第一次点开页签时整界面卡一下。
+**刷新节奏**：700 ms 轮询 `paths.planning_traj_json` / `paths.vision_traj_json` / `paths.work_traj_json` / `paths.process_targets_json` 以及（当前选了其他轨迹文件时）该文件的 mtime；只有当前显示的轨迹文件或 `process_targets.json` 变化且勾选「文件变化后自动刷新」时才重画，指纹（当前轨迹文件 mtime + 工作点文件 mtime + 三个开关）变了才重建，不每帧算。重建一次的实测代价：2683 点 FK ≈ 0.22 s、面网格 33×33 ≈ 1 ms。正运动学求解器是进程级静态、首次构造要约 0.75 s，所以在 `PlanView::new` 里起一个后台线程预热，避免第一次点开页签时整界面卡一下。
 
 **为什么不用 `KinematicsSolver::solve_fk`**：那个走完整运动学链路，单点约 0.4 ms，三千点要一秒多；`calc_cartesian_for_jaka` 是同一份 DH 参数的纯数学实现，单点约 0.08 ms。
 
@@ -765,11 +769,11 @@ struct Channel { name: String, unit: String, t: Vec<f64>, values: Vec<f64> }
 | 行序（单段） | `arm_app.exe --internal-planning` 喂 9 行 → 单段 112 点 / 0.883 s / wait 0，退出码 0 |
 | 行序（两段拼接） | 喂 16 行 → 接缝圆角 75°、半径 0.0322 rad、末端偏差 2.98 mm → 合并 122 点 / 0.966 s，退出码 0 |
 | 说明表 | `config.json` 全部 232 个叶子键都有说明（R34-15 把 `vision.camera.depth.domain_layer_gap_mm` / `domain_layer_min_keep` 补进文件并加了精确说明） |
-| 3D 数据（R34-11，现场产物） | `planning_traj.json` 4 段 / **2683 点**全部 FK 成功，定标 center `[366.9, 44.3, 526.3]` / radius `476.6` mm；`process_targets.json` 面 1 片，网格 **33×33 全 1089 格有效**；重建 0.22 s（FK）+ 1 ms（面），无头渲染含数据两帧无 panic |
+| 3D 数据（R34-11，现场产物） | `traj_planning.json` 4 段 / **2683 点**全部 FK 成功，定标 center `[366.9, 44.3, 526.3]` / radius `476.6` mm；`process_targets.json` 面 1 片，网格 **33×33 全 1089 格有效**；重建 0.22 s（FK）+ 1 ms（面），无头渲染含数据两帧无 panic |
 | 三条入口（R34-12，真起后端） | 导入文件 **3.02 s** 停在 `规划方式（1/2/q，回车 = 1）: `；视觉录制 **3.07 s** 停在它的提示上或当场报 `[失败] 连不上控制器…`；工序文件 **2.17 s** 停在轨迹制作菜单。三条的规划日志都进了后端那份日志（`] PLAN ` 行计数 > 0） |
-| 导入文件跑完（后端侧） | `4→1→2` 读 5 段规格（44 行输入）→ 4 段重采样 → 写 `planning_traj.json`：schema 3 / 4 段 / **2683 点** / 27.419 s / dt 0.008 / 954,511 B，退出码 0 |
+| 导入文件跑完（后端侧） | `4→1→2` 读 5 段规格（44 行输入）→ 4 段重采样 → 写 `traj_planning.json`：schema 3 / 4 段 / **2683 点** / 27.419 s / dt 0.008 / 954,511 B，退出码 0 |
 
-标 `#[ignore]` 的 `scene_loads_from_cwd` 是上面这条现场实测的复现办法（依赖工程目录里真实的 `planning_traj.json` / `process_targets.json`，换机器或清过产物就会失败）：
+标 `#[ignore]` 的 `scene_loads_from_cwd` 是上面这条现场实测的复现办法（依赖工程目录里真实的 `traj_planning.json` / `process_targets.json`，换机器或清过产物就会失败）：
 
 ```
 cargo +nightly test --release --lib --features ui scene_loads -- --ignored --nocapture
@@ -798,6 +802,20 @@ cargo +nightly test --release --lib --features ui flow_reaches -- --ignored --no
 | R34-14 | 两级分组（`vision` > `camera`）+ 叶子只显示末级名 + 说明列前移到类型之前 + 键名栏取原 34% 的 3/4（夹 160~560 px） | 232 个键平铺时看不清层级；组内重复前缀白占宽度 | 新增 `rows_show_leaf_only_with_depth`；四列位 `x = 22 / 496 / 1500 / 1576` |
 | R34-15 | `defaults_match_config_json` 从"逐字段比值"改为"键集合与每个键的 JSON 类型一致"（对象两个方向都比；`intrinsics` / `to_flange` 放宽类型） | 现场调过的取值不该被当成默认值判断；原实现只遍历 `config.json` 一侧，默认值多出来的键永远查不到 | 立刻揪出 `config.json` 缺 `vision.camera.depth.domain_layer_gap_mm` / `domain_layer_min_keep`，补齐后 232 条 |
 | R34-16 | 三级分组（`vision` > `camera` > `depth`）+ 缩进 25 px/档 + 全页白底黑字（`Visuals::light()` + `override_text_color = BLACK`） | 四段键的末级要落在第 4 档；说明列的 `weak()` 浅灰在暗色主题下看不清 | 实测缩进 `▾ vision`=8 / `▾ camera`=33 / `▾ depth`=58 / 四段叶子=83；全量 201 passed / 0 failed / 12 ignored |
+
+### 17.9 工序文件编辑面板（R39-07）
+
+入口：规划页签左侧「修改工序…」按钮。打开后编辑区替代左侧的手动输入参数表；右侧 3D 实时显示正在编辑的工序文件，收起面板后恢复默认工序文件。
+
+- **选择工序文件**：文件路径框 + 「加载」+「选择文件…」（`rfd`，`.json` 过滤）+「另存为…」；默认路径取 `config.json` 的 `paths.process_targets_json`（当前为 `my_arm_app/JSON/process_targets.json`；相对路径按后端工作目录解析）；`traj_planning.json` / `traj_process.json` / `traj_vision.json` 等轨迹 JSON 与其余路径配置也都在 `my_arm_app/JSON/` 下。加载失败只报错，不替换当前编辑内容。
+- **逐点编辑工序与参数**：按工作点顺序列出点位卡片，卡片内是该点的工序（`approach` / `sweep` / `retract` / `arc` / `helix`，`point` 指向该点）。可改 op（切换时只保留新 op 白名单内的字段，其余清空，避免 `validate_step_fields` 拒跑；下拉与卡片只显示中文：接近（压入）/ 扫掠 / 抬刀 / 圆周 / 螺旋，「其他工序」标题用栅格 / 轮廓 / 回位）、改参数（可选覆盖未设时显示默认值，拖到新值才写入 `Some`，点「默认」清回 `None`）、「＋ 添加工序（approach）」「删除工序」。点位类型下拉与卡片头部同样显示中文（`hole` 圆孔、`cross` 十字、`hex` 六边形、`rect` 矩形、`slot` 腰形槽、`corner` 角点、`aruco` ArUco 标记、`point` 普通点）；存盘值仍是 schema 4 的英文代码，未知值原样显示。全局 `defaults` 在折叠区可改；多点/区域/`home` 工序列在「其他工序」区，只改数值参数、只读展示 `points`/`region` 列表，可删除。
+- **点位表操作（空文件起步）**：「＋ 新增工作点位」填 id（留空自动 `mN`）、`u_mm` / `v_mm` / `kind` / `r_mm` / `yaw_deg` / `on_surface`（离面点填 `z_mm`），追加到点序末尾，空点位文件时该区默认展开；点位卡片右上角「删点」仅在该点无工序、未被多点/区域工序 `points` 引用、无紧固件标注/障碍时允许，否则提示原因不删。
+- **点位排序**：排序栏外框与点位卡片一样占满左侧栏宽度（`Frame` 内 `ui.set_min_width(ui.available_width())`，每帧按左栏当前宽度重算，随左栏拖宽伸缩）。每张点位卡片右上角 `↑` / `↓` 手动上移下移；或在「工作点位排序」区选「初始工作点」（缺省取当前首位），点「自动排序（初始点 → 最近邻）」。自动排序为最近邻，勾选「2-opt 优化」后对开放路径做区间反转（初始点保持首位）；距离取 `surface.point_at(u, v)` 的三维坐标（无面/域外退回 `(u, v, z)`）。排序后状态行给出排序前后路径长度（mm）。
+- **排序如何落到 `steps[]`**：单点工序按点成组（组内保序），按点序整体移动；`raster` / `contour` 等多点/区域工序、悬空引用与未知 op 不参与点位排序，按原相对顺序排在点工序之后；`home` 固定末尾。仅在执行排序动作（↑/↓ 或自动排序）时重排 `steps[]`；单纯改参数不改原有步骤顺序。原文件工序未按点成组时，面板显示黄色提示。
+- **校验与写回**：保存前校验 `fallback_mode`∈1~3、点位 id 不重复与 `check_z`、每步 op 与字段白名单（复用 `planning::op::validate_step_fields`；它与 `allowed_fields` 均为 `pub(crate)`，和生成端同一份口径）、点位引用存在、`home` 只能在最后、`raster`/`contour` 的取点来源、`arc`/`helix` 必填数值。写盘前先从磁盘当前文件重读 `surface` 替换待写内容的 `plane`（后台 2.4 / 3.2 重建的工作面不会被打开编辑器时的旧副本覆盖；目标文件存在但读不出来则拒绝保存，目标不存在则沿用编辑中的面），内存里的面同步为磁盘最新。校验失败不写盘；通过后 `ProcessFile::save` 原子写回，其余字段 `observations` / `anchors` / `obstacles` / `board_abs` / `tool_id` 保持编辑副本里的原值。不做几何可达性/限位校验——那一步仍由「工序文件」入口生成 `traj_process.json` 时完成。
+- **与「工序文件」入口的关系**：只改输入文件，不自动重生成轨迹；保存后走原「工序文件」入口（`4 → 3`）重新生成 `traj_process.json`。
+- **代码**：`src/ui/plan_edit.rs`（`ProcEditor`、纯逻辑函数与单测）；`src/ui/plan_view.rs` 接入按钮、`preview_targets()` 数据源与 3D 重建；`src/ui/mod.rs` 注册模块。
+- **验证状态（2026-12-31 00:28）**：`arm_view.exe` 已重编（2026-12-31 00:28:13，15,176,704 B，SHA256 `0f4ec09d…39022f`，含 R39-07～R39-13 改动）；lib 单测 **245 passed / 0 failed / 14 ignored**（R39-12 新增的 `middle_drag_pans_view_and_left_drag_rotates` 与 R39-10/R39-11 等新增测试保持通过；R39-13 只调整 `load_targets` 的 note 断言）；ignored `scene_loads_from_cwd` 现场输出 `面 1 片 / 工作点 3 个`（状态行不含域外提示文字）；`plan_edit` 12 条单测、入口按钮 headless 渲染、流程归位/问询状态机单测均通过；GUI 手工点击未实测。详见 `附录 Z §2 R39-13`。
 
 ## 维护
 

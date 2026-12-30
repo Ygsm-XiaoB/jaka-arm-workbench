@@ -178,10 +178,10 @@
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
 | `current_state_json` | `current_state.json` | 关节角 + `poses`（关键点记录） |
-| `planning_traj_json` | `planning_traj.json` | 4.1 输出 / 5 与 6 的**默认输入**（旧名 `output_traj_json` 已删） |
-| `vision_traj_json` | `vision_traj.json` | 4.2 录制的**默认输出**（询问回车即用它） |
+| `planning_traj_json` | `traj_planning.json` | 4.1 输出 / 5 与 6 的**默认输入**（旧名 `output_traj_json` 已删） |
+| `vision_traj_json` | `traj_vision.json` | 4.2 录制的**默认输出**（询问回车即用它） |
 | `process_targets_json` | `process_targets.json` | 4.3 输入 / 2.4 与 3.2 的输出（**面与点同一文件**） |
-| `work_traj_json` | `work_traj.json` | 4.3 输出 |
+| `work_traj_json` | `traj_process.json` | 4.3 输出 |
 | `tool_calib_json` | `tool_calibration.json` | 工具标定结果（原环境变量） |
 | `realtime_record_dir` | 现场绝对路径 | `record_*.json` / `servo_diag_*.csv` 落点，也是 `8` 的默认搜索目录 |
 | `vision_calib_dir` | `vision_calib` | 标定图（`calib_*` / `handeye_*`，**本地时间**目录名） |

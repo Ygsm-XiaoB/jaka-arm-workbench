@@ -83,7 +83,7 @@
 
 ### 1.3 实测数据：路径精度不是短板
 
-对现场那份 `work_traj.json`（76 目标）的统计：
+对现场那份 `traj_process.json`（76 目标）的统计：
 
 | 指标 | 实测 |
 |---|---|
@@ -278,8 +278,8 @@ ProcessFile::load()
                                           verify → 拼接 → finalize → automode
 ```
 
-**关键**：`spec_traj.json` 通道**完全不改**（仍是子进程 + 全灌 stdin，产物 `planning_traj.json` + `source="planning"`）。
-`op` 入口是**新增**的第三条路，产物 `work_traj.json` + `source="process"`。
+**关键**：`spec_traj.json` 通道**完全不改**（仍是子进程 + 全灌 stdin，产物 `traj_planning.json` + `source="planning"`）。
+`op` 入口是**新增**的第三条路，产物 `traj_process.json` + `source="process"`。
 
 ### 3.2 三个新类型
 
@@ -805,7 +805,7 @@ pub fn pick<T: Copy>(prompt: &str, opts: &[(&str, T)], on_empty: T, eof: PickEof
 
 | # | 判据 | 方法 |
 |---|---|---|
-| ① | **spec 通道逐位不变** | 同一份 `spec_traj.json`，改造前后 `planning_traj.json` **文本 diff 为空** |
+| ① | **spec 通道逐位不变** | 同一份 `spec_traj.json`，改造前后 `traj_planning.json` **文本 diff 为空** |
 | ② | **手工流程逐位不变** | 用 `run_arm_app_logged.py` 抓到的 `IN` 行回放，产物文本 diff 为空 |
 | ③ | **工序 A/B** | 同一份 `process_targets.json`：旧 `work.rs` vs 新 `op_run`，比段数 / 每段首末位姿 / 时长 / `automode`。**几何 ≤0.01mm**；时间差异必须逐条可解释（引入速度） |
 | ④ | **速度** | 进给段 `行程/时长` = `feed_v_mm_s` ±2% |
@@ -862,7 +862,7 @@ pub fn pick<T: Copy>(prompt: &str, opts: &[(&str, T)], on_empty: T, eof: PickEof
 | 问答层 | `robot_control/my_arm_app/src/public/prompt.rs`（218 行 / 11 入口 / 1 漏斗）、`input.rs`（`busy_guard` 丢弃行） |
 | 入口 | `robot_control/my_arm_app/src/app/make.rs`、`app/mod.rs`、`examples/arm_app.rs` |
 | 工具 | `_ai_handoff/tools/run_arm_app_logged.py`、`_ai_handoff/tools/drive_arm_app.py` |
-| 现有数据 | `robot_control/my_arm_app/work_traj.json`（154 段）、`process_targets.json`（76 点）、`logs/log_20261121_160701.log`（生成日志） |
+| 现有数据 | `robot_control/my_arm_app/JSON/traj_process.json`（154 段）、`process_targets.json`（76 点）、`logs/log_20261121_160701.log`（生成日志） |
 
 ---
 
@@ -921,7 +921,7 @@ pub fn pick<T: Copy>(prompt: &str, opts: &[(&str, T)], on_empty: T, eof: PickEof
 1. `3.2 工作面状态识别` 重新识别 → 自动生成 `points[]`（含 `z_mm` / `normal`，id = `h1…`）；
 2. 按 §2.2 手工填写 `steps[]`（每个点一条 `approach` 是常见起点；`depth_mm` / `dwell_*_s` 按工艺定）；
 3. `4.4 工序摘要` 核对点位 / 工序数量；
-4. `4.3 工序文件` 生成 `work_traj.json`（`source="process"`）；
+4. `4.3 工序文件` 生成 `traj_process.json`（`source="process"`）；
 5. `6 实机执行` 按 `auto` 逐段读 `automode`。
 
 > 旧文件（schema 2）**读不出来**是刻意的：`targets[]` 的 `h_mm` / `action` / `wait` 在新模型里被拆到 `steps[]` 的不同字段，自动转换只能猜工艺意图。

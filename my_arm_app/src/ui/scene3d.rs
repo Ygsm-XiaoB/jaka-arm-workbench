@@ -61,11 +61,13 @@ pub struct PointCloud {
     pub size_px: f32,
 }
 
-/// 轨道相机：偏航 / 俯仰 / 缩放。拖动改前两个、滚轮改第三个、双击复位。
+/// 轨道相机：偏航 / 俯仰 / 缩放 / 平移。左键拖动改前两个、中键拖动平移、滚轮改缩放、双击复位。
 pub struct View3d {
     pub yaw: f32,
     pub pitch: f32,
     pub zoom: f32,
+    /// 屏幕像素平移偏移（中键拖动累加；随画布一起投影，不影响旋转与缩放中心）。
+    pub pan: egui::Vec2,
 }
 
 impl Default for View3d {
@@ -75,6 +77,7 @@ impl Default for View3d {
             yaw: 0.6,
             pitch: 0.55,
             zoom: 1.0,
+            pan: egui::Vec2::ZERO,
         }
     }
 }
@@ -102,7 +105,8 @@ impl View3d {
         painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(18, 20, 24));
 
         // ---- 交互 ----
-        if resp.dragged() {
+        // 左键拖动旋转；中键拖动平移视图（屏幕像素偏移累加）。只认中键，避免中键拖动时误旋转。
+        if resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
             self.yaw -= d.x * 0.008;
             // 俯仰不夹持：上下可以连续转满 360°（sin/cos 天然周期，越过顶底会翻面，
@@ -112,6 +116,22 @@ impl View3d {
                 self.pitch -= std::f32::consts::TAU;
             } else if self.pitch < -std::f32::consts::TAU {
                 self.pitch += std::f32::consts::TAU;
+            }
+        }
+        // 中键平移直接读指针状态：中键保持按下、且按下位置在画布内时，累加本帧鼠标位移。
+        // （不依赖 Response 的 drag 判定，鼠标拖出画布后仍可继续平移。）
+        let (middle_down, press_origin, pointer_delta) = ui.input(|i| {
+            (
+                i.pointer.button_down(egui::PointerButton::Middle),
+                i.pointer.press_origin(),
+                i.pointer.delta(),
+            )
+        });
+        if middle_down {
+            if let Some(origin) = press_origin {
+                if rect.contains(origin) {
+                    self.pan += pointer_delta;
+                }
             }
         }
         if resp.double_clicked() {
@@ -140,7 +160,10 @@ impl View3d {
             let x1 = dx * cy_ - dy * sy_;
             let y1 = dx * sy_ + dy * cy_;
             let z2 = dz * sp - y1 * cp;
-            Some(egui::pos2(c.x + x1 * scale, c.y - z2 * scale))
+            Some(egui::pos2(
+                c.x + x1 * scale + self.pan.x,
+                c.y - z2 * scale + self.pan.y,
+            ))
         };
 
         // ---- 面（线框：每行一条、每列一条） ----
@@ -257,7 +280,7 @@ impl View3d {
         painter.text(
             rect.right_bottom() + egui::vec2(-6.0, -4.0),
             egui::Align2::RIGHT_BOTTOM,
-            "拖动旋转 · 滚轮缩放 · 双击复位",
+            "左键拖动旋转 · 中键拖动平移 · 滚轮缩放 · 双击复位",
             egui::FontId::proportional(11.0),
             egui::Color32::from_gray(120),
         );
@@ -387,5 +410,76 @@ mod tests {
                 .count();
             assert!(segs >= 3, "pitch={pitch} 时世界坐标轴应有 3 条线段，实际 {segs}");
         }
+    }
+
+    /// 中键拖动平移视图（pan 累加 drag_delta）且不旋转；左键拖动旋转但不改平移；reset 清零平移。
+    #[test]
+    fn middle_drag_pans_view_and_left_drag_rotates() {
+        let ctx = egui::Context::default();
+        let mut v = View3d::default();
+        let run = |v: &mut View3d, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            ));
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    v.draw(ui, [0.0; 3], 100.0, &[], None, &[], None);
+                });
+            });
+        };
+        let btn = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }
+        };
+        // 中键在画布内按下
+        run(&mut v, vec![
+            egui::Event::PointerMoved(egui::pos2(400.0, 300.0)),
+            btn(egui::pos2(400.0, 300.0), egui::PointerButton::Middle, true),
+        ]);
+        // 中键拖动 (+60, +25)
+        run(&mut v, vec![egui::Event::PointerMoved(egui::pos2(460.0, 325.0))]);
+        let default = View3d::default();
+        assert!(
+            (v.pan.x - 60.0).abs() < 1e-3 && (v.pan.y - 25.0).abs() < 1e-3,
+            "中键拖动应平移 (60,25)，实际 pan={:?}",
+            v.pan
+        );
+        assert!(
+            (v.yaw - default.yaw).abs() < 1e-6 && (v.pitch - default.pitch).abs() < 1e-6,
+            "中键拖动不应旋转视角：yaw={} pitch={}",
+            v.yaw,
+            v.pitch
+        );
+        let pan_before = v.pan;
+        let yaw_before = v.yaw;
+        // 释放中键并回到起点
+        run(&mut v, vec![
+            btn(egui::pos2(460.0, 325.0), egui::PointerButton::Middle, false),
+            egui::Event::PointerMoved(egui::pos2(400.0, 300.0)),
+        ]);
+        // 左键按下后拖动 (-30, -20)：应旋转，不该平移
+        run(&mut v, vec![btn(
+            egui::pos2(400.0, 300.0),
+            egui::PointerButton::Primary,
+            true,
+        )]);
+        run(&mut v, vec![egui::Event::PointerMoved(egui::pos2(370.0, 280.0))]);
+        assert!(
+            (v.yaw - yaw_before).abs() > 1e-4,
+            "左键拖动应旋转视角：yaw {} → {}",
+            yaw_before,
+            v.yaw
+        );
+        assert_eq!(v.pan, pan_before, "左键拖动不应改变平移量");
+        // 复位（双击同路径）清零平移
+        v.reset();
+        assert_eq!(v.pan, egui::Vec2::ZERO);
     }
 }

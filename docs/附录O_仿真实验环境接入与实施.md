@@ -118,7 +118,7 @@
                  sim（generator, layout, shape, noise, seed, note, spec）
 ```
 
-纪律：`tag` 必须 `multiview_sim_*`；`sim.note` 写明"不是实机采集"；**禁止当实机证据引用**。
+纪律：`tag` 必须 `multiview_sim_depth_*`（深度）或 `multiview_sim_gray_*`（灰度）；`sim.note` 写明"不是实机采集"；**禁止当实机证据引用**。
 
 ---
 
@@ -192,7 +192,7 @@ arm_view.exe（egui）
       sim_lab.exe --preview         ← 只做渲染与生产链，零文件
 ```
 
-- **与「仿真」页签不互斥**：预览走解析高度场，不创建 Bullet 世界；`附录L §L.10.1(3)` 的"进程级共享"约束只对 Bullet 场景类实验成立。
+- **与「仿真」页签不互斥**：预览走解析高度场，不创建 Bullet 世界；`附录L §L.11` 记录的旧工具 Bullet 并行约束只对 Bullet 场景类实验成立。
 - **仍是子进程**：① 渲染不能阻塞 egui 主线程；② 与"生成"共用同一份渲染/噪声/生产链代码；③ 崩了只死预览。
 
 ### 3.2 预览通道（二进制帧）
@@ -282,7 +282,7 @@ L1 要用形状求值、法向、轮廓、视位生成、覆盖统计。这些**
 | --- | --- | --- | --- |
 | V1 | **Ring** | 含中心、环数、每环个数（默认 8）、倾角（15°）、视距、起始方位、错位角 | 生产 `orbital_targets` |
 | V2 | **Sphere** | 极角列表、每层方位数、视距 | 多视位实验表 |
-| V3 | **Random** | 个数、视距区间、最大倾角、**最小间距**、种子 | `附录L §L.10.2` E2 |
+| V3 | **Random** | 个数、视距区间、最大倾角、**最小间距**、种子 | `附录L §L.11`（旧工具 E2） |
 | V4 | **Manual** | 逐行（名称 / 视距 / α / β，或 7 元 `t_b_ci`） | 复现实机某视位 |
 | S1 | **Arc** | 弧半径、弧半角、站数、站距、视距、每站倾角 | `station_pose` |
 | S2 | **Raster** | nx、ny、跨度、视距、倾角 | 大平板 / 方块 |
@@ -420,7 +420,7 @@ Lipschitz 步长退化到与固定细分相当。这条对将来接 `StlField` �
 ### 7.4 并行（已实测，最优先落地）
 
 解析渲染**没有共享状态**（不碰 Bullet 世界），按行分块并行即得 9~10×，且**结果逐位相同**（§6.1）。
-`附录L §L.10.1(3)` 那条"并行只能在渲染之后"针对的是 **Bullet 渲染**，不适用于此。
+`附录L §L.11` 记录的旧工具"并行只能在渲染之后"针对的是 **Bullet 渲染**，不适用于此。
 
 并行的三个层次，优先级从高到低：
 
@@ -483,6 +483,24 @@ Lipschitz 步长退化到与固定细分相当。这条对将来接 `StlField` �
 其中 **95% 以上在随机场卷积，逐像素发射只占 2~5%**——所以并行逐像素没用，要优化就换 FFT。
 绝对毫秒数跨运行可差 20%，但**比值稳定（2.08/2.12/2.13）**，跨分辨率换算应当用比值。
 
+#### 8.1a 生成参数的保存与批次归档
+
+- `BatchSpec::to_json(intr)` 输出形状（含实际宽高、基准高度、幅值、曲率半径、波长、圆角、轮廓、STL 摘要，以及棋盘标定板的 `checker_cols/checker_rows/checker_square_mm`）、视位、站位、每视位帧数、随机种子、线程数、输出尺寸、场景、噪声档及 `Glare` 模型系数，并新增 `camera` 块：`intrinsics_640` / `intrinsics_output`（渲染相机内参）与 `pose_error`（手眼 `handeye_trans_mm/handeye_rot_deg`、机械臂 `robot_trans_mm/robot_rot_deg`、`seed` 与模型说明）。`schema_version = 1`，`is_simulated = true`。半径和宽高写最终解析值，不写“自动”状态。
+- 参数快照由「保存参数」单独写入，落盘目录按「批次内容」决定：仅深度 → `Data_Warehouse/仿真深度图像/sim_params_<时间>.json`；仅灰度 → `Data_Warehouse/仿真灰度图像/sim_params_<时间>.json`；两者 → 两边各写一份；按时间戳分配名字，遇到同名后缀递增；只在防抖完成且没有生成任务运行时可用。快照是一项独立的参数记录，不属于任何数据批次，也不触发图像落盘，不保存图内打印的深度、覆盖、线程、σ 倍率等预览状态。
+- 点「生成批次」时，由实际 `BatchSpec` 生成参数；与 `meta.json` 一起写入过程目录、校验一致、提交后，两者随正式批次一起改名。`meta.json.sim.params_file = "generation_params.json"` 记录相对路径。独立快照与批次参数不互相覆盖。
+- 参数文件可用于追溯生成器输入，但**不是单文件复算包**：它记录渲染相机内参与位姿误差参数，但不含逐视位名义/真值位姿（在 `meta.json`）、STL 网格或独立高度场。“自动”尺寸按生成时解析值保存，STL 块只留名称、三角形数和压平占比等摘要。`NoiseEngine::new_at` 仅用于自定义分辨率对照，只有 640×400 的 `NoiseEngine::new` 路径覆盖 `Glare`。σ 倍率属于预览，不进入批次参数。
+- 相机位姿误差（`src/sim_lab/camera.rs`）：`T_true(i) = T_nom(i) · E_handeye · E_robot(i)`（相机局部系右乘）。手眼误差各视位相同（固定偏置），机械臂定位误差逐视位独立（按视位序号派生随机流）；平移/旋转幅值固定、方向由种子决定。深度渲染与噪声预览用 `T_true`，覆盖诊断按各视位 `T_true` 物理位姿；批次 `meta.json` 的 `views[].t_b_ci_pose7_mm` 写**名义位姿** `T_nom`（下游反投影按它算，误差由此显形），另写 `views[].true_t_b_ci_pose7_mm` 与 `views[].pose_err_sample` 供复核；`meta.sim.camera_pose_error` 存参数模型。参数全 0 时 `T_true = T_nom`，与无误差路径逐位一致。UI「③ 相机」组可调内参 `fx/fy/cx/cy`（按 1280×800 口径显示，渲染折算到 `Intr640`）、畸变系数 `k1/k2/k3/p1/p2`（Brown–Conrady，默认取 config 标称值）与上述四个误差幅值 + 种子；灰度成像参数在独立分组「⑤ 灰度成像」（位于视位计划与噪声预览之间）。畸变作用于**深度与灰度两条渲染通道**：像素先去畸变反解成理想射线再求交/投影（与生产 `vision::pnp::undistort_pixel` 同公式同迭代），覆盖投影用正向畸变，点云反解用同一去畸变；算法侧（`detect_and_solve`/`pnp::unproject`）仍用 config 标称内参与畸变，把仿真畸变调离 config 即模拟畸变标定残差。系数全 0 时与旧针孔路径逐位一致。
+- 棋盘标定板（`ShapeKind::Checkerboard`）：工件形状新增一种，默认 12×9 格、格距 10 mm（板面 120×90 mm）；UI 可调列数/行数/格边长，外形由「格子数 × 格边长」决定。高度场渲染只呈现平板几何（深度为常数 `g0`），棋盘格黑白图案不改变深度；`checker_is_black(x, y)` 提供板面坐标下的黑白格判定，参数与 `meta.sim.shape_checker_*` 一并归档。
+- 灰度图像通道（`src/sim_lab/gray.rs`）：按相机灰度/彩色口径生成 8-bit 灰度图（默认 1280×800，与 config 内参口径一致），与深度通道共用真值相机位姿与渲染内参。棋盘标定板用解析射线与板面 `z=g0` 求交、2×2 超采样投影成黑白格（黑 25 / 白 245 / 桌面背景 195 DN，黑格相位与现场板一致），板外为桌面背景；其他形状用高度场深度做简化朗伯明暗近似（不含材质与孔洞纹理）。可选 `GrayOpts`：`blur_sigma_px`（高斯 PSF）与 `noise_sigma_dn`（传感器噪声，种子决定、可复现），默认全 0。批次对每个视位的首/中/末帧写 `view_XX/frame_NNN_gray.bmp`（8-bit BMP，与实机 `*_gray.bmp` 命名/尺寸一致；`views[].gray_files` 列出文件名），`meta.color_w/color_h` 与 `meta.intrinsics` 改为灰度口径；`vision::offline::load` 只按分目录布局从兄弟 `仿真灰度图像/<同名批次>/<视位>/frame_NNN_gray.bmp` 读取（**不兼容**深度视位目录内混放灰度的旧布局），`OfflineView::grab` 把灰度读入 `Frame.gray`，可直接交给 `vision::detect::detect_and_solve` 检测/PnP（实测正视 54 点 / RMS≈0.26px，15° 斜视 53 点 / RMS≈0.90px）。UI「③ 相机」组可调畸变（同时作用于深度与灰度）与模糊/噪声，右栏新增「灰度图（相机）」视图并显示检测/PnP 结论。
+- **灰度落盘目录**：UI「生成批次」把灰度图写到 `Data_Warehouse/仿真灰度图像/<同名批次>/`（深度批次仍写 `Data_Warehouse/仿真深度图像/<同名批次>/`，两者批次名/时间戳相同、各自带 `meta.json` 与 `generation_params.json`）。`batch::run(spec, root, gray_root, …)` 传入独立 `gray_root` 时分目录写：深度目录 `views[].gray_files=[]`、`dir_kind="depth"`、`tag=multiview_sim_depth_*`；灰度目录只含 `view_XX/frame_NNN_gray.bmp`、`views[].depth_w/h=0/frames_saved=0/depth_median_mm=null`、`dir_kind="gray"`、`tag=multiview_sim_gray_*`；`gray_root=None` 时退回同目录（旧测试路径）。`BatchResult.gray_dir` 记录灰度批次目录。仅深度批次不创建 `仿真灰度图像` 批次；仅灰度批次不创建 `仿真深度图像` 批次。`vision::offline::load` 不兼容旧同目录灰度布局。
+- 批次内容选择：`BatchSpec.content: BatchContent`（`depth_only` / `gray_only` / `depth_and_gray`，默认 `depth_and_gray`）。UI「⑥ 生成批次」组有「批次内容」下拉，按钮文字随之显示「生成批次（深度图 + 灰度图 / 仅深度图 / 仅灰度图）」，参数文件顶层与 `meta.json` 顶层/`sim` 均记录 `content`。仅深度：只写 `frame_NNN.bin`，`gray_files` 为空、不写灰度 BMP；仅灰度：只写首/中/末帧 `frame_NNN_gray.bmp`，不写 `.bin`/`timestamps.csv`，`views[].depth_w/depth_h=0`、`frames_saved=0`、`depth_median_mm/valid_frac_mean=null`；两者：都写。单视位预览分辨率新增 `1280×800（相机全幅）`，只影响右侧预览，批次深度固定 `848×530`、灰度固定 `1280×800`。
+- 仿真保真度增强（低成本 + 中成本；手眼/机械臂误差仍保持原模型）：
+  - **深度与灰度同栅格**：深度输出默认 1280×800（`BatchSpec.w/h`）；管线为 `640×400 渲染+统计噪声 → 双线性 848×530 请求档 → D2C 近似最近邻重采样到输出（产生 1/2 重复格）→ 边缘混合 edge_mix_px（默认 6px：深度跳变>15mm 的边缘 ±r 带内用局部有效深度均值混合）→ 高光联动失效`；meta 记录 `depth_stream_request_w/h=848/530` 与 `sim.batch_pipeline`。D2C 重采样为最近邻近似，不含出厂标定非线性映射。
+  - **灰度成像链 GrayOpts**：黑电平/白电平/背景 DN、径向暗角、线性光照渐变、棋盘板桌面投影阴影（平行光 +x/+y 偏移近似）、局部高斯高光（`highlight_seed` 同视位固定，按视位变换种子）、可选高斯 PSF/传感器高斯噪声/每帧曝光抖动/JPEG 重编码（模拟 MJPG）。默认值按 `vision_calib/` 实机灰度图统计调整（见附录 L §L.5.3）：`black=45, white=215, bg=150, vignette=0.12, gradient=0.10, shadow=0.35, highlight=20DN/σ=28px, jpeg=90, exposure_jitter=0.03, blur=0.5, noise=2.0`。这些是统计/几何近似参数，不是现场实测值；暗角/PSF/黑白电平等应先用实拍标定后填入。
+  - **高光联动深度失效**：`GrayOpts.link_highlight_depth=true` 且深度/灰度同为 1280×800 时，`highlight_mask >= 0.5` 且高光会使白电平饱和（`white_dn + highlight_dn·mask >= 250`）的像素在深度帧中码值置 0（同一像素栅格）；默认高光 20DN 不触发饱和，因此默认不产生深度失效，调高 `highlight_dn`/白电平即生效。
+  - **逐帧灰度 / 丢帧 / 时间戳抖动**：`gray_every_frame`（默认关：首/中/末帧；开：每个保留帧写 `frame_NNN_gray.bmp`）、`drop_rate`（丢帧率，首帧必留；`frames_saved/frames_dropped` 按实际记录）、`time_jitter_ms`（`timestamps.csv` 相对 30fps 网格加高斯抖动，只列保留帧）。
+- 深度、噪声码值、覆盖独立生成；3D 点云预览使用**当前噪声帧**（与噪声图同一份噪声码值，按批次清洗规则过滤 kind=0 与 200~6000 之外码值后反投影；Clean 档退回干净深度），因此噪声档/σ 倍率/帧序号/Glare 都会反映到三维预览，点云点数与噪声图一致变化；`Glare` 修改噪声档的深度码，不修改真值与其他视图。它模拟局部光斑遮挡与成片失效，不做实际光照、相机曝光或过曝响应建模。批次及参数文件表示仿真来源，`tag` 为 `multiview_sim_depth_*`（深度）或 `multiview_sim_gray_*`（灰度）。
+
 ### 8.1b 振动选项（本轮新增要求）
 
 工件小幅随机振动 → **每帧几何不同 → 只有这时才需要逐帧渲染**。
@@ -506,7 +524,7 @@ Lipschitz 步长退化到与固定细分相当。这条对将来接 `StlField` �
 
 | 传统做法 | 本方案 |
 | --- | --- |
-| 写 `spec.json` | 内联进请求，最终写进 `meta.json.sim.spec`（存档作用保留，文件数不增） |
+| 保存完整生成配置 | 批次根目录另存 `generation_params.json`，`meta.json.sim.params_file` 引用；随批次一起提交（§8.1a） |
 | 写 `progress.jsonl` | 进度只走流，UI 内存里画进度条 |
 | 写 `metrics.md` / `fig/*.png` | 指标与残差图只在界面显示 |
 | 写临时帧再合并 | 不合并：帧文件就是最终文件，直接按最终路径写 |
@@ -558,7 +576,7 @@ IIR 只要 8 次，理论约 **175 倍**。小核场（σ=3.2~14）保持直接�
 4. **过期帧必丢**（含错误帧）。
 5. **形状/视位只有一份实现**：`src/sim/` 是唯一出处，`surface_eval.rs` 原定义删除、不并存。
 6. **`Ring` 与生产同几何**：改倾角/方位公式必须同步 `orbital_targets` 并重跑位姿比对。
-7. **批次 `tag=multiview_sim_*`**，`sim.note` 必填；缺一不得 rename 成正式名。
+7. **批次 `tag=multiview_sim_depth_*`（深度）或 `multiview_sim_gray_*`（灰度）**，`sim.note` 必填；缺一不得 rename 成正式名。
 8. **正式目录名 = 完成**：`.building/` 未过自校验不得 rename。
 9. **不产生报告类文件**：不写 md / fig / progress.jsonl / 独立 spec.json。
 10. **`StlField` 必须报告压平面积占比**，不得静默投影。
@@ -660,8 +678,8 @@ IIR 只要 8 次，理论约 **175 倍**。小核场（σ=3.2~14）保持直接�
 | 文档 | 关系 |
 | --- | --- |
 | `_analysis/R36_analyze_20261228_02/README.md` | **本文 §1.1、§7、§8.3 的数据源**；含可复现命令与机器规格 |
-| `附录L §L.5.6` | `r36eval` 环境说明；P2 零漂移回归的判据 |
-| `附录L §L.10.1(3)` / `§L.10.2` | Bullet 并行约束（本文 §7.4 的边界）/ E1 参数化场景族与 E2 最坏情况 |
+| `附录L §L.11` | `r36eval` 环境说明；P2 零漂移回归的判据 |
+| `附录L §L.11` | Bullet 并行约束（本文 §7.4 的边界）/ E1 参数化场景族与 E2 最坏情况 |
 | `附录N` | 页签体系、数据契约、红线的上位文档 |
 | `Data_Warehouse/README.md` | 批次命名与 `tag` 纪律；本文 §8 是其执行细则 |
 | `HANDOFF §4.3 / §4.4` | 视距下限 225 mm、覆盖判据（90% / 50%），本文 §5.3 的来源 |

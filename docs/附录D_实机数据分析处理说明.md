@@ -577,7 +577,7 @@ w_n = √det(J_norm·J_normᵀ) ∈ [0, 1]        1 = 最灵巧
 
 ### 15.10 实测参考值与规划器现状
 
-`planning_traj.json`（4 段、22.6 s、`scale=0.3`）：
+`traj_planning.json`（4 段、22.6 s、`scale=0.3`）：
 
 | 量 | 实测 |
 |---|---|

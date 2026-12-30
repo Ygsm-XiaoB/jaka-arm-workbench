@@ -188,7 +188,7 @@ fn check_point_obstacle(
     Ok(())
 }
 
-/// 由复杂工序生成 `work_traj.json`。
+/// 由复杂工序生成 `traj_process.json`。
 ///
 /// 失败语义：缺 plane / 缺 points / 缺 steps / 引用不存在的 point / IK 不可达 / 超限位 /
 /// 单段校验不过，一律 `Err`，**不写出半份文件**。
@@ -275,7 +275,7 @@ pub fn run_op(cfg: &crate::config::AppConfig) -> Result<()> {
         .unwrap_or_else(|| {
             let mut s = crate::execution::StateFile::default();
             s.current = cfg.execution.default_joint;
-            println!("[工序] current_state.json 不可用，起点改用 execution.default_joint");
+            println!("[工序] JSON/current_state.json 不可用，起点改用 execution.default_joint");
             s
         });
     let q_start = state.current;
@@ -1464,9 +1464,9 @@ fn arc_poses(
 // 校验与查找
 // ==========================================================================
 
-/// 该 op 允许出现的字段；出现别的（且非 `None`）直接报错，避免静默忽略。
-fn validate_step_fields(step: &StepRecord) -> Result<()> {
-    let allowed: &[&str] = match step.op.as_str() {
+/// 该 op 允许出现的字段白名单；`validate_step_fields` 与可视化前端的工序编辑共用这一份。
+pub(crate) fn allowed_fields(op: &str) -> Result<&'static [&'static str]> {
+    Ok(match op {
         "approach" => &[
             "op", "point", "depth_mm", "feed_dir", "approach_mm", "approach_dir",
             "feed_v_mm_s", "lift_mm", "dwell_above_s", "dwell_feed_s", "orient", "axis",
@@ -1495,7 +1495,12 @@ fn validate_step_fields(step: &StepRecord) -> Result<()> {
         ],
         "home" => &["op", "pose_id"],
         other => bail!("未知 op：`{other}`（可用：approach / sweep / retract / arc / helix / raster / contour / home）"),
-    };
+    })
+}
+
+/// 该 op 允许出现的字段；出现别的（且非 `None`）直接报错，避免静默忽略。
+pub(crate) fn validate_step_fields(step: &StepRecord) -> Result<()> {
+    let allowed = allowed_fields(&step.op)?;
     if let Some(bad) = step
         .present_fields()
         .into_iter()

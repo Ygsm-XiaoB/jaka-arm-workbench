@@ -11,8 +11,8 @@ pub fn run() -> anyhow::Result<u8> {
     let cfg = config();
     let dir = cfg.paths.realtime_record_dir.clone();
     let name = ask_file("请输入要分析的记录 / 轨迹文件名（回车 = 目录下最新）", "");
-    // 支持 record_* / planning_traj / vision_traj / work_traj 四类
-    let prefixes = ["record_", "planning_", "vision_", "work_"];
+    // 支持 record_* / traj_planning / traj_vision / traj_process 四类
+    let prefixes = ["record_", "traj_planning", "traj_vision", "traj_process"];
     let file_path = resolve_input(
         if name.trim().is_empty() { None } else { Some(name.as_str()) },
         &dir,

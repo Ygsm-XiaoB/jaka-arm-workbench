@@ -40,7 +40,7 @@ fn run_main() -> anyhow::Result<u8> {
         my_arm_app::app::run_planning_only()?;
         return Ok(0);
     }
-    // 内部参数：`--internal-op` 跳过一级菜单直达「工序 op 生成」（`work_traj.json`）。
+    // 内部参数：`--internal-op` 跳过一级菜单直达「工序 op 生成」（`traj_process.json`）。
     // 给脚本/回归用；不读任何 stdin。
     if std::env::args().any(|a| a == "--internal-op") {
         let cfg = my_arm_app::config::config();

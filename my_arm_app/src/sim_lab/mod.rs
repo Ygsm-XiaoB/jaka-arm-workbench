@@ -16,7 +16,9 @@
 //!
 //! | 文件 | 内容 |
 //! | --- | --- |
-//! | [`field`] | 形状场（8 种）+ 渲染主路径（A1 + 相干 + 并行）。**几何唯一实现** |
+//! | [`field`] | 形状场（10 种，含 STL 与棋盘标定板）+ 渲染主路径（A1 + 相干 + 并行）。**几何唯一实现** |
+//! | [`camera`] | 相机位姿误差：手眼固定偏置 + 机械臂逐视位独立误差，输出真值位姿与误差采样 |
+//! | [`gray`] | 灰度图像渲染通道（替代相机原始图）：棋盘板按位姿/内参投成 8-bit 灰度，可选 PSF/噪声，输出 BMP 供检测/PnP |
 //! | [`noise`] | 深度噪声引擎（`NoiseMode` / `NoiseModel` / `NoiseEngine`）+ M1 上采样 |
 //! | [`rng`] | 随机源（`Rnd`）。`noise` 用它，`examples` 也 re-export 它 |
 //!
@@ -29,8 +31,10 @@
 //!    [`noise::NoiseEngine::new_at`] 只用于做 A/B 实验。
 
 pub mod batch;
+pub mod camera;
 pub mod coverage;
 pub mod field;
+pub mod gray;
 pub mod noise;
 pub mod rng;
 pub mod stl;
@@ -41,8 +45,10 @@ pub use field::{
     RenderStat, RenderView, ShapeKind, ShapeSpec, LH, LW, TABLE_Z_MM,
 };
 pub use noise::{bilinear_upsample, colored_field_wh, frame_m1, NoiseEngine, NoiseMode, NoiseModel};
+pub use gray::{save_gray_bmp, render_gray, GrayImage, GrayOpts, GRAY_H, GRAY_W};
 pub use coverage::{diagnose, CoverageCfg, CoverageReport, ViewCoverage};
-pub use batch::{result_line, BatchResult, BatchSpec, Progress};
+pub use batch::{result_line, BatchContent, BatchResult, BatchSpec, Progress};
+pub use camera::{true_pose, PoseErrSample, PoseErrSpec};
 pub use rng::Rnd;
 pub use view_gen::{
     Plan, PlannedView, RingCompare, StationLayout, ViewPattern, ViewSpec, RING_COUNT, RING_TILT_DEG,

@@ -359,8 +359,31 @@ mod tests {
     }
 
     #[test]
-    fn 双层板被压平并计入占比() {
-        // 上下两层同 xy 的平板 → 高度场只能留上面那层
+    fn 上半部分叠加第二层时计入压平占比() {
+        // 三层同 xy 堆叠：顶 z=3、中 z=-2、底 z=-10。z 范围 [-10, 3] 的中点是 -3.5，
+        // 第二层 -2 落在上半部分且与顶层相差 5mm > 1mm → 现行判据判为压平。
+        let mut t = plate();
+        for dz in [-5.0, -13.0] {
+            t.extend(plate().into_iter().map(|mut tri| {
+                for p in &mut tri.v {
+                    p[2] += dz;
+                }
+                tri
+            }));
+        }
+        let f = StlField::from_tris("stack3".into(), &t, 64);
+        // 顶部留下的是 z=3
+        assert!((f.sample(5.0, 5.0) - 3.0).abs() < 1e-9);
+        // z 的原始范围是 -10~3
+        assert!((f.z_min + 10.0).abs() < 1e-9);
+        // 且大部分格子被判为压平
+        assert!(f.flatten_frac > 0.5, "flatten_frac={}", f.flatten_frac);
+    }
+
+    /// 封闭实体只有顶 + 底两层时，底面位于 z 范围的下半部分，是结构而不是
+    /// “悬垂被压平”：现行判据不计入 flatten_frac（过去把底面算进去会把长方体判 100% 压平）。
+    #[test]
+    fn 封闭实体的底面不计入压平() {
         let mut t = plate();
         let lower: Vec<Tri> = plate()
             .into_iter()
@@ -372,13 +395,16 @@ mod tests {
             })
             .collect();
         t.extend(lower);
-        let f = StlField::from_tris("stack".into(), &t, 64);
-        // 顶部留下的是 z=3
+        let f = StlField::from_tris("solid_slab".into(), &t, 64);
+        // 顶部留下的是 z=3，z 的原始范围是 -2~3
         assert!((f.sample(5.0, 5.0) - 3.0).abs() < 1e-9);
-        // 但 z 的原始范围是 -2~3
         assert!((f.z_min + 2.0).abs() < 1e-9);
-        // 且大部分格子被判为压平
-        assert!(f.flatten_frac > 0.5, "flatten_frac={}", f.flatten_frac);
+        // 第二层（-2）在 [-2, 3] 的下半部分 → 不计压平
+        assert!(
+            f.flatten_frac < 1e-9,
+            "封闭体底面不应计为压平：flatten_frac={}",
+            f.flatten_frac
+        );
     }
 
     #[test]

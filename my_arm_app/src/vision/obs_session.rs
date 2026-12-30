@@ -1100,7 +1100,7 @@ fn write_back(
     Ok(())
 }
 
-/// 分批识别的出口：问"继续下一批"（回车 = 继续）与"立刻生成 work_traj.json"。
+/// 分批识别的出口：问"继续下一批"（回车 = 继续）与"立刻生成 traj_process.json"。
 fn continue_or_finish(
     cfg: &AppConfig,
     robot: Option<&std::sync::Arc<std::sync::Mutex<libjaka::JakaA5>>>,
@@ -1126,7 +1126,7 @@ fn continue_or_finish(
 
     // 全部拍完才问生成——否则每拍一批就被追问一次，中途点错就按半张点表出了轨迹。
     if crate::public::prompt::confirm(
-        "是否立刻按这些工作点生成 work_traj.json？",
+        "是否立刻按这些工作点生成 traj_process.json？",
         false,
         crate::public::prompt::Eof::Fallback,
     )
@@ -1135,7 +1135,7 @@ fn continue_or_finish(
         if file.steps.is_empty() {
             println!(
                 "[识别] 工序文件里还没有 steps[]：点位已就绪，但每条工艺（approach / sweep …）\
-                 要按附录 I §2.2 填写，填好后走 4.3 生成 work_traj.json（本次跳过生成）"
+                 要按附录 I §2.2 填写，填好后走 4.3 生成 traj_process.json（本次跳过生成）"
             );
         } else {
             // 工序生成是**流程**，留在 `planning`（`kernel` 只放数据结构）。

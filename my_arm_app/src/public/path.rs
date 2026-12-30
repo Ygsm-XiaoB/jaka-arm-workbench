@@ -114,6 +114,18 @@ pub fn latest_data_dir() -> Option<PathBuf> {
             if !meta.is_file() {
                 continue;
             }
+            // 跳过只含灰度图的仿真批次（latest_data_dir 是深度/识别等离线入口的默认输入）。
+            if let Ok(txt) = std::fs::read_to_string(&meta) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    let is_gray_dir = v.get("dir_kind").and_then(|x| x.as_str()) == Some("gray")
+                        || v.get("tag")
+                            .and_then(|x| x.as_str())
+                            .is_some_and(|t| t.starts_with("multiview_sim_gray_"));
+                    if is_gray_dir {
+                        continue;
+                    }
+                }
+            }
             let t = std::fs::metadata(&meta)
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::UNIX_EPOCH);

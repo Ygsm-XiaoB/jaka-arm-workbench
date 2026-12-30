@@ -1,9 +1,9 @@
 //! `4 轨迹制作`：4.1 手工规划 / 4.2 视觉录制与跟随 / 4.3 工序文件。
 //!
 //! 子项产物：
-//! - 4.1 → `planning_traj.json`
-//! - 4.2 → `vision_traj.json`（录制；"跟随"不落轨迹文件）
-//! - 4.3 → `work_traj.json`（按工序文件 `process_targets.json` 生成）
+//! - 4.1 → `traj_planning.json`
+//! - 4.2 → `traj_vision.json`（录制；"跟随"不落轨迹文件）
+//! - 4.3 → `traj_process.json`（按工序文件 `process_targets.json` 生成）
 
 use crate::config::config;
 use crate::vision::camera;
@@ -15,7 +15,7 @@ pub fn menu() -> anyhow::Result<()> {
     Menu::new("轨迹制作")
         .item("1", "手工规划（模式/方程/段循环/校验/拼接）")
         .item("2", "视觉录制（只测不控 → 后处理 → 关节平滑）")
-        .item("3", "工序文件（process_targets.json schema 4 → work_traj.json）")
+        .item("3", "工序文件（JSON/process_targets.json schema 4 → JSON/traj_process.json）")
         .item("4", "工序摘要（点位 / 工序 / 圆孔数量，不改文件）")
         .hint(back_hint())
         .run(|key, _args| match key {
@@ -53,7 +53,7 @@ pub fn manual_plan() -> anyhow::Result<()> {
 /// 4.2 视觉：录制 / 实时跟随。
 ///
 /// 一级菜单没有单独的"跟随"项，两者都收在 4.2 的子选择里：
-/// - `1 录制`（默认）：只测不控 → `vision_traj.json`；
+/// - `1 录制`（默认）：只测不控 → `traj_vision.json`；
 /// - `2 跟随`：不落轨迹文件，方案 2（笛卡尔过渡）/ 3（servo_j）现问。
 ///
 /// 进入前要求已完成标定（`vision::ensure_calibrated`）。
@@ -62,7 +62,7 @@ fn vision_record() -> anyhow::Result<()> {
     let robot = session::robot()?;
     crate::vision::ensure_calibrated(&cfg)?;
     println!();
-    println!("视觉：1 录制轨迹（只测不控 → vision_traj.json） / 2 实时跟随（不落轨迹文件）");
+    println!("视觉：1 录制轨迹（只测不控 → traj_vision.json） / 2 实时跟随（不落轨迹文件）");
     let pick = prompt::line_required("请选择（回车 = 1）: ")?;
     camera::ensure_preview_source(&cfg);
     let result = if pick.trim() == "2" {

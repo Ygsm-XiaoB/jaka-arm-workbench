@@ -272,9 +272,14 @@ impl Backend {
 
     /// 向后端 stdin 写一行。返回是否写成功。
     pub fn send(&mut self, line: &str) -> bool {
-        // 发出这一行后，之前那组选项/菜单就不再是"当前在等的东西"
+        // 发出这一行后，之前那组选项/菜单就不再是"当前在等的东西"。
+        // 菜单块也必须作废：否则下一帧仍拿旧菜单判断 `Wait::MainMenu` / 「退回一级菜单」
+        // （从一级菜单发出 4 后，后端的新菜单还没打印时会被误判成"已退回一级菜单"而中止），
+        // 顶栏也会继续挂着上一级的按钮直到新菜单打出第一项。新菜单块打出时会重新填入。
         self.choices.clear();
         self.pending_choices.clear();
+        self.menu = None;
+        self.pending_menu = None;
         let Some(s) = self.stdin.as_mut() else {
             self.last_error = Some("后端未启动".to_string());
             return false;
@@ -865,5 +870,17 @@ mod tests {
         b.push_line("  3 | 基准面：无数据时兜底".to_string());
         let m = b.menu.as_ref().expect("menu");
         assert_eq!(m.items.len(), 3, "hint 行丢了菜单项：{:?}", m.items);
+    }
+
+    /// 发一行后旧菜单块作废：流程不会拿旧菜单误判，顶栏也不会继续挂上一级按钮。
+    #[test]
+    fn send_invalidates_previous_menu() {
+        let mut b = Backend::new();
+        b.push_line("=========== 轨迹制作 ===========".to_string());
+        b.push_line("  3 | 工序文件".to_string());
+        assert_eq!(b.menu.as_ref().map(|m| m.title.as_str()), Some("轨迹制作"));
+        assert!(!b.send("3"), "没有后端 stdin 时发送失败");
+        assert!(b.menu.is_none(), "发送后旧菜单块必须失效");
+        assert!(b.pending_menu.is_none());
     }
 }

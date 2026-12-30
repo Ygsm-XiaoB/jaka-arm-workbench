@@ -6,13 +6,15 @@
 //!
 //! 设计要点：
 //! - 外壳是**独立进程**，生产崩溃/前端崩溃互不影响（附录 N §12 红线 4）；
-//! - 前端只读文件与管道，不写业务文件、不连控制器（红线 5、9）；
+//! - 前端只读文件与管道、不连控制器；业务文件里只有「规划」页签的工序文件编辑面板
+//!   会在校验通过后原子写回用户选定的工序文件（`process_targets.json`），其余仍只读；
 //! - 预览保持单连接、与浏览器互斥（附录 N §5.4）。
 
 pub mod analysis_view;
 pub mod config_hints;
 pub mod config_view;
 pub mod ops;
+pub mod plan_edit;
 pub mod plan_view;
 pub mod scene3d;
 pub mod sim_lab_view;
@@ -262,14 +264,14 @@ impl ArmView {
                     ui.weak("后端未运行");
                 }
 
-                // 输入框**常驻**：后端没在提问时也要能直接输 `r 1` / `6 work_traj.json`。
+                // 输入框**常驻**：后端没在提问时也要能直接输 `r 1` / `6 JSON/traj_process.json`。
                 // 位置紧跟提示（左对齐）。
                 let entered = ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && !self.cmd_input.trim().is_empty();
                 ui.add_sized(
                     [220.0, 20.0],
                     egui::TextEdit::singleline(&mut self.cmd_input)
-                        .hint_text("r 1 / 6 work_traj.json / 数字 / 路径"),
+                        .hint_text("r 1 / 6 JSON/traj_process.json / 数字 / 路径"),
                 );
                 if (ui.button("发送 ⏎").clicked() || entered)
                     && !self.cmd_input.trim().is_empty()
@@ -736,7 +738,7 @@ mod tests {
         assert!(prompt_hints("是否继续 (y/n): ").yes_no);
         assert!(prompt_hints("确认执行？").yes_no);
         assert!(prompt_hints("输入轨迹文件路径: ").file);
-        assert!(prompt_hints("work_traj.json").file);
+        assert!(prompt_hints("traj_process.json").file);
         assert!(!prompt_hints("请选择方案 (1-5): ").yes_no);
     }
 

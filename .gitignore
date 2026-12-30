@@ -57,3 +57,21 @@ my_arm_app/train/data/
 # 不再推送：视觉伺服误差分析的 idea 草稿（R32-68 按要求从仓库移除，这里再加一道防误恢复）
 docs/视觉伺服中误差分析idea.md
 my_arm_app/_ab_out/
+
+# 现场数据与运行产物：JSON/ 目录（R39-08 起）。只跟踪 screw_table.json / spec_traj.json 两个表/模板，
+# config.json、状态、工序/轨迹、标定与采集目录等运行期数据永不入库（附件 3 §4.1）
+my_arm_app/JSON/config.json
+my_arm_app/JSON/current_state.json
+my_arm_app/JSON/process_targets*.json
+my_arm_app/JSON/traj_process.json
+my_arm_app/JSON/traj_planning.json
+my_arm_app/JSON/traj_vision.json
+my_arm_app/JSON/tool_calibration.json
+my_arm_app/JSON/vision_calib/
+my_arm_app/JSON/realtime_record/
+my_arm_app/JSON/logs/
+my_arm_app/JSON/Log/
+
+# 仿真实验 xview 示例的独立构建目录（CARGO_TARGET_DIR）与构建日志
+my_arm_app/target_xview/
+my_arm_app/target_xview_build.log

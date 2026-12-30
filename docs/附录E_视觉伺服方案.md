@@ -446,7 +446,7 @@ d_brake = v² / (2 · a_max)
 
 ### 6.2 轨迹文件（与生成端 schema 3 **同构**）
 
-录制产物**单独落盘**：默认写 `paths.vision_traj_json`（即 `vision_traj.json`），跑完会问"保存到（回车=默认路径）"，**空回车用默认值、另填路径即改道**；无论如何都与实机记录分开，不混淆。
+录制产物**单独落盘**：默认写 `paths.vision_traj_json`（即 `traj_vision.json`），跑完会问"保存到（回车=默认路径）"，**空回车用默认值、另填路径即改道**；无论如何都与实机记录分开，不混淆。
 且结构必须与生成端 schema 3 完全一致，保证执行端与分析端都能直接吃。
 
 ```json
@@ -596,8 +596,8 @@ d_brake = v² / (2 · a_max)
 #### 6.5.1 命令与方案选择
 
 ```
-4 vision_traj.json 5     # 方案 3：8ms 伺服流（吃 points）
-4 vision_traj.json 4     # 方案 2：笛卡尔过渡（吃 keys，keys 非空即可用）
+4 traj_vision.json 5     # 方案 3：8ms 伺服流（吃 points）
+4 traj_vision.json 4     # 方案 2：笛卡尔过渡（吃 keys，keys 非空即可用）
 ```
 
 - 菜单语法：`4 | run [file] [1~5|auto]`（`src/app/run.rs:44`）。
@@ -788,7 +788,7 @@ analyze_record.exe <record_xxx.json> <save_dir>
 3. `--offline` 下依赖是否可加（P0 探路结论）。
 4. `config.vision.default_rel_pose` 的初始值来源：是否由 `poses["1"]` 首次记录时自动写入。
 5. 实时跟随的"慢速"上限定多少（建议先用 20mm/s 验收，再逐步放宽）。
-6. 录制轨迹的存放位置：默认落 `paths.vision_traj_json`（`vision_traj.json`），询问里可改路径。
+6. 录制轨迹的存放位置：默认落 `paths.vision_traj_json`（`traj_vision.json`），询问里可改路径。
 
 ---
 

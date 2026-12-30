@@ -295,7 +295,7 @@ impl SimView {
             ui.add(
                 egui::TextEdit::singleline(&mut self.traj)
                     .desired_width(230.0)
-                    .hint_text("planning_traj.json"),
+                    .hint_text("JSON/traj_planning.json"),
             );
             if crate::ui::pick_button(ui, "选择文件").clicked() {
                 if let Some(p) = pick_json(&self.cwd, &self.traj) {
@@ -837,12 +837,12 @@ mod tests {
     fn sim_process_answers_commands() {
         let cwd = std::env::current_dir().unwrap();
         let exe = find_exe(&cwd);
-        if !exe.exists() || !cwd.join("planning_traj.json").exists() {
-            println!("缺 sim_preview.exe 或 planning_traj.json，跳过");
+        if !exe.exists() || !cwd.join("JSON/traj_planning.json").exists() {
+            println!("缺 sim_preview.exe 或 traj_planning.json，跳过");
             return;
         }
         let mut child = Command::new(&exe)
-            .args(["--traj", "planning_traj.json", "--pause"])
+            .args(["--traj", "JSON/traj_planning.json", "--pause"])
             .current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -923,12 +923,12 @@ mod tests {
     fn bullet_window_can_be_found_by_pid() {
         let cwd = std::env::current_dir().unwrap();
         let exe = find_exe(&cwd);
-        if !exe.exists() || !cwd.join("planning_traj.json").exists() {
+        if !exe.exists() || !cwd.join("JSON/traj_planning.json").exists() {
             println!("缺 exe 或轨迹文件，跳过");
             return;
         }
         let mut child = std::process::Command::new(&exe)
-            .args(["--traj", "planning_traj.json", "--pause"])
+            .args(["--traj", "JSON/traj_planning.json", "--pause"])
             .current_dir(&cwd)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -955,12 +955,12 @@ mod tests {
     fn drop_kills_sim_child() {
         let cwd = std::env::current_dir().unwrap();
         let exe = find_exe(&cwd);
-        if !exe.exists() || !cwd.join("planning_traj.json").exists() {
+        if !exe.exists() || !cwd.join("JSON/traj_planning.json").exists() {
             println!("缺 exe 或轨迹文件，跳过");
             return;
         }
         let mut v = SimView::new(cwd.clone());
-        v.traj = "planning_traj.json".to_string();
+        v.traj = "JSON/traj_planning.json".to_string();
         v.embed = false; // 不嵌入，避免依赖测试进程的窗口
         v.start();
         let pid = v.child.as_ref().map(|c| c.id()).expect("没启动");

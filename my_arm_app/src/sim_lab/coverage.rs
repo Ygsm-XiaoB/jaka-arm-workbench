@@ -189,14 +189,14 @@ pub fn surface_points(spec: &ShapeSpec, grid_n: usize) -> Vec<(f64, f64)> {
 /// 不是 `−q.z`。取错符号的后果不是偏移一点，而是**所有点都判成在相机背后**，
 /// 覆盖率直接报 0%——这条`viewcheck` 的判据二抓到了。
 fn project(pose: &Pose, intr: &Intr640, w: usize, h: usize, p: &na::Vector3<f64>) -> Option<(f64, f64, f64)> {
-    let (fx, fy, cx, cy) = intr.at(w, h);
     // 相机系：q = R^T (p − c)；γ = q.z 是朝前深度
     let q = pose.r.transpose() * (p - pose.c);
     let g = q.z;
     if g <= 1e-6 {
         return None;
     }
-    Some((fx * q.x / g + cx, fy * q.y / g + cy, g))
+    let (u, v) = intr.project_px(q.x / g, q.y / g, w, h);
+    Some((u, v, g))
 }
 
 fn pct(sorted: &[f64], q: f64) -> f64 {

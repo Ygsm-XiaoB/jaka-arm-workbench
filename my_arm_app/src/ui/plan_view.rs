@@ -6,8 +6,8 @@
 //! | --- | --- |
 //! | 手工规划 · 导入文件 | `4 → 1 → 2`（读 `spec_traj.json`，后端自己起子进程跑完） |
 //! | 手工规划 · 手动输入 | 页签内填参数 → 前端起 `--internal-planning` 批处理子进程 |
-//! | 视觉录制 | `4 → 2 → 1`（只测不控 → `vision_traj.json`） |
-//! | 工序文件 | `4 → 3`（`process_targets.json` → `work_traj.json`） |
+//! | 视觉录制 | `4 → 2 → 1`（只测不控 → `traj_vision.json`） |
+//! | 工序文件 | `4 → 3`（`process_targets.json` → `traj_process.json`） |
 //!
 //! 前三条是"把命令行流程自动填进终端"：[`Flow`] 按后端打印的菜单标题与未换行提示
 //! **逐行推进**，不做盲目连发。原因是后端任何一步失败都会退回上一级菜单，
@@ -26,7 +26,7 @@
 //! # 一次生成 = 把"当前所有要生成的段"重放一遍
 //!
 //! 逐段点击生成的语义是"生成到第 i 段为止"，所以每次点击都会从头重放前 i 段。
-//! 这与手工规划"段循环 + 定稿一次写文件"的口径一致（`planning_traj.json` 只有一份）。
+//! 这与手工规划"段循环 + 定稿一次写文件"的口径一致（`traj_planning.json` 只有一份）。
 //! 删除某一段后同样重放剩余段，于是"删掉中间一段"自然变成"前后两段接起来"。
 //!
 //! # 右侧 3D 是自绘的
@@ -34,6 +34,13 @@
 //! 不启 Bullet 子进程（那是「仿真」页签的口径：整份场景、外部进程、刷新靠重启）：
 //! 规划页签只看轨迹，用 `scene3d` 的正交投影画布直接画，轨迹文件变了立刻重画。
 //! 可叠加当前工作面（`process_targets.json` 的 `surface`）与工作点（`points`）。
+//!
+//! # 工序文件编辑
+//!
+//! 左侧「修改工序」打开 [`ProcEditor`]（`ui/plan_edit.rs`）：选择工序文件后逐点修改工序与参数，
+//! 工作点位可手动上移/下移，或指定初始工作点后自动排序（最近邻 + 可选 2-opt）；排序结果写入
+//! `steps[]`，校验通过后由面板原子写回工序文件。面板打开并加载了文件时，右侧 3D 预览读的就是
+//! 正在编辑的那份工序文件；收起后恢复默认工序文件。
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -47,6 +54,7 @@ use serde_json::Value;
 
 use crate::planning::spec_import;
 use crate::ui::ops::Backend;
+use crate::ui::plan_edit::ProcEditor;
 use crate::ui::scene3d::{Marker, MeshGrid, Polyline, View3d};
 
 /// 规划子进程的超时（本机 5 段 44 行输入不到 3 s；与 `spec_import::IMPORT_TIMEOUT` 同量级）。
@@ -124,7 +132,7 @@ struct Seg {
     // ---- 段间关系 ----
     next: NextKind,
     wait_s: f64,
-    /// 本段是否已生成进 `planning_traj.json`。
+    /// 本段是否已生成进 `traj_planning.json`。
     generated: bool,
 }
 
@@ -386,11 +394,11 @@ impl Entry {
     fn hint(self) -> &'static str {
         match self {
             Entry::Import => {
-                "终端流程 4 → 1 → 2：读默认输出目录下的 spec_traj.json，按规格自动跑完整规划"
+                "终端流程 4 → 1 → 2：读 JSON 输出目录下的 spec_traj.json，按规格自动跑完整规划"
             }
             Entry::Manual => "在左侧填每段的模式 / 方程 / 参数，不经过终端逐项问询",
-            Entry::Record => "终端流程 4 → 2 → 1：只测不控录制一遍，产出 vision_traj.json（需要已标定）",
-            Entry::Work => "终端流程 4 → 3：读 process_targets.json（schema 4）产出 work_traj.json",
+            Entry::Record => "终端流程 4 → 2 → 1：只测不控录制一遍，产出 traj_vision.json（需要已标定）",
+            Entry::Work => "终端流程 4 → 3：读 JSON/process_targets.json（schema 4）产出 JSON/traj_process.json",
         }
     }
 }
@@ -410,6 +418,22 @@ struct Job {
 // ==========================================================================
 // 页签本体
 // ==========================================================================
+
+/// 轨迹视图当前显示的轨迹来源：三类默认轨迹（跟 `config.json` 的 `paths.*` 走）或用户另选的其他轨迹文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrajSource {
+    Planning,
+    Process,
+    Vision,
+    Custom(PathBuf),
+}
+
+/// 路径的文件名部分（用于下拉框/状态行显示）；没有文件名时退回完整路径。
+fn file_label(p: &Path) -> String {
+    p.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
+}
 
 pub struct PlanView {
     cwd: PathBuf,
@@ -444,8 +468,12 @@ pub struct PlanView {
     data_key: SceneKey,
     /// 是否已经建过一次（区分"数据本来就这么空"与"还没建"）。
     built: bool,
+    /// 轨迹视图显示的轨迹来源（右侧下拉框选择）。
+    traj_source: TrajSource,
     status: Option<(String, bool)>,
     show_form: bool,
+    /// 工序文件编辑面板（修改点位工序/参数、点位排序）。
+    editor: ProcEditor,
 }
 
 /// 一次画面里的全部图元与定标（重建时整体替换）。
@@ -457,7 +485,7 @@ struct SceneData {
     /// 定标中心与半径（基座系 mm）。
     center: [f32; 3],
     radius: f32,
-    /// 状态行：多少段、面与点各加载了多少。
+    /// 状态行：轨迹段数/点数与面、工作点的加载数量（不含域外点提示）。
     note: String,
 }
 
@@ -479,6 +507,7 @@ impl PlanView {
             segs: vec![Seg::new()],
         };
         let paths = traj_paths(&cwd);
+        let editor = ProcEditor::new(cwd.clone());
         // 正运动学的求解器是进程级静态，首次构造要几百毫秒（加载机器人模型）。
         // 先在后头线程预热一次，免得第一次点开「规划」页签时整界面卡一下。
         std::thread::spawn(|| {
@@ -505,8 +534,10 @@ impl PlanView {
             show_points: false,
             data_key: SceneKey::default(),
             built: false,
+            traj_source: TrajSource::Planning,
             status: None,
             show_form: false,
+            editor,
         }
     }
 
@@ -543,6 +574,10 @@ impl PlanView {
             .show_inside(ui, |ui| {
                 self.left_panel(ui, ops);
             });
+        // 工序编辑面板打开/收起/换文件/保存后，右侧 3D 预览跟着换数据源
+        if self.editor.take_scene_changed() {
+            self.rebuild_scene(true);
+        }
         egui::CentralPanel::default().show_inside(ui, |ui| {
             self.right_panel(ui, log_path);
         });
@@ -589,6 +624,27 @@ impl PlanView {
             if let Some(entry) = picked {
                 self.enter(entry, ops);
             }
+            ui.add_space(4.0);
+            let editing = self.editor.is_open();
+            let label = if editing { "收起工序编辑面板" } else { "修改工序" };
+            if ui
+                .add_sized([260.0, 26.0], egui::Button::new(label))
+                .on_hover_text(
+                    "选择工序文件，修改各点位的工序与参数；工作点位可手动上移/下移，或指定初始工作点后自动排序",
+                )
+                .clicked()
+            {
+                if editing {
+                    self.editor.close();
+                } else {
+                    let targets = self.paths.targets.clone();
+                    self.editor.open(&targets);
+                    self.status = Some((
+                        "工序文件编辑：改完点「保存到工序文件」，再走「工序文件」入口重新生成轨迹".into(),
+                        false,
+                    ));
+                }
+            }
         }
 
         if let Some((text, is_err)) = &self.status {
@@ -600,21 +656,30 @@ impl PlanView {
             ui.colored_label(color, text);
         }
 
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.strong("手动输入");
-            ui.checkbox(&mut self.show_form, "展开参数表");
-            if !self.show_form {
-                ui.weak("（点「手工规划 · 手动输入」展开）");
-            }
-        });
-        if self.show_form {
+        if self.editor.is_open() {
             egui::ScrollArea::vertical()
-                .id_salt("plan_form")
+                .id_salt("plan_proc_editor")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.form_ui(ui);
+                    self.editor.ui(ui);
                 });
+        } else {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("手动输入");
+                ui.checkbox(&mut self.show_form, "展开参数表");
+                if !self.show_form {
+                    ui.weak("（点「手工规划 · 手动输入」展开）");
+                }
+            });
+            if self.show_form {
+                egui::ScrollArea::vertical()
+                    .id_salt("plan_form")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.form_ui(ui);
+                    });
+            }
         }
     }
 
@@ -924,9 +989,48 @@ impl PlanView {
     fn right_panel(&mut self, ui: &mut egui::Ui, _log_path: &Path) {
         let mut refresh = false;
         let mut toggled = false;
+        let mut pick_other_traj = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong("轨迹视图");
-            if ui.button("刷新").on_hover_text("重读轨迹 / 工作面 / 工作点").clicked() {
+            // 轨迹来源：三类默认轨迹（JSON/ 下的 traj_planning / traj_process / traj_vision）+ 其他轨迹文件
+            egui::ComboBox::from_id_salt("plan_traj_source")
+                .selected_text(self.traj_label())
+                .width(230.0)
+                .show_ui(ui, |ui| {
+                    let opts = [
+                        (
+                            TrajSource::Planning,
+                            format!("规划轨迹 · {}", file_label(&self.paths.planning)),
+                        ),
+                        (
+                            TrajSource::Process,
+                            format!("工序轨迹 · {}", file_label(&self.paths.work)),
+                        ),
+                        (
+                            TrajSource::Vision,
+                            format!("视觉录制轨迹 · {}", file_label(&self.paths.vision)),
+                        ),
+                    ];
+                    for (src, text) in opts {
+                        if ui.selectable_label(self.traj_source == src, text).clicked() {
+                            self.traj_source = src;
+                            self.show_traj = true;
+                            refresh = true;
+                        }
+                    }
+                    if let TrajSource::Custom(p) = &self.traj_source {
+                        let _ = ui.selectable_label(true, format!("其他轨迹 · {}", file_label(p)));
+                    }
+                    ui.separator();
+                    if ui.button("选择其他轨迹文件…").clicked() {
+                        pick_other_traj = true;
+                    }
+                });
+            if ui
+                .button("刷新")
+                .on_hover_text("重读当前轨迹文件 / 工作面 / 工作点")
+                .clicked()
+            {
                 refresh = true;
             }
             ui.separator();
@@ -949,6 +1053,23 @@ impl PlanView {
         });
         if self.job.is_some() {
             ui.colored_label(egui::Color32::from_rgb(230, 170, 60), "正在生成轨迹…");
+        }
+        if pick_other_traj {
+            let cur = self.traj_path();
+            let start = cur
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.cwd.clone());
+            let dlg = rfd::FileDialog::new()
+                .add_filter("轨迹文件（json）", &["json"])
+                .set_directory(start);
+            if let Some(p) = dlg.pick_file() {
+                self.status = Some((format!("轨迹来源：{}", p.display()), false));
+                self.traj_source = TrajSource::Custom(p);
+                self.show_traj = true;
+                refresh = true;
+            }
         }
         if refresh || toggled {
             self.rebuild_scene(true);
@@ -1130,15 +1251,26 @@ impl PlanView {
         // 顺手刷新路径缓存：用户可能在「参数配置」页签里改了 paths.*
         self.paths = traj_paths(&self.cwd);
         let paths = self.paths.clone();
-        let mut hit: Option<PathBuf> = None;
-        for p in [&paths.planning, &paths.vision, &paths.work, &paths.targets] {
+        let cur_traj = self.traj_path();
+        // 监视 config 里的四个路径 + 自定义轨迹文件（与固定路径不同才追加）
+        let mut watch: Vec<PathBuf> = vec![
+            paths.planning.clone(),
+            paths.vision.clone(),
+            paths.work.clone(),
+            paths.targets.clone(),
+        ];
+        if !watch.iter().any(|p| p == &cur_traj) {
+            watch.push(cur_traj.clone());
+        }
+        let mut changed: Vec<PathBuf> = Vec::new();
+        for p in &watch {
             let m = std::fs::metadata(p).and_then(|x| x.modified()).ok();
             match self.seen.iter_mut().find(|(q, _)| q == p) {
                 Some((_, slot)) => {
                     if *slot != m {
                         *slot = m;
-                        if m.is_some() && hit.is_none() {
-                            hit = Some(p.clone());
+                        if m.is_some() {
+                            changed.push(p.clone());
                         }
                     }
                 }
@@ -1147,11 +1279,12 @@ impl PlanView {
                 }
             }
         }
-        if let Some(p) = hit {
+        for p in &changed {
             self.push_log(format!("[规划] 产物已更新：{}", p.display()));
-            if self.follow_traj && (p == paths.planning || p == paths.targets) {
-                self.rebuild_scene(true);
-            }
+        }
+        // 只有当前显示的轨迹文件或工作面数据变化才重画（切到别的轨迹后不被旧规划文件变动干扰）
+        if self.follow_traj && changed.iter().any(|p| p == &cur_traj || p == &paths.targets) {
+            self.rebuild_scene(true);
         }
     }
 
@@ -1159,12 +1292,42 @@ impl PlanView {
 
     fn scene_key(&self) -> SceneKey {
         let m = |p: &Path| std::fs::metadata(p).and_then(|x| x.modified()).ok();
+        let targets = self.preview_targets();
+        let traj = self.traj_path();
         SceneKey {
-            traj: m(&self.paths.planning),
-            targets: m(&self.paths.targets),
+            traj: m(&traj),
+            targets: m(&targets),
             traj_on: self.show_traj,
             surface_on: self.show_surface,
             points_on: self.show_points,
+        }
+    }
+
+    /// 当前 3D 轨迹图层读取的轨迹文件：三类默认轨迹跟 `paths.*` 走，其他轨迹用用户选定的路径。
+    fn traj_path(&self) -> PathBuf {
+        match &self.traj_source {
+            TrajSource::Planning => self.paths.planning.clone(),
+            TrajSource::Process => self.paths.work.clone(),
+            TrajSource::Vision => self.paths.vision.clone(),
+            TrajSource::Custom(p) => p.clone(),
+        }
+    }
+
+    /// 轨迹来源下拉框当前显示的文本。
+    fn traj_label(&self) -> String {
+        match &self.traj_source {
+            TrajSource::Planning => format!("规划轨迹 · {}", file_label(&self.paths.planning)),
+            TrajSource::Process => format!("工序轨迹 · {}", file_label(&self.paths.work)),
+            TrajSource::Vision => format!("视觉录制轨迹 · {}", file_label(&self.paths.vision)),
+            TrajSource::Custom(p) => format!("其他轨迹 · {}", file_label(p)),
+        }
+    }
+
+    /// 3D 预览读哪份工序文件：编辑面板打开并已加载文件时读它，否则读默认工序文件。
+    fn preview_targets(&self) -> PathBuf {
+        match self.editor.preview_path() {
+            Some(p) => p.to_path_buf(),
+            None => self.paths.targets.clone(),
         }
     }
 
@@ -1181,17 +1344,20 @@ impl PlanView {
         let mut notes: Vec<String> = Vec::new();
 
         if self.show_traj {
-            match load_traj_lines(&self.paths.planning) {
+            let traj = self.traj_path();
+            let name = file_label(&traj);
+            match load_traj_lines(&traj) {
                 Ok((lines, note)) => {
                     data.polylines = lines;
-                    notes.push(note);
+                    notes.push(format!("轨迹 {name}：{note}"));
                 }
-                Err(e) => notes.push(format!("轨迹：{e}")),
+                Err(e) => notes.push(format!("轨迹 {name}：{e}")),
             }
         }
 
         if self.show_surface || self.show_points {
-            match load_targets(&self.paths.targets, self.show_surface, self.show_points) {
+            let targets = self.preview_targets();
+            match load_targets(&targets, self.show_surface, self.show_points) {
                 Ok((mesh, markers, note)) => {
                     data.mesh = mesh;
                     data.markers = markers;
@@ -1223,7 +1389,7 @@ impl PlanView {
         // 后端已经报错、或已经退回一级菜单：立刻中止。
         // 不然只能等满 60 s——`4→2` 连不上控制器时后端当场打印 `[失败]` 就退回菜单，
         // 而这一步等的提示永远不会出现。
-        let (name, seen, idx) = (flow.name, flow.seen, flow.idx);
+        let (name, seen, idx, at) = (flow.name, flow.seen, flow.idx, flow.step_at);
         let start = seen.min(ops.lines.len());
         if let Some(bad) = ops.lines[start..].iter().find(|l| {
             l.contains("[失败]")
@@ -1248,6 +1414,53 @@ impl PlanView {
             ));
             self.push_log(format!("[规划] {name}：中止 —— 后端已退回一级菜单"));
             return;
+        }
+        // 入口流程的第一步都要求后端在一级菜单。若后端停在子菜单（例如上一次生成失败退回
+        // 「轨迹制作」），先发 0 逐层退回主菜单；否则第一步永远等不到「上位机」菜单块。
+        // 只对"正停在菜单块上"的后端发 0（`ops.send` 会清掉旧菜单块，同一级菜单只发一次）；
+        // 后端停在交互问询上（没有菜单块、只有未换行提示）时不乱发 0，提示先完成或退出问询。
+        let waiting_root = idx == 0
+            && flow
+                .steps
+                .first()
+                .is_some_and(|s| matches!(&s.wait, Wait::MainMenu));
+        if waiting_root {
+            let submenu = ops
+                .menu
+                .as_ref()
+                .filter(|m| !m.title.contains("上位机"))
+                .map(|m| m.title.clone());
+            if let Some(title) = submenu {
+                ops.send("0");
+                if let Some(f) = self.flow.as_mut() {
+                    f.step_at = Instant::now();
+                }
+                self.status = Some((
+                    format!("{name}：后端停在「{title}」菜单，已发 0 返回主菜单"),
+                    false,
+                ));
+                self.push_log(format!(
+                    "[规划] {name}：后端当前在「{title}」菜单，先发 0 回主菜单"
+                ));
+                return;
+            }
+            if ops.menu.is_none()
+                && !ops.partial.trim().is_empty()
+                && at.elapsed() > Duration::from_millis(1200)
+            {
+                let prompt = ops.partial.trim().to_string();
+                self.flow = None;
+                self.status = Some((
+                    format!(
+                        "{name}：后端正在等交互输入「{prompt}」，请先在顶部交互条完成或退出（常见是输入 q 回到主菜单），再点入口"
+                    ),
+                    true,
+                ));
+                self.push_log(format!(
+                    "[规划] {name}：中止 —— 后端停在交互问询「{prompt}」"
+                ));
+                return;
+            }
         }
         let step = &flow.steps[flow.idx];
         let ready = match step.wait {
@@ -1531,13 +1744,15 @@ fn traj_paths(cwd: &Path) -> TrajPaths {
             .and_then(Value::as_str)
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
+            // 配置里的相对路径按后端工作目录（cwd）解析，不依赖前端进程自身的工作目录
+            .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
             .unwrap_or_else(|| cwd.join(fallback))
     };
     TrajPaths {
-        planning: get("planning_traj_json", "planning_traj.json"),
-        vision: get("vision_traj_json", "vision_traj.json"),
-        work: get("work_traj_json", "work_traj.json"),
-        targets: get("process_targets_json", "process_targets.json"),
+        planning: get("planning_traj_json", "JSON/traj_planning.json"),
+        vision: get("vision_traj_json", "JSON/traj_vision.json"),
+        work: get("work_traj_json", "JSON/traj_process.json"),
+        targets: get("process_targets_json", "JSON/process_targets.json"),
     }
 }
 
@@ -1576,7 +1791,8 @@ fn tool_options(cwd: &Path) -> Vec<(u8, String)> {
         .and_then(|p| p.get("tool_calib_json"))
         .and_then(Value::as_str)
         .map(PathBuf::from)
-        .unwrap_or_else(|| cwd.join("tool_calibration.json"));
+        .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
+        .unwrap_or_else(|| cwd.join("JSON/tool_calibration.json"));
     for record in tool::calibrate::load_file(&calib).tools {
         if !ids.contains(&record.id) {
             ids.push(record.id);
@@ -1598,7 +1814,7 @@ fn tool_options(cwd: &Path) -> Vec<(u8, String)> {
 // 3D 图层的数据来源
 // ==========================================================================
 
-/// 轨迹折线：`planning_traj.json` 的 `points[].q` 逐点正运动学 → **工具末端**（基座系 mm）。
+/// 轨迹折线：`traj_planning.json` 的 `points[].q` 逐点正运动学 → **工具末端**（基座系 mm）。
 ///
 /// 轨迹文件里的点只有关节角（`q`）与段内时间，没有末端位姿，所以必须自己算 FK；
 /// `keys[]` 虽然带 `pose_mm_deg`，但一段只有 6 个左右，连起来是一条折角很重的粗线。
@@ -1763,19 +1979,35 @@ fn load_targets(
     let mut markers: Vec<Marker> = Vec::new();
     if want_points {
         for rec in &file.points {
-            // 面上点用面高度；离面点用文件里的 z（`on_surface = false` 时必须给）
-            let z_mm = if rec.on_surface {
-                surface
-                    .point_at(rec.u_mm, rec.v_mm)
-                    .ok()
-                    .map(|h| h.point.z * 1000.0)
+            // 与工作面网格同一套单位：`to_b` 接收 p 系**米**（内部 ×1000 换成毫米数值后乘 t_b_p）。
+            // `surface.point_at` 返回的 hit.point 已经是米；离面点的 (u,v,z) 是毫米，先换成米。
+            // 不能把毫米数值的 (u,v,z) 直接喂给 to_b，否则再乘 1000 后点位会跑到 1000 倍远处。
+            let p_p = if rec.on_surface {
+                match surface.point_at(rec.u_mm, rec.v_mm) {
+                    Ok(hit) => hit.point,
+                    Err(_) => {
+                        // 域外/面内求面失败：仍按切平面坐标 (u,v) 画出，高度取最近域内点的面高
+                        // （求不到就落基准面 z=0），橙色并带「（域外）」标签，避免点位在图里“消失”。
+                        let z_m = nearest_domain_height_m(surface, rec.u_mm, rec.v_mm);
+                        markers.push(Marker {
+                            p: to_b(&na::Vector3::new(
+                                rec.u_mm * 1e-3,
+                                rec.v_mm * 1e-3,
+                                z_m,
+                            )),
+                            color: egui::Color32::from_rgb(255, 140, 60),
+                            radius: 3.5,
+                            label: Some(format!("{}（域外）", rec.id)),
+                        });
+                        continue;
+                    }
+                }
             } else {
-                rec.z_mm
+                let z_mm = rec.z_mm.unwrap_or(0.0);
+                na::Vector3::new(rec.u_mm * 1e-3, rec.v_mm * 1e-3, z_mm * 1e-3)
             };
-            let Some(z) = z_mm else { continue };
-            let p_b = to_b(&na::Vector3::new(rec.u_mm, rec.v_mm, z));
             markers.push(Marker {
-                p: p_b,
+                p: to_b(&p_p),
                 color: marker_color(&rec.kind),
                 radius: 3.5,
                 label: Some(rec.id.clone()),
@@ -1794,6 +2026,22 @@ fn load_targets(
         note.push_str(&format!("工作点 {} 个", markers.len()));
     }
     Ok((mesh, markers, note))
+}
+
+/// 域外点的示意高度（p 系米）：把 (u,v) 钳到最近的面片定义域内求面高；无面片或求不到时取 0。
+fn nearest_domain_height_m(surface: &crate::kernel::surface::Surface, u_mm: f64, v_mm: f64) -> f64 {
+    let mut best: Option<(f64, f64)> = None;
+    for p in &surface.patches {
+        let cu = u_mm.clamp(p.domain[0].min(p.domain[1]), p.domain[0].max(p.domain[1]));
+        let cv = v_mm.clamp(p.domain[2].min(p.domain[3]), p.domain[2].max(p.domain[3]));
+        let d2 = (cu - u_mm).powi(2) + (cv - v_mm).powi(2);
+        if best.map_or(true, |(bd, _)| d2 < bd) {
+            if let Ok(hit) = surface.point_at(cu, cv) {
+                best = Some((d2, hit.point.z));
+            }
+        }
+    }
+    best.map(|(_, z)| z).unwrap_or(0.0)
 }
 
 /// 点位配色：孔蓝、十字/标记绿、槽/六角黄、其余白（只用来区分，不带判据含义）。
@@ -1990,6 +2238,183 @@ mod tests {
         }
     }
 
+    /// 收集一帧界面里实际画出来的文字（headless，不需要窗口）。
+    fn collect_texts(ctx: &egui::Context, mut ui_fn: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1600.0, 1000.0),
+        ));
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| ui_fn(ui));
+        });
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 3D 工作点标记必须和面网格同一套单位换算（p 系米 → to_b ×1000 → 毫米基座坐标），
+    /// 不能把毫米数值的 (u,v,z) 再乘 1000（否则点位跑到 1000 倍远处，图上“看不到”）；
+    /// 域外点按 (u,v) 位置用橙色「（域外）」示意画出；状态行只报点数、不含域外提示。
+    #[test]
+    fn load_targets_points_use_correct_mm_scale_and_show_out_of_domain() {
+        use crate::kernel::surface::Surface;
+        use crate::kernel::work::{PointRecord, ProcessFile};
+        let dir = std::env::temp_dir().join(format!("plan_targets_points_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("process_targets.json");
+        let mut f = ProcessFile::default();
+        f.plane = Some(Surface::plane(
+            [500.0, 160.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            0.0,
+            "s",
+            "p",
+        ));
+        f.points = vec![
+            PointRecord {
+                id: "m1".into(),
+                u_mm: 20.0,
+                v_mm: 30.0,
+                on_surface: true,
+                ..Default::default()
+            },
+            PointRecord {
+                id: "m2".into(),
+                u_mm: 20.0,
+                v_mm: 30.0,
+                on_surface: false,
+                z_mm: Some(5.0),
+                ..Default::default()
+            },
+            PointRecord {
+                id: "m3".into(),
+                u_mm: 2000.0,
+                v_mm: 0.0,
+                on_surface: true,
+                ..Default::default()
+            },
+        ];
+        f.save(path.to_string_lossy().as_ref()).unwrap();
+        let (_mesh, markers, note) = load_targets(&path, false, true).expect("工序文件应能加载");
+        assert_eq!(markers.len(), 3, "3 个点都应画出（含域外示意）：{note}");
+        let m1 = markers
+            .iter()
+            .find(|m| m.label.as_deref() == Some("m1"))
+            .expect("m1");
+        assert!(
+            (m1.p[0] - 520.0).abs() < 1e-2
+                && (m1.p[1] - 190.0).abs() < 1e-2
+                && m1.p[2].abs() < 1e-2,
+            "面上点应在 p 系 (20,30,0)mm 经 t_b_p 后到基座 (520,190,0)，实际 {:?}",
+            m1.p
+        );
+        let m2 = markers
+            .iter()
+            .find(|m| m.label.as_deref() == Some("m2"))
+            .expect("m2");
+        assert!(
+            (m2.p[0] - 520.0).abs() < 1e-2
+                && (m2.p[1] - 190.0).abs() < 1e-2
+                && (m2.p[2] - 5.0).abs() < 1e-2,
+            "离面点应在 (20,30,5)mm 经 t_b_p 后到基座 (520,190,5)，实际 {:?}",
+            m2.p
+        );
+        let m3 = markers
+            .iter()
+            .find(|m| m.label.as_deref().is_some_and(|l| l.contains("域外")))
+            .expect("域外点应带「（域外）」标签示意画出");
+        assert!(
+            (m3.p[0] - 2500.0).abs() < 1e-2 && (m3.p[1] - 160.0).abs() < 1e-2,
+            "域外点按 u/v=(2000,0)mm 的示意位置应为基座 (2500,160,…)，实际 {:?}",
+            m3.p
+        );
+        assert!(
+            !note.contains("域外"),
+            "状态行 note 不应包含域外提示：{note}"
+        );
+        assert!(
+            note.contains("工作点 3 个"),
+            "状态行应仍显示工作点数量：{note}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 轨迹来源下拉：三类默认轨迹（规划 / 工序 / 视觉录制）与自定义文件各自对应正确的路径和显示文本。
+    #[test]
+    fn traj_source_selects_three_roles_and_custom() {
+        let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut v = PlanView::new(cwd, std::path::PathBuf::from("arm_app.exe"));
+        assert_eq!(v.traj_source, TrajSource::Planning);
+        assert_eq!(v.traj_path(), v.paths.planning);
+        assert!(v.traj_label().starts_with("规划轨迹 · "));
+        v.traj_source = TrajSource::Process;
+        assert_eq!(v.traj_path(), v.paths.work);
+        assert!(v.traj_label().starts_with("工序轨迹 · "));
+        v.traj_source = TrajSource::Vision;
+        assert_eq!(v.traj_path(), v.paths.vision);
+        assert!(v.traj_label().starts_with("视觉录制轨迹 · "));
+        let custom = std::path::PathBuf::from(r"E:\tmp\my_other_traj.json");
+        v.traj_source = TrajSource::Custom(custom.clone());
+        assert_eq!(v.traj_path(), custom);
+        assert!(v.traj_label().contains("my_other_traj.json"));
+    }
+
+    /// 轨迹视图工具栏确实画出轨迹来源下拉框（当前项文本），且刷新按钮仍在；
+    /// 切换来源后下拉框当前项跟着变化。
+    #[test]
+    fn traj_view_has_source_selector() {
+        let ctx = egui::Context::default();
+        let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut ops = Backend::new();
+        let mut v = PlanView::new(cwd, std::path::PathBuf::from("arm_app.exe"));
+        let texts = collect_texts(&ctx, |ui| v.ui(ui, &mut ops, &std::env::temp_dir()));
+        assert!(
+            texts.iter().any(|t| t.contains("轨迹视图")),
+            "应有轨迹视图标题：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("规划轨迹 · ")),
+            "下拉框当前项应显示默认的规划轨迹：{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("刷新")), "刷新按钮应仍在：{texts:?}");
+        v.traj_source = TrajSource::Process;
+        let texts2 = collect_texts(&ctx, |ui| v.ui(ui, &mut ops, &std::env::temp_dir()));
+        assert!(
+            texts2.iter().any(|t| t.contains("工序轨迹 · ")),
+            "下拉框当前项应显示工序轨迹：{texts2:?}"
+        );
+    }
+
+    /// 左侧面板确实画出「修改工序」入口；点开后标题与收起按钮出现（避免"按钮没画出来"）。
+    #[test]
+    fn left_panel_has_edit_workflow_entry() {
+        let ctx = egui::Context::default();
+        let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut ops = Backend::new();
+        let mut v = PlanView::new(cwd, std::path::PathBuf::from("arm_app.exe"));
+        let texts = collect_texts(&ctx, |ui| v.ui(ui, &mut ops, &std::env::temp_dir()));
+        assert!(
+            texts.iter().any(|t| t.contains("修改工序")),
+            "左侧应显示「修改工序」入口；实际文本：{texts:?}"
+        );
+        let targets = v.paths.targets.clone();
+        v.editor.open(&targets);
+        assert!(v.editor.is_open(), "编辑面板应已打开");
+        let texts2 = collect_texts(&ctx, |ui| v.ui(ui, &mut ops, &std::env::temp_dir()));
+        assert!(
+            texts2.iter().any(|t| t.contains("工序文件编辑")),
+            "面板应显示「工序文件编辑」标题：{texts2:?}"
+        );
+        assert!(
+            texts2.iter().any(|t| t.contains("收起工序编辑面板")),
+            "打开后入口按钮应变为「收起工序编辑面板」：{texts2:?}"
+        );
+    }
+
     /// 删除一段后段号重排，剩下的段仍能翻译成合法的输入序列。
     #[test]
     fn delete_keeps_remaining_segments_valid() {
@@ -2008,6 +2433,152 @@ mod tests {
         assert_eq!(v.form.segs.len(), 2);
         let steps = spec_import::build_steps(&v.form.spec(1)).expect("剩余两段应能翻译");
         assert!(steps.len() > 10);
+    }
+
+    /// 后端停在子菜单（例如上一次生成失败退回「轨迹制作」）时点入口：先发 0 回主菜单，
+    /// 再按 4 → 3 走完，不会卡在第一步。
+    #[test]
+    fn flow_returns_to_main_menu_before_entering() {
+        use crate::ui::ops::MenuBlock;
+        let mut ops = Backend::new();
+        ops.running = true;
+        ops.menu = Some(MenuBlock {
+            title: "轨迹制作".to_string(),
+            items: vec![("3".to_string(), "工序文件".to_string())],
+        });
+        let mut v = PlanView::new(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            std::path::PathBuf::from("arm_app.exe"),
+        );
+        v.flow = Some(flow_for(Entry::Work));
+
+        // 当前在子菜单 → 发 0、清掉旧菜单，流程仍停在第 1 步等主菜单
+        v.advance_flow(&mut ops);
+        assert!(ops.menu.is_none(), "发 0 后旧子菜单应失效：{:?}", ops.menu);
+        assert_eq!(v.flow.as_ref().map(|f| f.idx), Some(0), "发 0 后仍在等主菜单");
+        assert!(
+            v.status.as_ref().is_some_and(|(t, _)| t.contains("返回主菜单")),
+            "状态应说明正在归位：{:?}",
+            v.status
+        );
+
+        // 一级菜单出现 → 发 4（旧菜单失效）
+        ops.menu = Some(MenuBlock {
+            title: "JAKA 机械臂 上位机".to_string(),
+            items: vec![("4".to_string(), "轨迹制作".to_string())],
+        });
+        v.advance_flow(&mut ops);
+        assert!(ops.menu.is_none(), "发 4 后旧主菜单应失效");
+        assert_eq!(v.flow.as_ref().map(|f| f.idx), Some(1), "应推进到等「轨迹制作」菜单");
+
+        // 轨迹制作菜单出现 → 发 3，两步走完
+        ops.menu = Some(MenuBlock {
+            title: "轨迹制作".to_string(),
+            items: vec![("3".to_string(), "工序文件".to_string())],
+        });
+        v.advance_flow(&mut ops);
+        assert!(v.flow.is_none(), "4 → 3 发出后流程应结束");
+        assert!(
+            v.status.as_ref().is_some_and(|(t, _)| t.contains("已交给后端")),
+            "状态应提示已交给后端：{:?}",
+            v.status
+        );
+    }
+
+    /// 后端停在交互问询（没有菜单块、只有未换行提示）时，不在第一条干等也不乱发 0/4，
+    /// 而是立刻中止并说明原因。
+    #[test]
+    fn flow_stops_with_hint_when_backend_waits_for_prompt() {
+        let mut ops = Backend::new();
+        ops.running = true;
+        ops.menu = None;
+        ops.partial = "规划方式（1/2/q，回车 = 1）: ".to_string();
+        let mut v = PlanView::new(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            std::path::PathBuf::from("arm_app.exe"),
+        );
+        let mut flow = flow_for(Entry::Work);
+        flow.step_at = Instant::now() - Duration::from_millis(2000);
+        v.flow = Some(flow);
+        v.advance_flow(&mut ops);
+        assert!(v.flow.is_none(), "问询中不应继续等主菜单");
+        assert!(
+            v.status
+                .as_ref()
+                .is_some_and(|(t, err)| *err && t.contains("交互输入")),
+            "状态应提示后端在等交互输入：{:?}",
+            v.status
+        );
+    }
+
+    /// 真起后端复现「卡在第一步」：先让后端走一遍工序文件入口（失败回退到「轨迹制作」子菜单），
+    /// 再点一次入口，必须自动发 0 回主菜单并重新走完 4 → 3，而不是停在第 1 步。
+    /// 标 `ignore`（会真起 `arm_app.exe`、占 8080）。手工跑：
+    /// `cargo +nightly test --release --lib --features ui flow_recovers_from_submenu -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn flow_recovers_from_submenu() {
+        let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let exe = cwd.join("target/release/examples/arm_app.exe");
+        assert!(exe.is_file(), "先构建 {}", exe.display());
+        let mut ops = Backend::new();
+        ops.exe = exe.clone();
+        ops.cwd = cwd.clone();
+        ops.start().expect("后端应能启动");
+        let mut v = PlanView::new(cwd.clone(), exe);
+
+        // 第一遍：等一级菜单出现后自动走 4 → 3（工序文件失败会退回「轨迹制作」子菜单）
+        v.flow = Some(Flow {
+            seen: ops.lines.len(),
+            ..flow_for(Entry::Work)
+        });
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline && v.flow.is_some() {
+            ops.poll();
+            v.advance_flow(&mut ops);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(v.flow.is_none(), "第一遍 4 → 3 应在超时前走完：{:?}", v.status);
+        // 等后端把菜单打回来（工序文件成功与否都会回到「轨迹制作」或一级菜单）
+        let wait_until = Instant::now() + Duration::from_secs(20);
+        loop {
+            ops.poll();
+            let title = ops.menu.as_ref().map(|m| m.title.clone());
+            if title.as_deref().is_some_and(|t| t.contains("轨迹制作") || t.contains("上位机")) {
+                break;
+            }
+            if Instant::now() >= wait_until || !ops.running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let at = ops.menu.as_ref().map(|m| m.title.clone());
+        println!("第一遍后的菜单：{at:?}");
+        // 第二遍：从当前菜单再点一次工序文件入口（与真实点击一致：只把本次启动之后的
+        // 新输出算作「本次的失败」，历史里的 [失败] 行不算）
+        v.flow = Some(Flow {
+            seen: ops.lines.len(),
+            ..flow_for(Entry::Work)
+        });
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut sent_zero = false;
+        while Instant::now() < deadline && v.flow.is_some() {
+            ops.poll();
+            v.advance_flow(&mut ops);
+            if ops.lines.iter().any(|l| l.contains("[前端] > 0")) {
+                sent_zero = true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let status = v.status.clone();
+        let log = v.log.clone();
+        ops.stop();
+        let _ = std::fs::remove_dir_all(&ops.run_dir);
+        println!("第二遍 status={status:?} sent_zero={sent_zero} menu={at:?}");
+        assert!(v.status.as_ref().is_some_and(|(t, _)| t.contains("已交给后端")), "第二遍应走完 4 → 3：{status:?}");
+        if at.as_deref().is_some_and(|t| t.contains("轨迹制作")) {
+            assert!(sent_zero, "后端停在子菜单时应先发 0 回主菜单；规划日志：{log:#?}");
+        }
     }
 
     /// 真起后端驱动「自动填终端」，停在最后一步要发的**前一刻**（不真发出去，
@@ -2136,7 +2707,7 @@ mod tests {
 
     /// 用工程目录里真实的产物跑一遍三个图层的构建（FK 全部轨迹点 + 面网格采样）。
     ///
-    /// 标 `ignore`：依赖 `planning_traj.json` / `process_targets.json` 这两份现场产物，
+    /// 标 `ignore`：依赖 `traj_planning.json` / `process_targets.json` 这两份现场产物，
     /// 换机器或清过产物就会失败。手工跑：
     /// `cargo +nightly test --release --lib --features ui scene_loads -- --ignored --nocapture`
     #[test]
@@ -2144,15 +2715,15 @@ mod tests {
     fn scene_loads_from_cwd() {
         let cwd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let t0 = std::time::Instant::now();
-        let (lines, note) = load_traj_lines(&cwd.join("planning_traj.json")).expect("轨迹应能加载");
+        let (lines, note) = load_traj_lines(&cwd.join("JSON/traj_planning.json")).expect("轨迹应能加载");
         let t1 = std::time::Instant::now();
         println!("轨迹：{note}，耗时 {:?}", t1 - t0);
         let t1b = std::time::Instant::now();
-        let _ = load_traj_lines(&cwd.join("planning_traj.json")).expect("第二次也应能加载");
+        let _ = load_traj_lines(&cwd.join("JSON/traj_planning.json")).expect("第二次也应能加载");
         println!("轨迹（第二次，FK 求解器已预热）：{:?}", t1b.elapsed());
         assert!(!lines.is_empty());
         let (mesh, markers, note2) =
-            load_targets(&cwd.join("process_targets.json"), true, true).expect("工序文件应能加载");
+            load_targets(&cwd.join("JSON/process_targets.json"), true, true).expect("工序文件应能加载");
         let t2 = std::time::Instant::now();
         println!("面/点：{note2}，耗时 {:?}", t2 - t1);
         let mesh = mesh.expect("应有面网格");

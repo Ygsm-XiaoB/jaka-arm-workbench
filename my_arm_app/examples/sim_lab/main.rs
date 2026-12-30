@@ -485,7 +485,14 @@ fn field_check(out: &Path) -> Result<String> {
     use my_arm_app::sim_lab as lab;
 
     let cfg_arc = my_arm_app::config::config();
-    let intr_lab = lab::Intr640::from_cfg(cfg_arc.as_ref())?;
+    // 本自检只比对下沉前后几何内核；旧 examples 渲染器是针孔（不含畸变），
+    // 这里把对比用的 lab 内参畸变置零，避免把相机模型差异算成内核差异。
+    let mut intr_lab = lab::Intr640::from_cfg(cfg_arc.as_ref())?;
+    intr_lab.k1 = 0.0;
+    intr_lab.k2 = 0.0;
+    intr_lab.k3 = 0.0;
+    intr_lab.p1 = 0.0;
+    intr_lab.p2 = 0.0;
     let intr_ex = depth_noise::Intr640::from_cfg(cfg_arc.as_ref())?;
     const W: usize = 848;
     const H: usize = 530;
@@ -813,10 +820,19 @@ fn gen_batch_check(out: &Path) -> Result<String> {
         scene: "smoketest".to_string(),
         layout: "ring".to_string(),
         note: "冒烟测试批次（2 视位 × 3 帧）".to_string(),
+        pose_err: lab::PoseErrSpec::default(),
+        gray_w: lab::gray::GRAY_W,
+        gray_h: lab::gray::GRAY_H,
+        gray_opts: lab::gray::GrayOpts::default(),
+        content: lab::BatchContent::DepthAndGray,
+        gray_every_frame: false,
+        drop_rate: 0.0,
+        time_jitter_ms: 0.0,
+        edge_mix_px: 0,
     };
 
     let t0 = std::time::Instant::now();
-    let r = lab::batch::run(&spec, &root, &intr, None)?;
+    let r = lab::batch::run(&spec, &root, None, &intr, None)?;
     let line = lab::batch::result_line(&r);
     println!("[genbatch] {line}");
 

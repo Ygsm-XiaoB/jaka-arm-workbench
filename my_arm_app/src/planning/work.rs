@@ -13,7 +13,7 @@ pub use crate::kernel::work::*;
 
 use anyhow::Result;
 
-/// 工序生成入口：解析工序文件 → op 展开 → 段执行 → 写 `work_traj.json`。
+/// 工序生成入口：解析工序文件 → op 展开 → 段执行 → 写 `traj_process.json`。
 ///
 /// 这条是**流程**而非领域模型，所以留在 `planning`、不进 `kernel`。
 /// 实现在 [`crate::planning::op::run_op`]。

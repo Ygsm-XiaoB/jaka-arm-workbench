@@ -61,14 +61,14 @@
     "window_scale_factor": 0.75
   },
   "paths": {
-    "current_state_json": "C:\\jaka-arm-workbench\\my_arm_app\\current_state.json",
-    "planning_traj_json": "C:\\jaka-arm-workbench\\my_arm_app\\planning_traj.json",
-    "process_targets_json": "C:\\jaka-arm-workbench\\my_arm_app\\process_targets.json",
+    "current_state_json": "C:\\jaka-arm-workbench\\my_arm_app\\JSON\\current_state.json",
+    "planning_traj_json": "C:\\jaka-arm-workbench\\my_arm_app\\JSON\\traj_planning.json",
+    "process_targets_json": "C:\\jaka-arm-workbench\\my_arm_app\\JSON\\process_targets.json",
     "realtime_record_dir": "C:\\jaka-arm-workbench\\my_arm_app\\realtime_record",
-    "tool_calib_json": "C:\\jaka-arm-workbench\\my_arm_app\\tool_calibration.json",
+    "tool_calib_json": "C:\\jaka-arm-workbench\\my_arm_app\\JSON\\tool_calibration.json",
     "vision_calib_dir": "C:\\jaka-arm-workbench\\my_arm_app\\vision_calib",
-    "vision_traj_json": "C:\\jaka-arm-workbench\\my_arm_app\\vision_traj.json",
-    "work_traj_json": "C:\\jaka-arm-workbench\\my_arm_app\\work_traj.json"
+    "vision_traj_json": "C:\\jaka-arm-workbench\\my_arm_app\\JSON\\traj_vision.json",
+    "work_traj_json": "C:\\jaka-arm-workbench\\my_arm_app\\JSON\\traj_process.json"
   },
   "planning": {
     "cartesian_jerk_mm_s3": 20000.0,
@@ -285,7 +285,7 @@
       "square_mm": 10.0
     },
     "screw": {
-      "table_path": "C:\\jaka-arm-workbench\\my_arm_app\\screw_table.json",
+      "table_path": "C:\\jaka-arm-workbench\\my_arm_app\\JSON\\screw_table.json",
       "mask_inflate_mm": 2.0,
       "radius_scale": 1.5,
       "height_margin_mm": 2.5,

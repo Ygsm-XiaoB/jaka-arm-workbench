@@ -47,13 +47,23 @@ const BISECT: usize = 20;
 // 内参与位姿
 // ==========================================================================
 
-/// 640×400 口径的内参。**所有分辨率都按这个口径传**，内部按 `w/640` 缩放。
-#[derive(Clone, Copy, Debug)]
+/// 640×400 口径的内参（含 Brown–Conrady 畸变系数）。
+///
+/// 畸变系数 `k1/k2/k3/p1/p2` 作用在归一化坐标上，与分辨率无关；`fx/fy/cx/cy`
+/// 按 640×400 口径存，内部按目标分辨率缩放（与生产 `config.vision.camera.intrinsics`
+/// 同一口径：config 是 1280×800，`from_cfg` 除 2）。畸变公式与 `vision::pnp` 完全一致，
+/// 射线先 `undistort_px` 反解再求交，保证仿真深度/灰度与生产反投影同一相机模型。
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Intr640 {
     pub fx: f64,
     pub fy: f64,
     pub cx: f64,
     pub cy: f64,
+    pub k1: f64,
+    pub k2: f64,
+    pub k3: f64,
+    pub p1: f64,
+    pub p2: f64,
 }
 
 impl Intr640 {
@@ -67,7 +77,17 @@ impl Intr640 {
             .intrinsics
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("config 缺 `vision.camera.intrinsics`"))?;
-        Ok(Self { fx: i.fx / 2.0, fy: i.fy / 2.0, cx: i.cx / 2.0, cy: i.cy / 2.0 })
+        Ok(Self {
+            fx: i.fx / 2.0,
+            fy: i.fy / 2.0,
+            cx: i.cx / 2.0,
+            cy: i.cy / 2.0,
+            k1: i.k1,
+            k2: i.k2,
+            k3: i.k3,
+            p1: i.p1,
+            p2: i.p2,
+        })
     }
 
     /// 按目标分辨率缩放（与 [`Intr640`] 的语义一致：先还原到 640 口径再放大）。
@@ -76,6 +96,118 @@ impl Intr640 {
         let sy = h as f64 / LH as f64;
         (self.fx * sx, self.fy * sy, self.cx * sx, self.cy * sy)
     }
+
+    /// 是否有非零畸变。
+    pub fn has_distortion(&self) -> bool {
+        self.k1 != 0.0 || self.k2 != 0.0 || self.k3 != 0.0 || self.p1 != 0.0 || self.p2 != 0.0
+    }
+
+    /// 正向 Brown–Conrady：理想归一化坐标 `(x, y)` → 目标分辨率 `w×h` 下的像素坐标。
+    /// 与生产 `vision::pnp::project` 的 `distort_norm` 公式逐项一致。
+    pub fn project_px(&self, x: f64, y: f64, w: usize, h: usize) -> (f64, f64) {
+        let (fx, fy, cx, cy) = self.at(w, h);
+        let (xd, yd) = distort_norm_px(x, y, self.k1, self.k2, self.k3, self.p1, self.p2);
+        (fx * xd + cx, fy * yd + cy)
+    }
+
+    /// 反向（不动点迭代）：观测像素 `(u, v)` → 理想归一化坐标 `(x, y)`；
+    /// 相机射线方向为 `(x, y, 1)`。与生产 `vision::pnp::undistort_pixel` 同一模型、同一迭代
+    /// （30 次或残差 < 1e-12 停止；系数全 0 直接返回 `(u−cx)/fx, (v−cy)/fy`）。
+    pub fn undistort_px(&self, u: f64, v: f64, w: usize, h: usize) -> (f64, f64) {
+        let (fx, fy, cx, cy) = self.at(w, h);
+        let xd = (u - cx) / fx;
+        let yd = (v - cy) / fy;
+        if !self.has_distortion() {
+            return (xd, yd);
+        }
+        undistort_norm_px(xd, yd, self.k1, self.k2, self.k3, self.p1, self.p2)
+    }
+}
+
+/// 已按目标分辨率缩放的内参 + 畸变系数（渲染逐像素循环用，避免每像素重复缩放）。
+#[derive(Clone, Copy, Debug)]
+struct IntrPx {
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    k1: f64,
+    k2: f64,
+    k3: f64,
+    p1: f64,
+    p2: f64,
+}
+
+impl IntrPx {
+    fn new(intr: &Intr640, w: usize, h: usize) -> Self {
+        let (fx, fy, cx, cy) = intr.at(w, h);
+        Self {
+            fx,
+            fy,
+            cx,
+            cy,
+            k1: intr.k1,
+            k2: intr.k2,
+            k3: intr.k3,
+            p1: intr.p1,
+            p2: intr.p2,
+        }
+    }
+
+    /// 像素中心 `(u, v)` → 理想归一化射线坐标（含去畸变反解）。
+    #[inline]
+    fn ray(&self, u: f64, v: f64) -> (f64, f64) {
+        let xd = (u - self.cx) / self.fx;
+        let yd = (v - self.cy) / self.fy;
+        undistort_norm_px(xd, yd, self.k1, self.k2, self.k3, self.p1, self.p2)
+    }
+}
+
+/// 正向 Brown–Conrady 归一化畸变（与 `vision::pnp::distort_norm_scalar` 同一算式/顺序）。
+#[inline]
+pub(crate) fn distort_norm_px(
+    x: f64,
+    y: f64,
+    k1: f64,
+    k2: f64,
+    k3: f64,
+    p1: f64,
+    p2: f64,
+) -> (f64, f64) {
+    let r2 = x * x + y * y;
+    let radial = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+    let xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+    let yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+    (xd, yd)
+}
+
+/// 畸变归一化坐标 `(xd, yd)` → 理想归一化坐标 `(x, y)`（不动点迭代，同生产 `undistort_pixel`）。
+#[inline]
+pub(crate) fn undistort_norm_px(
+    xd: f64,
+    yd: f64,
+    k1: f64,
+    k2: f64,
+    k3: f64,
+    p1: f64,
+    p2: f64,
+) -> (f64, f64) {
+    if k1 == 0.0 && k2 == 0.0 && k3 == 0.0 && p1 == 0.0 && p2 == 0.0 {
+        return (xd, yd);
+    }
+    let mut x = xd;
+    let mut y = yd;
+    for _ in 0..30 {
+        let (bx, by) = distort_norm_px(x, y, k1, k2, k3, p1, p2);
+        let ex = xd - bx;
+        let ey = yd - by;
+        x += ex;
+        y += ey;
+        if ex.abs() < 1e-12 && ey.abs() < 1e-12 {
+            break;
+        }
+    }
+    (x, y)
 }
 
 /// 相机位姿：光心 `c`（p 系，mm）与"相机系 → p 系"的旋转 `r`。
@@ -131,6 +263,9 @@ pub enum ShapeKind {
     /// **导入的 STL**：三角网格压成高度场（[`crate::sim_lab::stl::StlField`]）。
     /// 必须先把 STL 挂到 [`ShapeSpec::stl`] 上，否则按平面处理。
     Stl,
+    /// **棋盘标定板**：平面标定板；棋盘格列数/行数/格边长见 `checker_*` 字段。
+    /// 高度场深度渲染只呈现平板几何（棋盘图案不改变深度）。
+    Checkerboard,
 }
 
 impl ShapeKind {
@@ -147,10 +282,11 @@ impl ShapeKind {
             ShapeKind::Ripple => "波纹",
             ShapeKind::Step => "台阶",
             ShapeKind::Stl => "STL 导入",
+            ShapeKind::Checkerboard => "棋盘标定板",
         }
     }
     /// 全部种类（UI 下拉用）。
-    pub const ALL: [ShapeKind; 9] = [
+    pub const ALL: [ShapeKind; 10] = [
         ShapeKind::Plane,
         ShapeKind::Saddle,
         ShapeKind::Dome,
@@ -160,6 +296,7 @@ impl ShapeKind {
         ShapeKind::Ripple,
         ShapeKind::Step,
         ShapeKind::Stl,
+        ShapeKind::Checkerboard,
     ];
 }
 
@@ -211,6 +348,12 @@ pub struct ShapeSpec {
     pub outline: Outline,
     /// 导入的 STL 高度场（仅 `ShapeKind::Stl` 用）。`None` 时按平面处理。
     pub stl: Option<std::sync::Arc<crate::sim_lab::stl::StlField>>,
+    /// 棋盘标定板：x 向方格列数（横竖交替的黑白格总数；仅 `Checkerboard` 用）
+    pub checker_cols: u32,
+    /// 棋盘标定板：y 向方格行数（仅 `Checkerboard` 用）
+    pub checker_rows: u32,
+    /// 棋盘标定板：单个方格的边长（mm；仅 `Checkerboard` 用）
+    pub checker_square_mm: f64,
 }
 
 impl ShapeSpec {
@@ -300,8 +443,9 @@ impl ShapeSpec {
                 let w = self.step_w_mm.max(0.5);
                 self.g0_mm + 0.5 * self.amp_mm * (1.0 + (x / w).tanh())
             }
-            // 没挂 STL 时按平面；上面已处理挂了的情况
-            ShapeKind::Stl => self.g0_mm,
+            // 没挂 STL 时按平面；上面已处理挂了的情况。
+            // 棋盘标定板是平板：棋盘图案不影响高度场深度。
+            ShapeKind::Stl | ShapeKind::Checkerboard => self.g0_mm,
         }
     }
 
@@ -363,7 +507,7 @@ impl ShapeSpec {
                 let th = (x / w).tanh();
                 (0.5 * self.amp_mm / w * (1.0 - th * th), 0.0)
             }
-            ShapeKind::Stl => (0.0, 0.0),
+            ShapeKind::Stl | ShapeKind::Checkerboard => (0.0, 0.0),
         }
     }
 
@@ -504,7 +648,25 @@ impl ShapeSpec {
                 ),
                 None => "STL（未导入）".to_string(),
             },
+            ShapeKind::Checkerboard => format!(
+                "棋盘标定板 {}×{} 格（格距 {:.1}mm）",
+                self.checker_cols, self.checker_rows, self.checker_square_mm
+            ),
         }
+    }
+
+    /// 棋盘格判定：板面坐标 `(x, y)`（mm，板心为原点）是否落在黑格内。
+    /// 仅 `ShapeKind::Checkerboard` 有意义；其余形状返回 `false`。
+    pub fn checker_is_black(&self, x: f64, y: f64) -> bool {
+        if self.kind != ShapeKind::Checkerboard {
+            return false;
+        }
+        let sq = self.checker_square_mm.max(1e-9);
+        let cols = self.checker_cols.max(1) as i64;
+        let rows = self.checker_rows.max(1) as i64;
+        let i = ((x / sq) + cols as f64 / 2.0).floor() as i64;
+        let j = ((y / sq) + rows as f64 / 2.0).floor() as i64;
+        i >= 0 && i < cols && j >= 0 && j < rows && ((i + j) & 1 == 0)
     }
 }
 
@@ -518,17 +680,27 @@ pub fn shape_of(kind: ShapeKind, half_mm: f64) -> ShapeSpec {
         ShapeKind::Step => 0.40 * half_mm,
         // 没有 STL 数据时按平面；幅值由 STL 自己决定
         ShapeKind::Stl => 0.0,
+        // 棋盘标定板是平板
+        ShapeKind::Checkerboard => 0.0,
     };
     let outline = match kind {
         ShapeKind::Dome | ShapeKind::Bowl => Outline::Disk,
         _ => Outline::Rect,
     };
+    // 棋盘标定板默认与现场标定板同族：12×9 格、格距 10 mm（板面 120×90 mm）。
+    let (checker_cols, checker_rows, checker_square_mm, lx_mm, ly_mm) =
+        if kind == ShapeKind::Checkerboard {
+            (12u32, 9u32, 10.0f64, 60.0, 45.0)
+        } else {
+            (0u32, 0u32, 0.0f64, 0.0, 0.0)
+        };
+    let half_mm = if kind == ShapeKind::Checkerboard { lx_mm } else { half_mm };
     ShapeSpec {
         kind,
         half_mm,
         // 0 = 退回 `half_mm`，所以老调用方（只传 half）行为逐位不变
-        lx_mm: 0.0,
-        ly_mm: 0.0,
+        lx_mm,
+        ly_mm,
         g0_mm: SADDLE_G0_MM,
         amp_mm: amp,
         wave_mm: 1.6 * half_mm,
@@ -537,6 +709,9 @@ pub fn shape_of(kind: ShapeKind, half_mm: f64) -> ShapeSpec {
         r_mm: 0.0,
         outline,
         stl: None,
+        checker_cols,
+        checker_rows,
+        checker_square_mm,
     }
 }
 
@@ -696,7 +871,7 @@ fn march_bisect(
 fn render_rows(
     spec: &ShapeSpec,
     pose: &Pose,
-    intr: (f64, f64, f64, f64),
+    intr: IntrPx,
     w: usize,
     v0: usize,
     v1: usize,
@@ -705,14 +880,14 @@ fn render_rows(
     kind: &mut [u8],
     st: &mut RenderStat,
 ) {
-    let (fx, fy, cx, cy) = intr;
     for v in v0..v1 {
         let base = (v - v0) * w;
         // 行内相干：左邻的命中深度与工件坐标。**每行开头清空**——跨行传会破坏行块并行。
         let mut g_hint: Option<f64> = None;
         let mut xy_hint: Option<(f64, f64)> = None;
         for u in 0..w {
-            let dc = na::Vector3::new((u as f64 - cx) / fx, (v as f64 - cy) / fy, 1.0);
+            let (nx, ny) = intr.ray(u as f64, v as f64);
+            let dc = na::Vector3::new(nx, ny, 1.0);
             let d = pose.r * dc;
             let idx = base + u;
             let g_table = if d.z < -1e-9 { pose.c.z / (-d.z) } else { f64::INFINITY };
@@ -819,9 +994,9 @@ pub fn render_shape_at(
 ) -> (RenderView, RenderStat) {
     let mut z = vec![0.0f32; w * h];
     let mut kind = vec![0u8; w * h];
-    let intr_s = intr.at(w, h);
+    let intr_s = IntrPx::new(intr, w, h);
     // 一个像素在物面上的足迹（mm）：用视距除以焦距
-    let foot_mm = (pose.c.z / intr_s.0).abs().max(1e-3);
+    let foot_mm = (pose.c.z / intr_s.fx).abs().max(1e-3);
     let mut st = RenderStat::default();
     render_rows(spec, pose, intr_s, w, 0, h, foot_mm, &mut z, &mut kind, &mut st);
     (RenderView { z, kind, w, h }, st)
@@ -841,8 +1016,8 @@ pub fn render_shape_par(
 ) -> (RenderView, RenderStat) {
     let mut z = vec![0.0f32; w * h];
     let mut kind = vec![0u8; w * h];
-    let intr_s = intr.at(w, h);
-    let foot_mm = (pose.c.z / intr_s.0).abs().max(1e-3);
+    let intr_s = IntrPx::new(intr, w, h);
+    let foot_mm = (pose.c.z / intr_s.fx).abs().max(1e-3);
     let mut st = RenderStat::default();
     let nt = threads.max(1).min(h.max(1));
     if nt == 1 {

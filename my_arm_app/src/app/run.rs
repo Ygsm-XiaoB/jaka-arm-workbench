@@ -1,6 +1,6 @@
 //! `5 仿真预览` / `6 实机执行`：都要先问轨迹文件名。
 //!
-//! 回车直接取 `paths.planning_traj_json`（默认 `planning_traj.json`）；也可以输裸文件名
+//! 回车直接取 `paths.planning_traj_json`（默认 `traj_planning.json`）；也可以输裸文件名
 //! （到规划输出目录里找）、或完整路径。`6` 另支持 `6 <文件> [方案]` 带参跳过提问。
 
 use crate::config::config;

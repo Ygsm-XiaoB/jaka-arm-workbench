@@ -56,6 +56,9 @@ pub enum NoiseMode {
     /// 错误对应落到整数视差层 ±k·L（L≈8mm），层号/符号在图像上成片（同一纹理区整体跳到同一层），
     /// 其余帧级强度/偏置/缺测/桌面热像素沿用 V2。依据实机残余在约 ±8/16/19/30/41mm 的多峰肩部。
     SevereV3,
+    /// 在 V3 的帧级噪声之外，叠加局部高反光造成的成片失效与光斑边缘的零星错误匹配。
+    /// 失效区中心留在工件内，边界可跨到桌面；孔内不符合凹面形状的深度无效。
+    Glare,
 }
 
 /// SevereV2 的实机结构标定常数（数据依据：`data/e1b_real_structure.json`）。
@@ -102,6 +105,16 @@ pub const V3_POS_PROB_PER_LAYER: f64 = 0.06;
 pub const V3_LAYER_FIELD_PX: f64 = 9.0;
 pub const V3_SIGN_FIELD_PX: f64 = 14.0;
 
+/// 高反光斑的等效半径占相机短边半视场的比例，按像素尺度换算为水平/垂直半轴。
+const GLARE_HALF_AXIS_FRAC: f32 = 0.13;
+const GLARE_ANGLE_VARIATION: f32 = 0.65;
+const GLARE_EDGE_FRACTION: f32 = 0.10;
+const GLARE_INVALID_CORE: f32 = 0.68;
+/// 光斑内部缺测更易连续发生；攻丝状孔以独立的帧内随机失效带为主。
+const GLARE_MISS_PERSIST: f64 = 0.86;
+const GLARE_HALO_CORRUPTION: f64 = 0.48;
+const GLARE_HALO_LAYER_MM: f64 = 10.0;
+
 /// 两片正态（split normal）采样：方差恰为 sigma²，右/左尺度比 k>1 时正偏斜、均值为正。
 fn split_normal(rng: &mut Rnd, sigma: f64, k: f64) -> f64 {
     if sigma <= 0.0 {
@@ -139,6 +152,38 @@ fn v3_layer_index(u: f64, q: f64) -> f64 {
 /// 单位方差平滑场的值 → 近似正态 CDF（logistic 逼近，误差 < 1%）。
 fn field_cdf(v: f64) -> f64 {
     1.0 / (1.0 + (-1.702 * v).exp())
+}
+
+fn cross2(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+fn convex_hull(kind: &[u8], z: &[f32], w: usize) -> Vec<(f32, f32)> {
+    let mut pts: Vec<(f32, f32)> = (0..kind.len())
+        .filter(|&i| kind[i] == 2 && z[i].is_finite())
+        .map(|i| ((i % w) as f32, (i / w) as f32))
+        .collect();
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+    pts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let (mut lower, mut upper) = (Vec::new(), Vec::new());
+    for &p in &pts {
+        while lower.len() >= 2 && cross2(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross2(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
 }
 
 #[derive(Clone, Debug)]
@@ -284,6 +329,11 @@ impl NoiseModel {
                 m.p_indep = 0.12;
                 m.table_scale_in_obj = 1.25;
             }
+            NoiseMode::Glare => {
+                m = Self::for_mode(NoiseMode::SevereV3);
+                m.mode = mode;
+                m.table_scale_in_obj = 1.0;
+            }
             NoiseMode::Severe => {
                 m.obj_core_scale = 1.25;
                 // 区域风险 r 先按 r←clamp(0.5+1.8(r−0.5)) 展宽，使高/低风险片区都占足够面积
@@ -408,6 +458,8 @@ pub struct NoiseEngine {
     hot: Vec<u8>,
     /// SevereV2：工件区缺测二状态的上一帧状态（短时持续）
     miss_state: Vec<bool>,
+    /// 高反光斑中心相对于工件凸包内部的位置；光斑及稀疏边缘始终属于当前视位。
+    glare: Option<(f32, f32, f32, f32)>,
     pub rng: Rnd,
     pub frames_done: usize,
     white_w: f64,
@@ -421,7 +473,7 @@ impl NoiseEngine {
         Self::new_at(model, z, kind, seed, LW, LH, 1.0)
     }
 
-    /// 任意分辨率 + 像素尺度。**只用于做 A/B 实验，不要拿它直接出 848 档批次**（见模块文档）。
+    /// 自定义分辨率 + 像素尺度。**只用于做 A/B 实验，不要拿它直接出 848 档批次**（见模块文档）。
     ///
     /// **`px_scale` 是什么**：目标分辨率相对 640×400 的比例（848×530 → 1.325）。
     /// 凡是"以像素计"的参数都要乘它——相关长度（4 / 3.6 / 3.2 / 12 / 7.4 / 9 / 14 px）、
@@ -473,10 +525,43 @@ impl NoiseEngine {
         };
         // 区域风险：在 16px 控制网格上独立均匀，双线性插值成空间成片的风险场；
         // 各视位独立种子 → 高光/无纹理区随视角迁移；固定于该视位所有帧。
+        let mut glare = None;
+        if model.mode == NoiseMode::Glare && w > 1 && h > 1 && kind.contains(&2) {
+            let (mut xmin, mut xmax, mut ymin, mut ymax) = (w, 0, h, 0);
+            for y in 0..h {
+                for x in 0..w {
+                    if kind[y * w + x] == 2 {
+                        xmin = xmin.min(x);
+                        ymin = ymin.min(y);
+                        xmax = xmax.max(x);
+                        ymax = ymax.max(y);
+                    }
+                }
+            }
+            // 用凸包作为候选位置的范围。凹面内孔不显示深度，避免在孔内留孤立亮点。
+            let hull = convex_hull(kind, z, w);
+            if !hull.is_empty() {
+                let gx = xmin as f32 + rng.unit() as f32 * (xmax - xmin) as f32;
+                let gy = ymin as f32 + rng.unit() as f32 * (ymax - ymin) as f32;
+                let scale = w.min(h) as f32 * 0.5;
+                let (mut best, mut best_dist) = ((gx, gy), f32::INFINITY);
+                for &(hx, hy) in &hull {
+                    let d = (hx - gx).powi(2) + (hy - gy).powi(2);
+                    if d < best_dist {
+                        best = (hx, hy);
+                        best_dist = d;
+                    }
+                }
+                let axis = scale * GLARE_HALF_AXIS_FRAC;
+                let angle = rng.unit() as f32 * std::f32::consts::PI;
+                let aspect = 1.0 + GLARE_ANGLE_VARIATION * rng.unit() as f32;
+                glare = Some((best.0 as f32, best.1 as f32, angle, axis * aspect));
+            }
+        }
         let mut risk = vec![0.0f32; w * h];
         if matches!(
             model.mode,
-            NoiseMode::Mild | NoiseMode::Severe | NoiseMode::SevereV2 | NoiseMode::SevereV3
+            NoiseMode::Mild | NoiseMode::Severe | NoiseMode::SevereV2 | NoiseMode::SevereV3 | NoiseMode::Glare
         ) {
             let cw = w / grid + 2;
             let ch = h / grid + 2;
@@ -503,7 +588,7 @@ impl NoiseEngine {
                     // 双线性插值会把均匀控制值向 0.5 集中；按倍率展宽恢复两端的占比
                     let widen = if matches!(
                         model.mode,
-                        NoiseMode::Severe | NoiseMode::SevereV2 | NoiseMode::SevereV3
+                        NoiseMode::Severe | NoiseMode::SevereV2 | NoiseMode::SevereV3 | NoiseMode::Glare
                     ) {
                         1.8
                     } else {
@@ -517,7 +602,7 @@ impl NoiseEngine {
         // SevereV2：桌面热像素份额。目标全表有效像素中约 3% 易失效；边界带权重 3。
         // 边界带估计占有效窗口约 25%：平均权重 0.25×3+0.75×1=1.5，故基础选择概率=0.03/1.5=0.02。
         let mut hot = vec![0u8; w * h];
-        if matches!(model.mode, NoiseMode::SevereV2 | NoiseMode::SevereV3) {
+        if matches!(model.mode, NoiseMode::SevereV2 | NoiseMode::SevereV3 | NoiseMode::Glare) {
             for y in 0..h {
                 for x in 0..w {
                     let idx = y * w + x;
@@ -552,6 +637,7 @@ impl NoiseEngine {
             sys,
             risk,
             hot,
+            glare,
             miss_state: vec![false; w * h],
             rng,
             frames_done: 0,
@@ -590,8 +676,16 @@ impl NoiseEngine {
         let w1 = m.a1.sqrt() as f32;
         let w2 = m.a2.sqrt() as f32;
         let w0 = self.white_w.sqrt() as f32;
-        let is_v2 = matches!(m.mode, NoiseMode::SevereV2 | NoiseMode::SevereV3);
-        let is_v3 = m.mode == NoiseMode::SevereV3;
+        let glare_shape = if m.mode == NoiseMode::Glare && self.glare.is_some() {
+            // 每帧只抖动光斑尺度/宽高比；中心固定在视位表面，避免逐像素白噪声冒充高光。
+            let jitter = (0.94 + 0.12 * self.rng.unit()) as f32;
+            let aspect = (0.93 + 0.14 * self.rng.unit()) as f32;
+            Some((jitter, aspect))
+        } else {
+            None
+        };
+        let is_v2 = matches!(m.mode, NoiseMode::SevereV2 | NoiseMode::SevereV3 | NoiseMode::Glare);
+        let is_v3 = matches!(m.mode, NoiseMode::SevereV3 | NoiseMode::Glare);
         // V3：视差层号与符号各自一张平滑场（相关长度 9/14px），同一片纹理区整体跳到同一层。
         // 每帧独立重抽：实机逐像素残余时间近白，层号不应跨帧锁定。
         let (layer_k, layer_sign) = if is_v3 {
@@ -621,11 +715,28 @@ impl NoiseEngine {
         for i in 0..w * h {
             let x = i % w;
             let k = self.kind[i];
-            let base = &mut g1[i];
-            *base = *base * w1 + g2[i] * w2 + iid[i] * w0;
             if k == 0 {
                 continue;
             }
+            let mut glare_core = false;
+            let mut glare_halo = false;
+            if let (Some((cx, cy, theta, axis)), Some((jitter, aspect))) = (self.glare, glare_shape) {
+                let dx = x as f32 - cx;
+                let dy = (i / w) as f32 - cy;
+                let (sin, cos) = theta.sin_cos();
+                let u = (cos * dx + sin * dy) / (axis * jitter * aspect);
+                let v = (-sin * dx + cos * dy) / (axis * jitter / aspect);
+                let rho = (u * u + v * v).sqrt();
+                // 核内按独立小概率补孔；核外不允许形成均匀的圆形硬边。
+                let radial_edge = GLARE_INVALID_CORE
+                    + (1.0 - GLARE_INVALID_CORE) * (self.rng.unit() as f32).sqrt().max(0.48);
+                let theta_edge = rho * (0.22 * self.rng.normal() as f32).exp();
+                glare_core = theta_edge <= radial_edge;
+                let d_outer = 1.0 + GLARE_EDGE_FRACTION * self.rng.unit() as f32;
+                glare_halo = !glare_core && theta_edge <= d_outer;
+            }
+            let base = &mut g1[i];
+            *base = *base * w1 + g2[i] * w2 + iid[i] * w0;
             let core = self.sigma[i] as f64 * (*base as f64);
             let mut e = core + self.sys[i] as f64;
             let mut valid = true;
@@ -645,22 +756,38 @@ impl NoiseEngine {
                 }
             } else {
                 let r = self.risk[i] as f64;
+                if self.kind[i] == 2 && glare_core {
+                    let was_miss = self.miss_state[i];
+                    let miss = was_miss || self.rng.unit() < GLARE_MISS_PERSIST;
+                    self.miss_state[i] = miss;
+                    if miss {
+                        // 深光斑本身不能借缺失概率被动增加空间覆盖；本帧挖掉的点直接写无效。
+                        continue;
+                    }
+                }
                 if is_v2 {
                     // 实机结构校准：缺测短时持续二状态 + 正偏斜重尾发射 + 风险正偏置 + 逐帧公共强度/偏置。
                     let m_eff = ((m.miss_min + m.miss_span * r)
                         * (V2_FRAME_MISS_SENS * z_miss - 0.5 * V2_FRAME_MISS_SENS * V2_FRAME_MISS_SENS).exp())
                     .clamp(0.0, 0.95);
-                    let prev_miss = self.miss_state[i];
-                    let p_miss = if prev_miss {
-                        V2_MISS_PERSIST
+                    if m.mode == NoiseMode::Glare && self.kind[i] == 2 && self.glare.is_some() {
+                        if !valid {
+                            continue;
+                        }
                     } else {
-                        (m_eff * (1.0 - V2_MISS_PERSIST) / (1.0 - m_eff).max(1e-6)).min(0.95)
-                    };
-                    let miss = self.rng.unit() < p_miss;
-                    self.miss_state[i] = miss;
-                    if miss {
-                        valid = false;
-                    } else {
+                        let prev_miss = self.miss_state[i];
+                        let p_miss = if prev_miss {
+                            V2_MISS_PERSIST
+                        } else {
+                            (m_eff * (1.0 - V2_MISS_PERSIST) / (1.0 - m_eff).max(1e-6)).min(0.95)
+                        };
+                        let miss = self.rng.unit() < p_miss;
+                        self.miss_state[i] = miss;
+                        if miss {
+                            valid = false;
+                        }
+                    }
+                    if valid {
                         let mut obj = core * m.obj_core_scale
                             + V2_BIAS_POS_MM * r.powf(V2_BIAS_POS_POW);
                         // V3 的层跳变是离散几何错配，不随帧级强度乘子缩放（那是相机信噪比起伏）；
@@ -720,6 +847,22 @@ impl NoiseEngine {
                 }
                 if py % 2 == 1 && out[i - w] != 0 && self.rng.unit() < m.spatial_copy {
                     out[i] = out[i - w];
+                }
+            }
+            if glare_halo && self.kind[i] == 2 && m.mode == NoiseMode::Glare {
+                if self.rng.unit() < GLARE_HALO_CORRUPTION {
+                    // 亮区邻域失去正确匹配，留下稀疏且同层的残点，不把失效孔填成普通曲面。
+                    let shift = if self.rng.unit() < 0.73 { 1.0 } else { -1.0 };
+                    let bounce = self.rng.unit().mul_add(2.0, -1.0);
+                    let code = ((self.true_z[i] as f64 + shift * GLARE_HALO_LAYER_MM + bounce) * 10.0)
+                        .round();
+                    if (200.0..=6000.0).contains(&code) {
+                        out[i] = code as u16;
+                    } else {
+                        out[i] = 0;
+                    }
+                } else if self.rng.unit() < GLARE_HALO_CORRUPTION {
+                    out[i] = 0;
                 }
             }
         }
@@ -786,4 +929,3 @@ pub fn frame_m1(
     let d640 = eng.next_depth();
     bilinear_upsample(&d640, LW, LH, dw, dh)
 }
-

@@ -1076,8 +1076,8 @@ impl Default for VisionConfig {
 impl Default for VisionScrewConfig {
     fn default() -> Self {
         Self {
-            // 与 crate 根目录的 `screw_table.json` 同名；现场建议改成绝对路径。
-            table_path: "screw_table.json".to_string(),
+            // 与 `JSON/screw_table.json` 同名；现场建议改成绝对路径。
+            table_path: "JSON/screw_table.json".to_string(),
             mask_inflate_mm: 2.0,
             radius_scale: 1.5,
             height_margin_mm: 2.5,
@@ -1562,12 +1562,12 @@ impl Default for ToolConfig {
 impl Default for PathsConfig {
     fn default() -> Self {
         Self {
-            current_state_json: "current_state.json".to_string(),
-            planning_traj_json: "planning_traj.json".to_string(),
-            vision_traj_json: "vision_traj.json".to_string(),
-            process_targets_json: "process_targets.json".to_string(),
-            work_traj_json: "work_traj.json".to_string(),
-            tool_calib_json: "tool_calibration.json".to_string(),
+            current_state_json: "JSON/current_state.json".to_string(),
+            planning_traj_json: "JSON/traj_planning.json".to_string(),
+            vision_traj_json: "JSON/traj_vision.json".to_string(),
+            process_targets_json: "JSON/process_targets.json".to_string(),
+            work_traj_json: "JSON/traj_process.json".to_string(),
+            tool_calib_json: "JSON/tool_calibration.json".to_string(),
             realtime_record_dir: ".".to_string(),
             // 空 = 落在工作目录下的 `vision_calib/`
             vision_calib_dir: String::new(),
